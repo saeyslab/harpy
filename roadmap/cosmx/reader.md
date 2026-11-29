@@ -19,10 +19,14 @@ relative paths without line numbers, as the code moves while it changes.
 - [x] FOVs are grouped by single linkage on the edge-to-edge distance between FOV rectangles, as in
       #299: 0 when they touch or overlap, the gap along one axis when they overlap along the other,
       and the distance between the nearest corners otherwise. FOVs that meet at a corner are close.
-- [x] **`sections` is required.** `CosmxSample` has no default for it; without it, it raises, with a
-      message that says to pass `sections=<number of tissue sections on the slide>`. A default that
-      guesses the number of sections is what failed in #299; one mosaic per sample as a default gives
-      a canvas spanning the sections and the gaps between them, mostly background.
+- [x] **`sections` is a required keyword-only field.** `CosmxSample` puts `KW_ONLY` after `path`
+      (Python 3.12 or later), so `sections` has no default, and every field after `path` is
+      keyword-only. Without `sections`, Python raises its own `TypeError`, "missing 1 required
+      keyword-only argument: 'sections'"; the docstring of `sections` says to pass the number of
+      tissue sections on the slide. A custom message would need `sections: int | None = None`, a
+      signature that shows a default it does not have. There is no default because a default that
+      guesses the number of sections is what failed in #299, and one mosaic per sample as a default
+      gives a canvas spanning the sections and the gaps between them, mostly background.
 - [x] **No `max_gap_px`.** #299 offered it as an alternative to `sections`, exclusive with it, for
       users who know their gaps. `sections`, `min_section_fovs` and `fovs` cover its uses:
   - a stray in a sample of one section gets a mosaic of its own with `sections=2` and
@@ -54,6 +58,9 @@ relative paths without line numbers, as the code moves while it changes.
     `fovs`, `sections` and `min_section_fovs` are fields of `CosmxSample`, not parameters of
     `hp.io.cosmx`; the log line names the sample. `fovs` lists the FOVs to include, so the line says
     "leave it out of `fovs`".
+  - Edge cases: with one FOV, or with FOVs that all touch, there is no gap; the line says "no gap
+    bridged" and has no way out. With a single gap bridged, as with two FOVs, there is no next
+    largest gap, and the line leaves it out.
 - [x] **`min_section_fovs` is public** on `CosmxSample`, default 5, used with `sections` of 2 or
       more, and with `sections=1` only to choose the way out in the log. Samples whose sections have
       fewer FOVs, such as TMA cores and small biopsies, need it. The error for `sections` larger than
@@ -75,13 +82,21 @@ relative paths without line numbers, as the code moves while it changes.
 - [x] **No gap inside the sections.** When no section bridges a gap, because all their FOVs touch,
       the margin would be infinite. The diagnostics then say "no gap inside the sections" instead of
       a margin, and do not warn.
-- [x] **Steps 4 and 5 of #299 are one replay** of the merges, in increasing order of gap, up to the
-      section gap. A merge that involves a group of fewer than `min_section_fovs` FOVs is refused
+- [x] **Steps 4 and 5 of #299 are one replay** of the merges, in increasing order of gap, below the
+      section gap: a merge at the section gap itself is not repeated. A merge that involves a group of fewer than `min_section_fovs` FOVs is refused
       when its gap is at least `stray_fraction` times the section gap; the small group stays a stray
       section. This equals "the distance to the nearest FOV of the section", counting fragments that
       have already joined it. Step 4 as written in #299, all gaps below the section gap, would attach
       every stray closer than the section gap.
 - [x] **Deterministic merge order**: by gap, then by the two FOV numbers.
+- [x] **`sections` larger than possible raises**, without a fallback, in two cases:
+  - Fewer than `sections - 1` merges join two section candidates, so there are not enough gaps
+    between sections. The message names `min_section_fovs`. The condition counts merges, not groups,
+    because a section candidate exists only at some point of the merging.
+  - The section gap is 0: the sections touch. This happens, for example, with `sections=2` for a
+    section whose FOVs all touch, as groups of `min_section_fovs` or more FOVs then already merge at
+    gap 0, and the replay, which repeats only the merges below the section gap, would merge nothing.
+    The message says that the sections touch, and suggests `sections=1`.
 - [x] **The count is checked.** If the replay does not give exactly `sections` sections, the reader
       raises, with the diagnostics. This happens with a tie at the section gap, or when a group
       reached `min_section_fovs` in the merges only by taking in a stray that the replay refuses.
@@ -93,8 +108,13 @@ relative paths without line numbers, as the code moves while it changes.
       scipy: a slide has at most a few hundred FOVs, and the sizes of the groups at each merge are
       simpler to track by hand than to read from a linkage matrix.
 - [x] Mosaic numbering: the sections first, by decreasing FOV count, then position, as now; then the
-      stray sections, in the same order. The docstring of `hp.io.cosmx` states this numbering, so a stray section is recognizable without a
-      field of its own: its number is greater than `sections` in `mosaic_grouping`.
+      stray sections, in the same order. The docstring of `hp.io.cosmx` states this numbering, so a
+      stray section is recognizable without a field of its own: its number is greater than
+      `sections` in `mosaic_grouping`.
+- [x] **Tests state their grouping.** The private `_preview_cosmx` takes `sections` without a default
+      too, so every test that builds a preview or a `CosmxSample`, about 78 calls, passes it: the
+      fixture's full selection `sections=2, min_section_fovs=1`, and a selection of one group, such
+      as `fovs=(1,)` or `fovs=(1, 2)`, `sections=1`.
 - [x] This document is deleted in the last commit of the PR.
 
 ## Open
@@ -150,12 +170,13 @@ CosmxSample(path, sections=12, min_section_fovs=1)  # small sections, such as TM
 CosmxSample(path, sections=2, min_section_fovs=1)   # every group counts, strays included
 ```
 
-It raises:
+`sections` and every field after `path` are keyword-only. It raises:
 
-- without `sections`;
+- without `sections`: Python's `TypeError` for a missing keyword-only argument;
 - for `sections` or `min_section_fovs` below 1;
-- in the preview, for `sections` larger than the number of groups of at least `min_section_fovs`
-  FOVs, naming `min_section_fovs`;
+- in the preview, when fewer than `sections - 1` merges join two section candidates, naming
+  `min_section_fovs`;
+- in the preview, when the section gap is 0: the sections touch; the message suggests `sections=1`;
 - in the preview, when the replay does not give exactly `sections` sections.
 
 ### The coordinate-system record
@@ -225,15 +246,18 @@ In [`io/_cosmx/_preview.py`](../../src/harpy/io/_cosmx/_preview.py).
 - [ ] Mosaic numbering as decided.
 - [ ] Remove the axis rule, `_default_adjacency_tolerance_px`, `_DEFAULT_ADJACENCY_TOLERANCE_FRACTION`
       and `_single_mosaic_geometry`.
-- [ ] `_preview_cosmx` takes `sections` and `min_section_fovs`, and returns the warnings apart from
-      the diagnostics.
+- [ ] `_preview_cosmx` takes `sections`, without a default, and `min_section_fovs`, and returns the
+      warnings apart from the diagnostics.
+- [ ] The two errors for `sections` larger than possible: too few merges between section
+      candidates, and a section gap of 0.
 
 ## 2. The models
 
 In [`io/_cosmx/_models.py`](../../src/harpy/io/_cosmx/_models.py).
 
-- [ ] `CosmxSample`: `sections` and `min_section_fovs` replace `mosaic_mode` and
-      `adjacency_tolerance_px`, with the checks and the docstring.
+- [ ] `CosmxSample`: `sections`, required and keyword-only after `KW_ONLY`, and `min_section_fovs`
+      replace `mosaic_mode` and `adjacency_tolerance_px`, with the checks and the docstring. The
+      docstring of `sections` says to pass the number of tissue sections on the slide.
 - [ ] `_CosmxPreview`: the settings and the warnings, with their checks. Which groups are stray
       sections stays inside the grouping, for the numbering and the diagnostics; it is not a field of
       the preview or of `_CosmxMosaicGeometry`.
@@ -272,6 +296,8 @@ Grouping, added:
 
 - [ ] Small groups join through a fragment that has already joined the section, as in the replay.
 - [ ] `sections=1` gives one mosaic, also with a far FOV.
+- [ ] The `sections=1` line with one FOV, and with FOVs that all touch, says "no gap bridged"; with
+      two FOVs, it has no next largest gap.
 - [ ] With `sections=1`, the log line names the largest gap and what it joins. With a far single FOV,
       it names that FOV and suggests `sections=2` with `min_section_fovs=1`; those settings give the
       FOV a mosaic of its own and keep the rest together. With two large groups, it says to pass
@@ -285,12 +311,18 @@ Grouping, added:
 
 Settings and records:
 
-- [ ] `CosmxSample` raises without `sections`, and for values out of range.
-- [ ] The preview raises for `sections` larger than possible, naming `min_section_fovs`.
+- [ ] `CosmxSample` raises a `TypeError` without `sections`, and a `ValueError` for values out of
+      range; its fields after `path` are keyword-only.
+- [ ] The preview raises when fewer than `sections - 1` merges join two section candidates, naming
+      `min_section_fovs`.
+- [ ] The preview raises when the section gap is 0, as with `sections=2` for a block whose FOVs all
+      touch, and suggests `sections=1`.
 - [ ] The reader writes the new `mosaic_grouping`; the validator accepts it, and rejects one with
       missing fields or wrong types.
-- [ ] The existing tests that use the fixture's two mosaics (FOVs 1 and 2 touch, FOV 3 is far) pass
-      `sections=2, min_section_fovs=1`.
+- [ ] The existing tests that build a preview or a `CosmxSample`, about 78 calls, pass their grouping:
+      the fixture's full selection (FOVs 1 and 2 touch, FOV 3 is far) `sections=2,
+    min_section_fovs=1`, and a selection of one group, such as `fovs=(1,)` or `fovs=(1, 2)`,
+      `sections=1`.
 
 ## Implementation order
 
@@ -329,3 +361,7 @@ Settings and records:
   with a way out that names the field of `hp.io.CosmxSample` to change.
 - 2026-11-29: dropped `max_gap_px`: `sections` is the one required setting. `min_section_fovs=1`
   covers its uses but one, many groups of unknown number, which is out of scope.
+- 2026-11-29: readiness review. `sections` is a required keyword-only field; `sections` larger than
+  possible raises, also for a section gap of 0, without a fallback; the replay repeats the merges
+  below the section gap; the edge cases of the `sections=1` line; tests state their grouping, and
+  `_preview_cosmx` requires `sections` too.
