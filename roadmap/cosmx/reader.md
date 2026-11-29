@@ -59,8 +59,8 @@ relative paths without line numbers, as the code moves while it changes.
     `hp.io.cosmx`; the log line names the sample. `fovs` lists the FOVs to include, so the line says
     "leave it out of `fovs`".
   - Edge cases: with one FOV, or with FOVs that all touch, there is no gap; the line says "no gap
-    bridged" and has no way out. With a single gap bridged, as with two FOVs, there is no next
-    largest gap, and the line leaves it out.
+    bridged" and has no way out. With a single gap bridged, as with two FOVs, or when all other
+    FOVs touch, the line leaves the next largest gap out.
 - [x] **`min_section_fovs` is public** on `CosmxSample`, default 5, used with `sections` of 2 or
       more, and with `sections=1` only to choose the way out in the log. Samples whose sections have
       fewer FOVs, such as TMA cores and small biopsies, need it. The error for `sections` larger than
@@ -104,9 +104,14 @@ relative paths without line numbers, as the code moves while it changes.
       keeps warnings apart from its diagnostics, which are logged at info level. The margin is the
       main safety net: a block of `min_section_fovs` or more FOVs that the user did not count takes
       the place of a section, and the merged section then bridges almost the section gap.
-- [x] The grouping is a Kruskal pass over all pairs of FOVs in `_preview.py`, written out, without
-      scipy: a slide has at most a few hundred FOVs, and the sizes of the groups at each merge are
-      simpler to track by hand than to read from a linkage matrix.
+- [x] The grouping is a Kruskal pass over all pairs of FOVs, written out, without scipy: a slide has
+      at most a few hundred FOVs, and the sizes of the groups at each merge are simpler to track by
+      hand than to read from a linkage matrix.
+- [x] **The grouping has its own module**, `io/_cosmx/_sections.py`, with its tests in
+      `test_sections.py`. It is self-contained, about 300 lines, and has its own vocabulary: section
+      gap, strays, replay, margin. `_preview.py` keeps the selection of FOVs and the mosaic geometry,
+      and calls `_group_fovs`. The name follows the setting `sections`; `_fovs.py` is
+      `assign_cosmx_fovs`.
 - [x] Mosaic numbering: the sections first, by decreasing FOV count, then position, as now; then the
       stray sections, in the same order. The docstring of `hp.io.cosmx` states this numbering, so a
       stray section is recognizable without a field of its own: its number is greater than
@@ -115,6 +120,26 @@ relative paths without line numbers, as the code moves while it changes.
       too, so every test that builds a preview or a `CosmxSample`, about 78 calls, passes it: the
       fixture's full selection `sections=2, min_section_fovs=1`, and a selection of one group, such
       as `fovs=(1,)` or `fovs=(1, 2)`, `sections=1`.
+- [x] **The grouping is a pure function** of the positions, the tile shape, `sections` and
+      `min_section_fovs`. It returns a small private dataclass with the groups in mosaic order,
+      sections first, then stray sections, the diagnostics and the warnings; `_mosaic_geometry`
+      builds the mosaics from the groups, as now. Which groups are strays stays inside it.
+- [x] **Sections and strays after the replay**: the sections are the groups of at least
+      `min_section_fovs` FOVs, the other groups stray sections. The count check compares the number
+      of sections with `sections`.
+- [x] **The margin** is the section gap over the largest merge the replay accepts: fragments that
+      joined a section count, stray sections do not. Its warning threshold, 2, is a private constant
+      next to `stray_fraction`.
+- [x] **The distance of a stray section to the nearest section** is the smallest distance between
+      its FOVs and the FOVs of the sections, from the distance matrix. It is not the gap of the
+      refused merge, which can be with another stray section.
+- [x] **Formatting in the log**: gaps as rounded integers with thousands separators, as in the
+      examples, and the canvas as height × width, the order of `tile_shape`.
+- [x] **Section 1 comes in two steps.** Step 1 is the pure grouping and its unit tests on synthetic
+      positions, without the fixture. Step 2 wires it into `_preview_cosmx`, together with the part
+      of section 2 for `_CosmxPreview`, which still requires and checks `mosaic_mode` and
+      `adjacency_tolerance_px`, and has no field for warnings. After step 2, the reader, the record
+      and the old tests are broken until sections 3 and 4 and the test updates land.
 - [x] This document is deleted in the last commit of the PR.
 
 ## Open
@@ -234,22 +259,32 @@ sections=1 in this sample's hp.io.CosmxSample.
 
 ## 1. The grouping
 
-In [`io/_cosmx/_preview.py`](../../src/harpy/io/_cosmx/_preview.py).
+Step 1, the pure grouping and its unit tests, in
+[`io/_cosmx/_sections.py`](../../src/harpy/io/_cosmx/_sections.py):
 
-- [ ] The edge-to-edge distances between all pairs of FOV rectangles.
-- [ ] The single-linkage merges, by Kruskal in the deterministic order: per merge, the gap, the two
-      FOVs it joins, and the FOV counts of the two groups.
-- [ ] With `sections` of 2 or more: the section gap, the replay with refused merges, the count check,
-      the stray sections, and the diagnostics and warnings.
-- [ ] With `sections=1`: one mosaic of all FOVs, and its diagnostics: the largest and next largest
-      gap bridged, from the same merges, and the way out.
-- [ ] Mosaic numbering as decided.
-- [ ] Remove the axis rule, `_default_adjacency_tolerance_px`, `_DEFAULT_ADJACENCY_TOLERANCE_FRACTION`
-      and `_single_mosaic_geometry`.
-- [ ] `_preview_cosmx` takes `sections`, without a default, and `min_section_fovs`, and returns the
-      warnings apart from the diagnostics.
-- [ ] The two errors for `sections` larger than possible: too few merges between section
+- [x] The edge-to-edge distances between all pairs of FOV rectangles (`_fov_distances`).
+- [x] The single-linkage merges, by Kruskal in the deterministic order: per merge, the gap, the two
+      FOVs it joins, and the FOV counts of the two groups (`_single_linkage_merges`).
+- [x] With `sections` of 2 or more: the section gap, the replay with refused merges, the count check,
+      the stray sections, and the diagnostics and warnings (`_section_grouping`).
+- [x] With `sections=1`: one mosaic of all FOVs, and its diagnostics: the largest and next largest
+      gap bridged, from the same merges, and the way out (`_one_section_diagnostic`).
+- [x] Mosaic numbering as decided (`_ordered_groups`).
+- [x] The two errors for `sections` larger than possible: too few merges between section
       candidates, and a section gap of 0.
+- [x] The grouping tests of [Tests](#tests), on synthetic positions, in `test_sections.py`.
+
+Step 2, in [`io/_cosmx/_preview.py`](../../src/harpy/io/_cosmx/_preview.py), with the part of
+section 2 for `_CosmxPreview`:
+
+- [ ] `_preview_cosmx` takes `sections`, without a default, and `min_section_fovs`, uses the grouping,
+      and returns the warnings apart from the diagnostics.
+- [ ] Remove the axis rule, `_mosaic_geometries`, `_default_adjacency_tolerance_px`,
+      `_DEFAULT_ADJACENCY_TOLERANCE_FRACTION` and `_single_mosaic_geometry`, and their tests in
+      `test_preview.py`.
+- [ ] Name the sample in the grouping's errors. They say "in this sample's `hp.io.CosmxSample`", but
+      `_group_fovs` does not know the sample; the reader re-raises them prefixed with the sample ID,
+      as `_log_prepared_samples` prefixes the log lines.
 
 ## 2. The models
 
@@ -282,32 +317,34 @@ In [`io/_cosmx/_models.py`](../../src/harpy/io/_cosmx/_models.py).
 
 Grouping, from #299:
 
-- [ ] Two blocks of FOVs, with holes inside each smaller than the gap between them: `sections=2`
+- [x] Two blocks of FOVs, with holes inside each smaller than the gap between them: `sections=2`
       gives the two blocks, with the expected section gap and margin.
-- [ ] A block selected in a staircase, whose FOVs touch only at corners, is one section.
-- [ ] A single FOV between the blocks, further from both than a quarter of the gap between them, is a
+- [x] A block selected in a staircase, whose FOVs touch only at corners, is one section.
+- [x] A single FOV between the blocks, further from both than a quarter of the gap between them, is a
       stray section, not counted in `sections`.
-- [ ] A single FOV further from the blocks than the gap between them is a stray section, also not
+- [x] A single FOV further from the blocks than the gap between them is a stray section, also not
       counted.
-- [ ] A fragment of 1–4 FOVs close to a block joins it.
-- [ ] A fragment of `min_section_fovs` or more FOVs joins its block at any gap below the section gap.
+- [x] A fragment of 1–4 FOVs close to a block joins it.
+- [x] A fragment of `min_section_fovs` or more FOVs joins its block at any gap below the section gap.
 
 Grouping, added:
 
-- [ ] Small groups join through a fragment that has already joined the section, as in the replay.
-- [ ] `sections=1` gives one mosaic, also with a far FOV.
-- [ ] The `sections=1` line with one FOV, and with FOVs that all touch, says "no gap bridged"; with
+- [x] The example drawn in the docstring of `_group_fovs`, so that the picture cannot drift from the
+      code.
+- [x] Small groups join through a fragment that has already joined the section, as in the replay.
+- [x] `sections=1` gives one mosaic, also with a far FOV.
+- [x] The `sections=1` line with one FOV, and with FOVs that all touch, says "no gap bridged"; with
       two FOVs, it has no next largest gap.
-- [ ] With `sections=1`, the log line names the largest gap and what it joins. With a far single FOV,
+- [x] With `sections=1`, the log line names the largest gap and what it joins. With a far single FOV,
       it names that FOV and suggests `sections=2` with `min_section_fovs=1`; those settings give the
       FOV a mosaic of its own and keep the rest together. With two large groups, it says to pass
       `sections=2`.
-- [ ] Small sections with a lower `min_section_fovs`.
-- [ ] `min_section_fovs=1`: every group counts, and no FOV is a stray; `sections` groups come out,
+- [x] Small sections with a lower `min_section_fovs`.
+- [x] `min_section_fovs=1`: every group counts, and no FOV is a stray; `sections` groups come out,
       cut at the largest gaps.
-- [ ] The count check raises, for example on a tie at the section gap.
-- [ ] A margin below 2 is logged as a warning.
-- [ ] Mosaic numbering: sections by size, then stray sections.
+- [x] The count check raises, for example on a tie at the section gap.
+- [x] A margin below 2 is logged as a warning.
+- [x] Mosaic numbering: sections by size, then stray sections.
 
 Settings and records:
 
@@ -321,14 +358,14 @@ Settings and records:
       missing fields or wrong types.
 - [ ] The existing tests that build a preview or a `CosmxSample`, about 78 calls, pass their grouping:
       the fixture's full selection (FOVs 1 and 2 touch, FOV 3 is far) `sections=2,
-    min_section_fovs=1`, and a selection of one group, such as `fovs=(1,)` or `fovs=(1, 2)`,
+min_section_fovs=1`, and a selection of one group, such as `fovs=(1,)` or `fovs=(1, 2)`,
       `sections=1`.
 
 ## Implementation order
 
 1. [ ] The check in section 0, on the 16 flowcells.
-2. [ ] The grouping and its tests (section 1).
-3. [ ] The models and the preview (section 2).
+2. [x] The grouping and its tests (section 1, step 1).
+3. [ ] The preview and the models (section 1, step 2, and section 2).
 4. [ ] The record and its validation (section 3).
 5. [ ] The reader and its docstrings (section 4); the existing tests; the CosMx tests.
 
@@ -365,3 +402,10 @@ Settings and records:
   possible raises, also for a section gap of 0, without a fallback; the replay repeats the merges
   below the section gap; the edge cases of the `sections=1` line; tests state their grouping, and
   `_preview_cosmx` requires `sections` too.
+- 2026-11-29: recorded the implementation choices for the grouping, and split section 1 in two
+  steps. Step 1 done: `_group_fovs` in `_preview.py`, next to the old grouping, with 28 unit tests on
+  synthetic positions. The `sections=1` line leaves out a next largest gap of 0. Step 2 also names
+  the sample in the grouping's errors.
+- 2026-11-29: a diagram of an example in the docstring of `_group_fovs`, with a test that reproduces
+  it. Moved the grouping to its own module, `_sections.py`, and its tests to `test_sections.py`;
+  `_preview.py` and `test_preview.py` are back to their state at 22c5e22 until step 2.
