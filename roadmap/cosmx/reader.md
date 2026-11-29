@@ -38,6 +38,11 @@ relative paths without line numbers, as the code moves while it changes.
       a stray section is the output of a heuristic, the private `stray_fraction`, and the section gap
       and margin are diagnostics. All three are in the log; recording them would only add fields to
       keep track of and validate.
+- [x] **`stray_fraction` is not recorded.** It is not a setting, and the Harpy version in the store's
+      provenance pins it.
+- [x] **No gap inside the sections.** When no section bridges a gap, because all their FOVs touch,
+      the margin would be infinite. The diagnostics then say "no gap inside the sections" instead of
+      a margin, and do not warn.
 - [x] **Steps 4 and 5 of #299 are one replay** of the merges, in increasing order of gap, up to the
       section gap. A merge that involves a group of fewer than `min_section_fovs` FOVs is refused
       when its gap is at least `stray_fraction` times the section gap; the small group stays a stray
@@ -63,10 +68,6 @@ relative paths without line numbers, as the code moves while it changes.
 
 ## Open
 
-- [ ] Whether `mosaic_grouping` records `stray_fraction`, although that is not a setting. A proposal
-      for its fields is under [Target layout](#target-layout).
-- [ ] The margin in the diagnostics when no section bridges a gap, because all their FOVs touch: "no
-      gap inside the sections"?
 - [ ] The diagnostics for `sections=1`: which small groups count as far from the rest, without a
       section gap. For example, report the largest gaps bridged and what they join, and leave the
       judgement to the user.
@@ -130,7 +131,7 @@ It raises:
 
 ### The coordinate-system record
 
-Proposal, see [Open](#open):
+The fields of `mosaic_grouping` are the settings, and nothing else:
 
 ```text
 coordinate_systems
@@ -151,7 +152,8 @@ Per sample, logged at info level:
 
 - the number of sections and stray sections, and the section gap;
 - per section: its FOV count, the largest gap bridged inside it, and the two FOVs that gap joins;
-- the margin: the section gap over the largest gap bridged inside a section, strays excluded;
+- the margin: the section gap over the largest gap bridged inside a section, strays excluded; or "no
+  gap inside the sections" when no section bridges a gap;
 - per stray section: its FOVs, its distance to the nearest section, and that distance as a fraction
   of the section gap.
 
@@ -268,3 +270,5 @@ Settings and records:
   `sections=1`, a public `min_section_fovs`, a private `stray_fraction`, and the `stray` field.
 - 2026-11-29: no `stray` field after all, and no outcome in `mosaic_grouping`: the record holds only
   the settings. A stray section is recognizable by its number, greater than `sections`.
+- 2026-11-29: closed two open items: `stray_fraction` is not recorded, and the diagnostics say "no
+  gap inside the sections" instead of an infinite margin.
