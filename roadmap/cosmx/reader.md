@@ -1,0 +1,270 @@
+# CosMx reader: group FOVs into a given number of sections
+
+Spec for [#299](https://github.com/saeyslab/harpy/issues/299), started 2026-11-29.
+
+This is a working document: it replaces the issue as the spec while #299 is implemented, and tracks
+progress with the checkboxes below. Update it when a decision is taken or a task is done. Delete it in
+the last commit of the PR; the docstrings of `hp.io.cosmx` and `hp.io.CosmxSample` then describe the
+result.
+
+Links to the code as it was before the change are permalinks at 22c5e22. Links in the tasks are
+relative paths without line numbers, as the code moves while it changes.
+
+## Decisions
+
+- [x] All of #299 is implemented in one PR. Nothing has to keep working in between.
+- [x] No backward compatibility. `mosaic_mode` and `adjacency_tolerance_px` are removed without a
+      deprecation period. Stores written before keep their mosaics and their old `mosaic_grouping`;
+      they must be written again with the reader.
+- [x] FOVs are grouped by single linkage on the edge-to-edge distance between FOV rectangles, as in
+      #299: 0 when they touch or overlap, the gap along one axis when they overlap along the other,
+      and the distance between the nearest corners otherwise. FOVs that meet at a corner are close.
+- [x] **A required choice.** `CosmxSample` takes exactly one of `sections` or `max_gap_px`; neither
+      has a default. Without either, or with both, it raises, with a message that says to pass
+      `sections=<number of tissue sections on the slide>`. A default that guesses the number of
+      sections is what failed in #299; one mosaic per sample as a default gives a canvas spanning the
+      sections and the gaps between them, mostly background.
+- [x] **`sections=1` is one mosaic of all FOVs.** It replaces `mosaic_mode="single"`. It does not
+      split off strays, as there is no section gap to measure them against; the diagnostics report
+      small groups far from the rest instead.
+- [x] **`min_section_fovs` is public** on `CosmxSample`, default 5, used with `sections` of 2 or
+      more. Samples whose sections have fewer FOVs, such as TMA cores and small biopsies, need it.
+      The error for `sections` larger than possible names it.
+- [x] **`stray_fraction` stays private**, a module constant of 0.25. Its window, 0.06 to 0.63 in
+      #299, rests on one real stray. A misclassified FOV has two ways out: `fovs=` and `max_gap_px`.
+- [x] **The record holds only the settings.** `mosaic_grouping` records the settings of the grouping
+      and stays the same across the coordinate systems of a sample, as the validator requires. There
+      is no `stray` field, and no outcome such as the section gap or the margin: whether a mosaic is
+      a stray section is the output of a heuristic, the private `stray_fraction`, and the section gap
+      and margin are diagnostics. All three are in the log; recording them would only add fields to
+      keep track of and validate.
+- [x] **Steps 4 and 5 of #299 are one replay** of the merges, in increasing order of gap, up to the
+      section gap. A merge that involves a group of fewer than `min_section_fovs` FOVs is refused
+      when its gap is at least `stray_fraction` times the section gap; the small group stays a stray
+      section. This equals "the distance to the nearest FOV of the section", counting fragments that
+      have already joined it. Step 4 as written in #299, all gaps below the section gap, would attach
+      every stray closer than the section gap.
+- [x] **Deterministic merge order**: by gap, then by the two FOV numbers.
+- [x] **The count is checked.** If the replay does not give exactly `sections` sections, the reader
+      raises, with the diagnostics. This happens with a tie at the section gap, or when a group
+      reached `min_section_fovs` in the merges only by taking in a stray that the replay refuses.
+- [x] **The margin warning is a warning.** A margin below 2 is logged with `log.warning`; the preview
+      keeps warnings apart from its diagnostics, which are logged at info level. The margin is the
+      main safety net: a block of `min_section_fovs` or more FOVs that the user did not count takes
+      the place of a section, and the merged section then bridges almost the section gap.
+- [x] The grouping is a Kruskal pass over all pairs of FOVs in `_preview.py`, written out, without
+      scipy: a slide has at most a few hundred FOVs, and the sizes of the groups at each merge are
+      simpler to track by hand than to read from a linkage matrix.
+- [x] Mosaic numbering: the sections first, by decreasing FOV count, then position, as now; then the
+      stray sections, in the same order. With `max_gap_px`, all groups in that order, as now. The
+      docstring of `hp.io.cosmx` states this numbering, so a stray section is recognizable without a
+      field of its own: its number is greater than `sections` in `mosaic_grouping`.
+- [x] This document is deleted in the last commit of the PR.
+
+## Open
+
+- [ ] Whether `mosaic_grouping` records `stray_fraction`, although that is not a setting. A proposal
+      for its fields is under [Target layout](#target-layout).
+- [ ] The margin in the diagnostics when no section bridges a gap, because all their FOVs touch: "no
+      gap inside the sections"?
+- [ ] The diagnostics for `sections=1`: which small groups count as far from the rest, without a
+      section gap. For example, report the largest gaps bridged and what they join, and leave the
+      judgement to the user.
+
+## Background
+
+### The grouping today
+
+- [`_mosaic_geometries`](https://github.com/saeyslab/harpy/blob/22c5e22/src/harpy/io/_cosmx/_preview.py#L156)
+  joins two FOVs when their gap along one axis is at most `adjacency_tolerance_px` while they overlap
+  along the other
+  ([the rule](https://github.com/saeyslab/harpy/blob/22c5e22/src/harpy/io/_cosmx/_preview.py#L236)),
+  with a union-find over all pairs. FOVs that meet only at a corner never join.
+- The default tolerance is 2% of the tile size, 85 px for 4256 px tiles
+  ([`_default_adjacency_tolerance_px`](https://github.com/saeyslab/harpy/blob/22c5e22/src/harpy/io/_cosmx/_preview.py#L278)).
+- `mosaic_mode="single"` places all FOVs in one canvas
+  ([`_preview_cosmx`](https://github.com/saeyslab/harpy/blob/22c5e22/src/harpy/io/_cosmx/_preview.py#L98)).
+- The settings live on
+  [`CosmxSample`](https://github.com/saeyslab/harpy/blob/22c5e22/src/harpy/io/_cosmx/_models.py#L72)
+  and [`_CosmxPreview`](https://github.com/saeyslab/harpy/blob/22c5e22/src/harpy/io/_cosmx/_models.py#L300).
+  They are recorded as `mosaic_grouping`
+  ([`_metadata.py`](https://github.com/saeyslab/harpy/blob/22c5e22/src/harpy/io/_cosmx/_metadata.py#L45))
+  and validated
+  ([`_validation.py`](https://github.com/saeyslab/harpy/blob/22c5e22/src/harpy/io/_cosmx/_validation.py#L606)).
+- The preview's diagnostics are logged at info level
+  ([`_log_prepared_samples`](https://github.com/saeyslab/harpy/blob/22c5e22/src/harpy/io/_cosmx/_reader.py#L549)).
+
+### What #299 found
+
+On an AtoMx export of 16 flowcells, each with two tissue sections of 42–86 FOVs:
+
+- The current rule fits all 16 flowcells only with a tolerance between 18,976 and 37,504 px. The
+  default of 85 px splits 9 of the 16 into 3–11 mosaics.
+- With `sections=2`, the proposal gives every flowcell its two sections, and the one off-tissue FOV,
+  in flowcell H, becomes a stray section. The margin ranges from 3.0 to over 300.
+- Small groups that belong to a section join it across at most 0.06 of the section gap; the one
+  stray lies at 0.63.
+- The sections are right for any `min_section_fovs` from 2 to 15; the smallest section has 17 FOVs.
+- k-means, Ward, complete and average linkage on FOV centres cut elongated sections early; complete
+  and average linkage also fail with a far stray. Single linkage fails only when the section gap
+  shrinks to about the largest gap inside a section, which the margin shows.
+
+## Target layout
+
+### `CosmxSample`
+
+```python
+CosmxSample(path, sections=2)                       # recommended: the number of tissue sections
+CosmxSample(path, sections=1)                       # one mosaic of all FOVs
+CosmxSample(path, max_gap_px=0)                     # FOVs whose edge-to-edge distance chains within 0 px
+CosmxSample(path, sections=12, min_section_fovs=1)  # small sections, such as TMA cores
+```
+
+It raises:
+
+- without `sections` and `max_gap_px`, or with both;
+- for `sections` below 1, `max_gap_px` below 0, or `min_section_fovs` below 1;
+- in the preview, for `sections` larger than the number of groups of at least `min_section_fovs`
+  FOVs, naming `min_section_fovs`;
+- in the preview, when the replay does not give exactly `sections` sections.
+
+### The coordinate-system record
+
+Proposal, see [Open](#open):
+
+```text
+coordinate_systems
+└── <sample>_<coordinate_system>_<n>
+    ├── ...                                  as now
+    └── mosaic_grouping                      the same in each coordinate system of a sample
+        ├── sections: <int> | None
+        ├── max_gap_px: <int> | None
+        └── min_section_fovs: <int> | None   with sections of 2 or more
+```
+
+`max_gap_px` is in pixels of the CosMx source, as `source_origin_px`. A mosaic whose number `<n>` is
+greater than `sections` is a stray section.
+
+### Diagnostics
+
+Per sample, logged at info level:
+
+- the number of sections and stray sections, and the section gap;
+- per section: its FOV count, the largest gap bridged inside it, and the two FOVs that gap joins;
+- the margin: the section gap over the largest gap bridged inside a section, strays excluded;
+- per stray section: its FOVs, its distance to the nearest section, and that distance as a fraction
+  of the section gap.
+
+Logged with `log.warning`: a margin below 2.
+
+## 0. Check before implementing
+
+- [ ] The gaps of #299 come from `RNA_FOV_Locations.csv`; the reader groups on the morphology TIFFs'
+      `X_mm`/`Y_mm`, rounded to pixels (`_discovery.py`, `_normalize_positions`). Confirm on
+      flowcell H, at least, that the reader's positions give the same section gap and the stray at
+      0.63 of it.
+
+## 1. The grouping
+
+In [`io/_cosmx/_preview.py`](../../src/harpy/io/_cosmx/_preview.py).
+
+- [ ] The edge-to-edge distances between all pairs of FOV rectangles.
+- [ ] The single-linkage merges, by Kruskal in the deterministic order: per merge, the gap, the two
+      FOVs it joins, and the FOV counts of the two groups.
+- [ ] With `sections` of 2 or more: the section gap, the replay with refused merges, the count check,
+      the stray sections, and the diagnostics and warnings.
+- [ ] With `sections=1`: one mosaic of all FOVs, and its diagnostics.
+- [ ] With `max_gap_px`: the groups of FOVs whose distances chain within `max_gap_px`.
+- [ ] Mosaic numbering as decided.
+- [ ] Remove the axis rule, `_default_adjacency_tolerance_px`, `_DEFAULT_ADJACENCY_TOLERANCE_FRACTION`
+      and `_single_mosaic_geometry`.
+- [ ] `_preview_cosmx` takes `sections`, `max_gap_px` and `min_section_fovs`, and returns the
+      warnings apart from the diagnostics.
+
+## 2. The models
+
+In [`io/_cosmx/_models.py`](../../src/harpy/io/_cosmx/_models.py).
+
+- [ ] `CosmxSample`: `sections`, `max_gap_px` and `min_section_fovs` replace `mosaic_mode` and
+      `adjacency_tolerance_px`, with the checks and the docstring.
+- [ ] `_CosmxPreview`: the settings and the warnings, with their checks. Which groups are stray
+      sections stays inside the grouping, for the numbering and the diagnostics; it is not a field of
+      the preview or of `_CosmxMosaicGeometry`.
+- [ ] `_CosmxMosaicGeometry`: a docstring that no longer speaks of the configured adjacency rule.
+- [ ] Remove `_MOSAIC_MODES` and `_MosaicMode`.
+
+## 3. The record and its validation
+
+- [ ] `_coordinate_system_record` (`_metadata.py`) writes the new `mosaic_grouping`.
+- [ ] `_validate_coordinate_system_record` (`_validation.py`) checks it. `mosaic_grouping` stays in
+      `_RUN_FIELDS`.
+
+## 4. The reader
+
+- [ ] `_prepare_cosmx_samples` passes the new settings to the preview.
+- [ ] `_log_prepared_samples` logs the preview's warnings with `log.warning`.
+- [ ] The docstring of `hp.io.cosmx`: the paragraph on mosaics, which points to `mosaic_mode` and
+      gets the numbering of sections and stray sections; the metadata tree; and the paragraph on
+      `mosaic_grouping`.
+
+## Tests
+
+Grouping, from #299:
+
+- [ ] Two blocks of FOVs, with holes inside each smaller than the gap between them: `sections=2`
+      gives the two blocks, with the expected section gap and margin.
+- [ ] A block selected in a staircase, whose FOVs touch only at corners, is one section.
+- [ ] A single FOV between the blocks, further from both than a quarter of the gap between them, is a
+      stray section, not counted in `sections`.
+- [ ] A single FOV further from the blocks than the gap between them is a stray section, also not
+      counted.
+- [ ] A fragment of 1–4 FOVs close to a block joins it.
+- [ ] A fragment of `min_section_fovs` or more FOVs joins its block at any gap below the section gap.
+
+Grouping, added:
+
+- [ ] Small groups join through a fragment that has already joined the section, as in the replay.
+- [ ] `sections=1` gives one mosaic, also with a far FOV.
+- [ ] `max_gap_px=0`: FOVs that touch join, also at a corner; FOVs 1 px apart do not.
+- [ ] Small sections with a lower `min_section_fovs`.
+- [ ] The count check raises, for example on a tie at the section gap.
+- [ ] A margin below 2 is logged as a warning.
+- [ ] Mosaic numbering: sections by size, then stray sections.
+
+Settings and records:
+
+- [ ] `CosmxSample` raises without a choice, with both, and for values out of range.
+- [ ] The preview raises for `sections` larger than possible, naming `min_section_fovs`.
+- [ ] The reader writes the new `mosaic_grouping`; the validator accepts it, and rejects one with
+      missing fields or wrong types.
+- [ ] The existing tests that use the fixture's two mosaics (FOVs 1 and 2 touch, FOV 3 is far) pass
+      `max_gap_px=0`.
+
+## Implementation order
+
+1. [ ] The check in section 0, on the 16 flowcells.
+2. [ ] The grouping and its tests (section 1).
+3. [ ] The models and the preview (section 2).
+4. [ ] The record and its validation (section 3).
+5. [ ] The reader and its docstrings (section 4); the existing tests; the CosMx tests.
+
+## Limitations
+
+- With `sections=1` there is no section gap, so strays are not split off.
+- The window for `stray_fraction` is well supported on the side of normal fragments, but on the
+  stray side it rests on one FOV.
+- Single linkage chains: a line of FOVs running between two sections would join them. The margin
+  shows how close a sample is to that.
+
+## Out of scope
+
+- Guessing the number of sections.
+- A reference for strays with `sections=1`, such as the size of the section.
+- A public `stray_fraction`.
+
+## Log
+
+- 2026-11-29: spec created from #299 and its review; decisions taken on the required choice,
+  `sections=1`, a public `min_section_fovs`, a private `stray_fraction`, and the `stray` field.
+- 2026-11-29: no `stray` field after all, and no outcome in `mosaic_grouping`: the record holds only
+  the settings. A stray section is recognizable by its number, greater than `sections`.
