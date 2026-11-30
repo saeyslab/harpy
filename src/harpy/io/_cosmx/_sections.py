@@ -17,8 +17,8 @@ from harpy.io._cosmx._models import _CosmxFovPosition
 # section gap; further away, it is a stray section. In #299, fragments of a section join it across at most
 # 0.06 of the section gap, and the one stray lies at 0.63.
 _STRAY_FRACTION = 0.25
-# Below this margin, the section gap over the largest gap bridged inside a section, the sections are hard
-# to tell from gaps inside a section, and the grouping is logged with a warning.
+# Below this margin, defined in the docstring of _section_grouping, the sections are hard to tell from
+# gaps inside a section, and the grouping is logged with a warning.
 _MARGIN_WARNING = 2.0
 
 
@@ -132,9 +132,12 @@ def _group_fovs(
                                    further from section 1 than a quarter of the
                                    section gap.
 
-    The margin, the section gap over the largest gap bridged inside a section,
-    here the hole between FOVs 3 and 4, is logged, with a warning below
-    ``_MARGIN_WARNING``.
+    The margin, the section gap over the largest gap bridged inside any
+    section, here 2,150 / 150 px, the hole between FOVs 3 and 4, is logged,
+    with a warning below ``_MARGIN_WARNING``; see :func:`_section_grouping`.
+    Like any single linkage, the grouping chains: a line of FOVs running
+    between two sections joins them; the margin shows how close a sample is
+    to that.
 
     Parameters
     ----------
@@ -281,9 +284,18 @@ def _section_grouping(
        FOVs in one group; undoing the ``sections - 1`` largest merges between
        section candidates leaves ``sections`` groups. The smallest of those
        undone merges is the section gap: the replay keeps every merge below
-       it. Merges of smaller groups do not count, so that a far stray cannot
-       take the place of a gap between sections. The section gap is known only
-       once all merges are, hence a second pass.
+       it. In plain terms, it is the smallest gap single linkage must bridge to
+       join two sections, between the nearest FOVs at that step, in source
+       pixels: usually the smallest distance between two sections. A stray
+       between two sections can make it smaller, as the chain through the stray
+       is then the shorter bridge. The cut stays correct, but the stray
+       threshold gets stricter and the margin lower, on the side of caution.
+       The section gap is deliberately not recomputed without the strays: one
+       number drives the cut, the stray threshold, the margin and the log, so
+       that the log matches the rules applied. Merges of smaller groups do not
+       count, so that a far stray cannot take the place of a gap between
+       sections. The section gap is known only once all merges are, hence a
+       second pass.
 
        For example, three blocks A, B and C of at least ``min_section_fovs``
        FOVs each, with a hole that splits A into two such halves::
@@ -318,6 +330,16 @@ def _section_grouping(
     sections, the others stray sections. The merges the replay performs give
     the diagnostics: the largest gap bridged inside each section, and the
     margin.
+
+    The margin measures how clearly the sections stand apart, as one number
+    per sample::
+
+        margin = section gap / max(largest gap bridged inside each section)
+
+    In the example of :func:`_group_fovs`: 2,150 / 150 ≈ 14.3. Below
+    ``_MARGIN_WARNING``, 2, the sections lie less than twice as far apart as
+    the widest gap inside one of them, and the grouping is logged with a
+    warning. When no section bridges a gap, there is no margin.
 
     Raises
     ------
@@ -392,7 +414,10 @@ def _section_grouping(
         diagnostics.append("No gap inside the sections.")
     else:
         margin = section_gap / largest_inside.gap
-        diagnostics.append(f"Margin: {margin:.1f}, the section gap over the largest gap bridged inside a section.")
+        diagnostics.append(
+            f"Margin: {margin:.1f}, the section gap, {_px(section_gap)}, over the largest gap bridged inside a "
+            f"section, {_px(largest_inside.gap)}."
+        )
         if margin < _MARGIN_WARNING:
             warnings.append(
                 f"The section gap, {_px(section_gap)}, is only {margin:.1f} times the largest gap bridged inside "

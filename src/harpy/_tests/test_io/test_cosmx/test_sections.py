@@ -90,7 +90,7 @@ def test_group_fovs_docstring_example() -> None:
         "Grouped 13 FOVs into 2 sections and 1 stray section, cut at a section gap of 2,150 px.",
         "Mosaic 1: a section of 6 FOVs; largest gap bridged inside it: 150 px, between FOVs 3 and 4.",
         "Mosaic 2: a section of 6 FOVs; no gap bridged inside it.",
-        "Margin: 14.3, the section gap over the largest gap bridged inside a section.",
+        "Margin: 14.3, the section gap, 2,150 px, over the largest gap bridged inside a section, 150 px.",
         "Mosaic 3: a stray section of FOV 7, 800 px from the nearest section, 0.37 of the section gap.",
     )
     assert grouping.warnings == ()
@@ -107,7 +107,7 @@ def test_group_fovs_cuts_two_blocks_with_holes_apart() -> None:
         "Grouped 12 FOVs into 2 sections and 0 stray sections, cut at a section gap of 1,300 px.",
         "Mosaic 1: a section of 6 FOVs; largest gap bridged inside it: 100 px, between FOVs 3 and 4.",
         "Mosaic 2: a section of 6 FOVs; largest gap bridged inside it: 50 px, between FOVs 9 and 10.",
-        "Margin: 13.0, the section gap over the largest gap bridged inside a section.",
+        "Margin: 13.0, the section gap, 1,300 px, over the largest gap bridged inside a section, 100 px.",
     )
     assert grouping.warnings == ()
 
