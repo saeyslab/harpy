@@ -290,15 +290,44 @@ class _CosmxMosaicGeometry:
 
 @dataclass(frozen=True)
 class _CosmxPreview:
+    """The planned FOV selection and mosaics of one sample, before any payload is read.
+
+    Attributes
+    ----------
+    manifest
+        Discovered files, positions and run metadata of the sample.
+    included_fovs
+        Sorted FOVs that are read: requested, with a stage position, and with
+        a source for every enabled product.
+    excluded_fovs
+        Sorted FOVs of the manifest that are not read.
+    unpositioned_fovs
+        Sorted FOVs without a stage position, as they have no morphology TIFF;
+        they are always excluded.
+    mosaics
+        One geometry per group of the grouping, numbered from 1: the sections
+        first, then the stray sections.
+    diagnostics
+        Messages to log at info level, from discovery, selection and grouping.
+    sections, min_section_fovs
+        The grouping settings; see :func:`~harpy.io._cosmx._sections._group_fovs`.
+    warnings
+        Messages to log as warnings, from the grouping.
+    products
+        Products enabled for this read; FOV availability is intersected across
+        them.
+    """
+
     manifest: _CosmxManifest
     included_fovs: tuple[int, ...]
     excluded_fovs: tuple[int, ...]
     unpositioned_fovs: tuple[int, ...]
     mosaics: tuple[_CosmxMosaicGeometry, ...]
     diagnostics: tuple[str, ...]
+    sections: int
+    min_section_fovs: int
+    warnings: tuple[str, ...] = ()
     products: tuple[str, ...] = _PRODUCTS
-    mosaic_mode: _MosaicMode = "spatial_groups"
-    adjacency_tolerance_px: int | None = 0
 
     def __post_init__(self) -> None:
         if not self.products or len(set(self.products)) != len(self.products):
@@ -308,18 +337,9 @@ class _CosmxPreview:
             raise ValueError(
                 f"Unknown CosMx preview products {sorted(unknown_products)}; expected a subset of {_PRODUCTS}."
             )
-        if self.mosaic_mode not in _MOSAIC_MODES:
-            raise ValueError(f"Unknown CosMx mosaic mode {self.mosaic_mode!r}; expected one of {_MOSAIC_MODES}.")
-        if self.mosaic_mode == "spatial_groups" and (
-            not isinstance(self.adjacency_tolerance_px, int)
-            or isinstance(self.adjacency_tolerance_px, bool)
-            or self.adjacency_tolerance_px < 0
-        ):
-            raise ValueError(
-                f"CosMx adjacency tolerance must be a nonnegative integer, found {self.adjacency_tolerance_px!r}."
-            )
-        if self.mosaic_mode == "single" and self.adjacency_tolerance_px is not None:
-            raise ValueError("CosMx single-mosaic mode does not use an adjacency tolerance.")
+        for name, value in (("sections", self.sections), ("min_section_fovs", self.min_section_fovs)):
+            if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+                raise ValueError(f"CosMx {name} must be a positive integer, found {value!r}.")
         _validate_sorted_unique_fovs(self.included_fovs, name="included FOVs")
         _validate_sorted_unique_fovs(self.excluded_fovs, name="excluded FOVs")
         _validate_sorted_unique_fovs(self.unpositioned_fovs, name="unpositioned FOVs")
@@ -347,6 +367,7 @@ class _CosmxPreview:
         mosaic_fovs = tuple(fov for mosaic in self.mosaics for fov in mosaic.fovs)
         if len(set(mosaic_fovs)) != len(mosaic_fovs) or set(mosaic_fovs) != included:
             raise ValueError("Every included CosMx FOV must belong to exactly one mosaic.")
+        _validate_section_mosaics(self.mosaics, sections=self.sections, min_section_fovs=self.min_section_fovs)
         _validate_preview_mosaics(self.manifest, self.mosaics, products=self.products)
 
     @property
@@ -407,6 +428,44 @@ def _validate_sorted_unique_fovs(fovs: tuple[int, ...], *, name: str) -> None:
         raise ValueError(f"CosMx {name} must be sorted and unique, found {fovs}.")
     for fov in fovs:
         _validate_fov(fov)
+
+
+def _validate_section_mosaics(
+    mosaics: tuple[_CosmxMosaicGeometry, ...],
+    *,
+    sections: int,
+    min_section_fovs: int,
+) -> None:
+    """Check the numbering of sections and stray sections.
+
+    Mosaics 1 to ``sections`` are the sections, and the mosaics after them the
+    stray sections. With ``sections`` of 2 or more, the sections have at least
+    ``min_section_fovs`` FOVs each, and the stray sections fewer. With
+    ``sections=1``, one mosaic holds all FOVs. Without FOVs, there are no
+    mosaics.
+    """
+    if not mosaics:
+        return
+    if sections == 1:
+        if len(mosaics) != 1:
+            raise ValueError(f"CosMx preview with sections=1 must have one mosaic, found {len(mosaics)}.")
+        return
+    if len(mosaics) < sections:
+        raise ValueError(
+            f"CosMx preview with sections={sections} must have at least {sections} mosaics, found {len(mosaics)}."
+        )
+    small_sections = [mosaic.mosaic for mosaic in mosaics[:sections] if len(mosaic.fovs) < min_section_fovs]
+    if small_sections:
+        raise ValueError(
+            f"CosMx mosaics {small_sections} are sections, numbered up to sections={sections}, but have fewer "
+            f"than min_section_fovs={min_section_fovs} FOVs."
+        )
+    large_strays = [mosaic.mosaic for mosaic in mosaics[sections:] if len(mosaic.fovs) >= min_section_fovs]
+    if large_strays:
+        raise ValueError(
+            f"CosMx mosaics {large_strays} are stray sections, numbered after sections={sections}, but have "
+            f"min_section_fovs={min_section_fovs} FOVs or more."
+        )
 
 
 def _validate_preview_mosaics(

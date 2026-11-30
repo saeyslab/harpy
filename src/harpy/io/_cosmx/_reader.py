@@ -280,8 +280,9 @@ def cosmx(
     0, raises.
 
     FOV selection is permissive for known FOVs. For each sample, the reader
-    intersects requested and positioned FOVs with availability across all
-    enabled modalities. Known requested FOVs that do not satisfy that
+    intersects requested and positioned FOVs (FOVs with a morphology TIFF,
+    which gives their stage position) with availability across all enabled
+    modalities. Known requested FOVs that do not satisfy that
     intersection are excluded, reported through logging, and not persisted as
     exclusion metadata. An ID absent from the manifest raises immediately, and
     a sample for which no requested FOV remains usable also raises.
