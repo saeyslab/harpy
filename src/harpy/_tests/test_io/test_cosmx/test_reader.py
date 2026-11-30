@@ -322,6 +322,16 @@ def test_cosmx_transcript_only_ignores_morphology_image_inconsistencies(
     }
 
 
+def test_cosmx_names_the_sample_in_grouping_errors(decoded_cosmx_path: Path, tmp_path: Path) -> None:
+    # The fixture has 3 FOVs, fewer than the default min_section_fovs of 5 for two sections.
+    with pytest.raises(
+        ValueError,
+        match=r"^CosMx sample 's1': Cannot group 3 FOVs into 2 sections of at least min_section_fovs=5 FOVs",
+    ):
+        cosmx({"s1": CosmxSample(decoded_cosmx_path, sections=2)}, tmp_path / "out.zarr", points=False)
+    assert not (tmp_path / "out.zarr").exists()
+
+
 def test_cosmx_rejects_configuration_errors_before_staging(decoded_cosmx_path: Path, tmp_path: Path) -> None:
     output = tmp_path / "invalid.zarr"
 

@@ -20,29 +20,46 @@ from harpy.io._cosmx._models import (
 from harpy.io._cosmx._preview import _preview_cosmx
 
 
-def test_cosmx_sample_copies_sequences_and_normalizes_single_mosaic_tolerance() -> None:
+def test_cosmx_sample_copies_sequences() -> None:
     fovs = [2, 1]
     channels = ["U", "B"]
 
-    sample = CosmxSample(
-        path="sample",
-        fovs=fovs,
-        channels=channels,
-        mosaic_mode="single",
-        adjacency_tolerance_px=42,
-    )
+    sample = CosmxSample(path="sample", sections=2, fovs=fovs, channels=channels)
     fovs.append(3)
     channels.append("G")
 
     assert sample.fovs == (2, 1)
     assert sample.channels == ("U", "B")
-    assert sample.adjacency_tolerance_px is None
+    assert (sample.sections, sample.min_section_fovs) == (2, 5)
+
+
+def test_cosmx_sample_requires_sections_as_a_keyword() -> None:
+    with pytest.raises(TypeError, match="missing 1 required keyword-only argument: 'sections'"):
+        CosmxSample(path="sample")  # type: ignore[call-arg]
+    with pytest.raises(TypeError, match="takes 2 positional arguments"):
+        CosmxSample("sample", 2)  # type: ignore[misc]
+
+
+@pytest.mark.parametrize(
+    ("updates", "name"),
+    [
+        ({"sections": 0}, "sections"),
+        ({"sections": True}, "sections"),
+        ({"sections": 1.5}, "sections"),
+        ({"min_section_fovs": 0}, "min_section_fovs"),
+    ],
+)
+def test_cosmx_sample_rejects_invalid_grouping_settings(updates: dict[str, object], name: str) -> None:
+    values = {"path": "sample", "sections": 2, **updates}
+
+    with pytest.raises(ValueError, match=rf"CosMx {name} must be a positive integer"):
+        CosmxSample(**values)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("coordinate_system", ["", "global-name", "1global", " global"])
 def test_cosmx_sample_rejects_invalid_coordinate_system_base(coordinate_system: str) -> None:
     with pytest.raises(ValueError, match="coordinate-system base name must match"):
-        CosmxSample(path="sample", coordinate_system=coordinate_system)
+        CosmxSample(path="sample", sections=1, coordinate_system=coordinate_system)
 
 
 def _run_metadata(**updates: object) -> _CosmxRunMetadata:
