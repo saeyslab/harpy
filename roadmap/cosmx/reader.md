@@ -20,7 +20,7 @@ relative paths without line numbers, as the code moves while it changes.
       #299: 0 when they touch or overlap, the gap along one axis when they overlap along the other,
       and the distance between the nearest corners otherwise. FOVs that meet at a corner are close.
 - [x] **`sections` is a required keyword-only field.** `CosmxSample` puts `KW_ONLY` after `path`
-      (Python 3.12 or later), so `sections` has no default, and every field after `path` is
+      (Python 3.10 or later), so `sections` has no default, and every field after `path` is
       keyword-only. Without `sections`, Python raises its own `TypeError`, "missing 1 required
       keyword-only argument: 'sections'"; the docstring of `sections` says to pass the number of
       tissue sections on the slide. A custom message would need `sections: int | None = None`, a
@@ -298,9 +298,13 @@ and 4 and the test updates land.
 
 In [`io/_cosmx/_models.py`](../../src/harpy/io/_cosmx/_models.py).
 
-- [ ] `CosmxSample`: `sections`, required and keyword-only after `KW_ONLY`, and `min_section_fovs`
+- [x] `CosmxSample`: `sections`, required and keyword-only after `KW_ONLY`, and `min_section_fovs`
       replace `mosaic_mode` and `adjacency_tolerance_px`, with the checks and the docstring. The
-      docstring of `sections` says to pass the number of tissue sections on the slide.
+      docstring of `sections` says to pass the number of tissue sections on the slide. Done together
+      with the first two tasks of section 4, the reader's call to `_preview_cosmx`, as the reader
+      reads the old fields; the reader then runs until it writes the records, section 3. In
+      `test_models.py`, the test of single-mode normalization gives way to tests of a missing
+      `sections`, of values out of range, of keyword-only fields, and of copied sequences.
 - [x] `_CosmxPreview`, in step 2 of section 1: `sections` and `min_section_fovs` as required fields,
       and `warnings`, default `()`, with their checks, replacing `mosaic_mode`,
       `adjacency_tolerance_px` and their checks; and the `_preview()` helper of `test_models.py`.
@@ -311,7 +315,7 @@ In [`io/_cosmx/_models.py`](../../src/harpy/io/_cosmx/_models.py).
       mosaics, the first `sections` with at least `min_section_fovs` FOVs each, the later ones fewer.
       A sanity check of the contract that a mosaic numbered above `sections` is a stray section; the
       grouping's count check already guarantees it for `_preview_cosmx`.
-- [ ] `_CosmxMosaicGeometry`: a docstring that no longer speaks of the configured adjacency rule.
+- [x] `_CosmxMosaicGeometry`: a docstring that no longer speaks of the configured adjacency rule.
 
 ## 3. The record and its validation
 
@@ -326,8 +330,10 @@ In [`io/_cosmx/_models.py`](../../src/harpy/io/_cosmx/_models.py).
 
 ## 4. The reader
 
-- [ ] `_prepare_cosmx_samples` passes the new settings to the preview.
-- [ ] Name the sample in the grouping's errors. They say "in this sample's `hp.io.CosmxSample`", but
+- [x] `_prepare_cosmx_samples` passes the new settings to the preview; with `CosmxSample`, section 2.
+- [x] Name the sample in the grouping's errors; with `CosmxSample`, section 2. It re-raises every
+      `ValueError` of the preview, so also the other errors of the selection name the sample. Tested in
+      `test_cosmx_names_the_sample_in_grouping_errors`. They say "in this sample's `hp.io.CosmxSample`", but
       `_group_fovs` does not know the sample; `_prepare_cosmx_samples` re-raises them prefixed with
       the sample ID, as `_log_prepared_samples` prefixes the log lines. It changes the call to
       `_preview_cosmx` anyway.
@@ -371,7 +377,7 @@ Grouping, added:
 
 Settings and records:
 
-- [ ] `CosmxSample` raises a `TypeError` without `sections`, and a `ValueError` for values out of
+- [x] `CosmxSample` raises a `TypeError` without `sections`, and a `ValueError` for values out of
       range; its fields after `path` are keyword-only.
 - [x] The preview raises when fewer than `sections - 1` merges join two section candidates, naming
       `min_section_fovs`: in `test_sections.py`, and through the preview in `test_preview.py`.
@@ -388,7 +394,8 @@ Settings and records:
 
 1. [ ] The check in section 0, on the 16 flowcells.
 2. [x] The grouping and its tests (section 1, step 1).
-3. [ ] The preview and the models (section 1, step 2, and section 2).
+3. [x] The preview and the models (section 1, step 2, and section 2), with the reader's call to the
+       preview (the first two tasks of section 4).
 4. [ ] The record and its validation (section 3).
 5. [ ] The reader and its docstrings (section 4); the existing tests; the CosMx tests.
 
@@ -457,3 +464,9 @@ Settings and records:
   `test_sections.py`, `test_preview.py` and `test_models.py` pass. As expected, the other CosMx
   tests fail, all on calls to `_preview_cosmx` without `sections` (88) or with `mosaic_mode` from the
   reader (64), until sections 3 and 4 and the test updates.
+- 2026-11-30: `_CosmxPreview` checks the numbering of sections and stray sections. The rest of
+  section 2 done, with the reader's call to the preview: `CosmxSample` has `sections`, required and
+  keyword-only, and `min_section_fovs`; the reader passes them, and names the sample in the errors
+  of the preview. The reader now runs until it writes the records, where `_metadata.py` still reads
+  `preview.mosaic_mode` (section 3). The other CosMx tests fail only for lack of `sections`: 88 calls
+  to `_preview_cosmx` and 68 to `CosmxSample`, until the test updates.
