@@ -25,8 +25,8 @@ def assign_cosmx_fovs(
     """Add the CosMx sample ID, mosaic number and FOV number of each row of a table to its ``.obs``, in place.
 
     For each segmentation mask that the table annotates, such as a custom
-    segmentation, on a mosaic (a group of adjacent FOVs stitched into one
-    image) written by :func:`harpy.io.cosmx`::
+    segmentation, on a mosaic written by :func:`harpy.io.cosmx` (a section or
+    stray section of FOVs, stitched into one image)::
 
         table.obsm["spatial_canonical"]          centers, in the mask's intrinsic frame
                   │
