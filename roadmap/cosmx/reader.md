@@ -279,14 +279,20 @@ Step 1, the pure grouping and its unit tests, in
 Step 2, in [`io/_cosmx/_preview.py`](../../src/harpy/io/_cosmx/_preview.py), with the part of
 section 2 for `_CosmxPreview`:
 
-- [ ] `_preview_cosmx` takes `sections`, without a default, and `min_section_fovs`, uses the grouping,
-      and returns the warnings apart from the diagnostics.
-- [ ] Remove the axis rule, `_mosaic_geometries`, `_default_adjacency_tolerance_px`,
+- [x] `_preview_cosmx` takes `sections`, without a default, and `min_section_fovs`, default 5 as on
+      `CosmxSample`, uses the grouping, and returns the warnings apart from the diagnostics. The
+      grouping's diagnostics replace the line on the adjacency tolerance; the line on excluded FOVs
+      stays.
+- [x] Remove the axis rule, `_mosaic_geometries`, `_default_adjacency_tolerance_px`,
       `_DEFAULT_ADJACENCY_TOLERANCE_FRACTION` and `_single_mosaic_geometry`, and their tests in
       `test_preview.py`.
-- [ ] Name the sample in the grouping's errors. They say "in this sample's `hp.io.CosmxSample`", but
-      `_group_fovs` does not know the sample; the reader re-raises them prefixed with the sample ID,
-      as `_log_prepared_samples` prefixes the log lines.
+- [x] The preview tests: remove those of the axis rule, the default and configurable tolerance,
+      single mode and invalid tolerances; pass the grouping in the others, where corner contact now
+      joins FOVs; add a `sections=1` preview of all FOVs, and the warnings reaching the preview.
+
+After step 2, `test_sections.py`, `test_preview.py` and `test_models.py` pass. The reader, which still
+passes `mosaic_mode` to `_preview_cosmx`, and every test that builds a store fail until sections 3
+and 4 and the test updates land.
 
 ## 2. The models
 
@@ -295,21 +301,36 @@ In [`io/_cosmx/_models.py`](../../src/harpy/io/_cosmx/_models.py).
 - [ ] `CosmxSample`: `sections`, required and keyword-only after `KW_ONLY`, and `min_section_fovs`
       replace `mosaic_mode` and `adjacency_tolerance_px`, with the checks and the docstring. The
       docstring of `sections` says to pass the number of tissue sections on the slide.
-- [ ] `_CosmxPreview`: the settings and the warnings, with their checks. Which groups are stray
-      sections stays inside the grouping, for the numbering and the diagnostics; it is not a field of
-      the preview or of `_CosmxMosaicGeometry`.
+- [x] `_CosmxPreview`, in step 2 of section 1: `sections` and `min_section_fovs` as required fields,
+      and `warnings`, default `()`, with their checks, replacing `mosaic_mode`,
+      `adjacency_tolerance_px` and their checks; and the `_preview()` helper of `test_models.py`.
+      Which groups are stray sections stays inside the grouping, for the numbering and the
+      diagnostics; it is not a field of the preview or of `_CosmxMosaicGeometry`.
+- [x] `_CosmxPreview` checks the numbering of sections and stray sections
+      (`_validate_section_mosaics`): with `sections=1`, one mosaic; otherwise at least `sections`
+      mosaics, the first `sections` with at least `min_section_fovs` FOVs each, the later ones fewer.
+      A sanity check of the contract that a mosaic numbered above `sections` is a stray section; the
+      grouping's count check already guarantees it for `_preview_cosmx`.
 - [ ] `_CosmxMosaicGeometry`: a docstring that no longer speaks of the configured adjacency rule.
-- [ ] Remove `_MOSAIC_MODES` and `_MosaicMode`.
 
 ## 3. The record and its validation
 
 - [ ] `_coordinate_system_record` (`_metadata.py`) writes the new `mosaic_grouping`.
 - [ ] `_validate_coordinate_system_record` (`_validation.py`) checks it. `mosaic_grouping` stays in
       `_RUN_FIELDS`.
+- [ ] To decide: whether the validator also checks the numbering of sections and stray sections on
+      a written store, from each record's `fovs` and `mosaic_grouping`, as `_CosmxPreview` does.
+- [ ] Remove `_MOSAIC_MODES` and `_MosaicMode` (`_models.py`), once the validator no longer checks
+      the old `mode` and `CosmxSample` no longer has `mosaic_mode`: `_validation.py` imports
+      `_MOSAIC_MODES`, so removing them earlier breaks the import of `harpy.io._cosmx`.
 
 ## 4. The reader
 
 - [ ] `_prepare_cosmx_samples` passes the new settings to the preview.
+- [ ] Name the sample in the grouping's errors. They say "in this sample's `hp.io.CosmxSample`", but
+      `_group_fovs` does not know the sample; `_prepare_cosmx_samples` re-raises them prefixed with
+      the sample ID, as `_log_prepared_samples` prefixes the log lines. It changes the call to
+      `_preview_cosmx` anyway.
 - [ ] `_log_prepared_samples` logs the preview's warnings with `log.warning`.
 - [ ] The docstring of `hp.io.cosmx`: the paragraph on mosaics, which points to `mosaic_mode` and
       gets the numbering of sections and stray sections; the metadata tree; and the paragraph on
@@ -352,16 +373,16 @@ Settings and records:
 
 - [ ] `CosmxSample` raises a `TypeError` without `sections`, and a `ValueError` for values out of
       range; its fields after `path` are keyword-only.
-- [ ] The preview raises when fewer than `sections - 1` merges join two section candidates, naming
-      `min_section_fovs`.
-- [ ] The preview raises when the section gap is 0, as with `sections=2` for a block whose FOVs all
-      touch, and suggests `sections=1`.
+- [x] The preview raises when fewer than `sections - 1` merges join two section candidates, naming
+      `min_section_fovs`: in `test_sections.py`, and through the preview in `test_preview.py`.
+- [x] The preview raises when the section gap is 0, as with `sections=2` for a block whose FOVs all
+      touch, and suggests `sections=1`: in `test_sections.py`; the preview passes the error on.
 - [ ] The reader writes the new `mosaic_grouping`; the validator accepts it, and rejects one with
       missing fields or wrong types.
 - [ ] The existing tests that build a preview or a `CosmxSample`, about 78 calls, pass their grouping:
-      the fixture's full selection (FOVs 1 and 2 touch, FOV 3 is far) `sections=2,
-min_section_fovs=1`, and a selection of one group, such as `fovs=(1,)` or `fovs=(1, 2)`,
-      `sections=1`.
+      the fixture's full selection (FOVs 1 and 2 touch, FOV 3 is far) `sections=2` with
+      `min_section_fovs=1`, and a selection of one group, such as `fovs=(1,)` or `fovs=(1, 2)`,
+      `sections=1`. Done for `test_preview.py` and `test_models.py` in step 2.
 
 ## Implementation order
 
@@ -427,3 +448,12 @@ min_section_fovs=1`, and a selection of one group, such as `fovs=(1,)` or `fovs=
   with both numbers in its log line. Kept one section gap for the cut, the stray threshold, the
   margin and the log; a stray between two sections lowers it, recorded under Limitations and to be
   checked in section 0.
+- 2026-11-30: readiness review of step 2. Removing `_MOSAIC_MODES` and `_MosaicMode` moves to
+  section 3, as `_validation.py` imports them; naming the sample in the grouping's errors moves to
+  section 4, with the reader's call to `_preview_cosmx`. `_CosmxPreview` requires `sections` and
+  `min_section_fovs`; `_preview_cosmx` defaults `min_section_fovs` to 5.
+- 2026-11-30: step 2 done. `_preview_cosmx` groups with `_group_fovs`; `_CosmxPreview` holds
+  `sections`, `min_section_fovs` and `warnings`; the old grouping and its tests are gone.
+  `test_sections.py`, `test_preview.py` and `test_models.py` pass. As expected, the other CosMx
+  tests fail, all on calls to `_preview_cosmx` without `sections` (88) or with `mosaic_mode` from the
+  reader (64), until sections 3 and 4 and the test updates.
