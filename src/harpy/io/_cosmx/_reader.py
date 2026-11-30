@@ -573,13 +573,17 @@ def _prepare_cosmx_samples(
         manifest = _discover_cosmx(config.path, products=products)
         _validate_source_output_paths(manifest.root, output)
         requested_fovs = manifest.fov_ids if config.fovs is None else tuple(sorted({int(fov) for fov in config.fovs}))
-        preview = _preview_cosmx(
-            manifest,
-            fovs=requested_fovs,
-            products=products,
-            mosaic_mode=config.mosaic_mode,
-            adjacency_tolerance_px=config.adjacency_tolerance_px,
-        )
+        try:
+            preview = _preview_cosmx(
+                manifest,
+                fovs=requested_fovs,
+                products=products,
+                sections=config.sections,
+                min_section_fovs=config.min_section_fovs,
+            )
+        except ValueError as error:
+            # The grouping's messages point to "this sample's hp.io.CosmxSample": name the sample.
+            raise ValueError(f"CosMx sample {sample_id!r}: {error}") from error
         if not preview.mosaics:
             raise ValueError(
                 f"CosMx sample {sample_id!r} has no common positioned FOVs for the requested selection and "

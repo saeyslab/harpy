@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import KW_ONLY, dataclass
 from pathlib import Path
 from typing import Literal
 
@@ -35,13 +35,26 @@ class CosmxSample:
     ``coordinate_system`` is a base name. The reader prefixes it with the
     sample identifier supplied to :func:`harpy.io.cosmx` and appends the mosaic
     number. General FOV and channel sequences are copied to tuples so this
-    frozen configuration never retains caller-owned mutable lists.
+    frozen configuration never retains caller-owned mutable lists. All fields
+    after ``path`` are keyword-only.
 
     Parameters
     ----------
     path
         Decoded CosMx run directory, or a parent containing exactly one
         decoded run.
+    sections
+        Number of tissue sections on the slide; required. The reader groups the
+        FOVs into this many sections, one mosaic each, by the gaps between
+        them; ``sections=1`` places all FOVs in one mosaic. Groups of fewer
+        than ``min_section_fovs`` FOVs far from every section, such as FOVs
+        placed off the tissue, become stray sections, each a mosaic of its own,
+        numbered after the sections. The log reports the grouping, and how to
+        change it.
+    min_section_fovs
+        Smallest number of FOVs of a section. Lower it for samples with small
+        sections, such as TMA cores; with ``1``, every group counts as a
+        section, and none is a stray section.
     fovs
         Optional requested FOV numbers. An ID absent from the run manifest
         raises an error. A known requested FOV that lacks a position or a
@@ -51,13 +64,6 @@ class CosmxSample:
         Optional morphology channel IDs or unambiguous biological names.
         Selection preserves acquisition order and has no effect when morphology
         ingestion is disabled.
-    mosaic_mode
-        ``"spatial_groups"`` derives separate adjacency-based mosaics;
-        ``"single"`` places every included FOV in one bounding canvas.
-    adjacency_tolerance_px
-        Maximum FOV gap bridged in spatial-group mode. ``None`` selects the
-        reader default. The value is normalized to ``None`` in single-mosaic
-        mode because adjacency grouping is not performed.
     coordinate_system
         Base name for this sample's coordinate systems, one per mosaic, in
         pixels. It must match ``^[A-Za-z][A-Za-z0-9_]*$``.
@@ -67,10 +73,11 @@ class CosmxSample:
     """
 
     path: str | Path
+    _: KW_ONLY
+    sections: int
+    min_section_fovs: int = 5
     fovs: Sequence[int] | None = None
     channels: Sequence[str] | None = None
-    mosaic_mode: _MosaicMode = "spatial_groups"
-    adjacency_tolerance_px: int | None = None
     coordinate_system: str = "global"
     flip_x: bool = True
     flip_y: bool = False
@@ -81,19 +88,9 @@ class CosmxSample:
         if self.channels is not None:
             channels = (self.channels,) if isinstance(self.channels, str) else tuple(self.channels)
             object.__setattr__(self, "channels", channels)
-        if self.mosaic_mode not in _MOSAIC_MODES:
-            raise ValueError(f"Unknown CosMx mosaic mode {self.mosaic_mode!r}; expected one of {_MOSAIC_MODES}.")
-        if self.mosaic_mode == "single":
-            object.__setattr__(self, "adjacency_tolerance_px", None)
-        elif self.adjacency_tolerance_px is not None and (
-            not isinstance(self.adjacency_tolerance_px, int)
-            or isinstance(self.adjacency_tolerance_px, bool)
-            or self.adjacency_tolerance_px < 0
-        ):
-            raise ValueError(
-                "CosMx adjacency tolerance must be a nonnegative integer or None, "
-                f"found {self.adjacency_tolerance_px!r}."
-            )
+        for name, value in (("sections", self.sections), ("min_section_fovs", self.min_section_fovs)):
+            if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+                raise ValueError(f"CosMx {name} must be a positive integer, found {value!r}.")
         _validate_identifier(self.coordinate_system, name="coordinate-system base name")
 
 
@@ -222,13 +219,13 @@ class _CosmxManifest:
 
 @dataclass(frozen=True)
 class _CosmxMosaicGeometry:
-    """Geometry of one derived spatial group of nearby CosMx FOVs.
+    """Geometry of one mosaic: a section or a stray section of CosMx FOVs.
 
-    The FOVs form one connected mosaic group under the configured adjacency
-    rule. Harpy derives the group from where the tiles lie: it is not a region
-    defined in the CosMx software, and need not match a tissue section or
-    other biological structure. ``fovs``, ``shape`` and ``fov_bounds_px``
-    follow from the tiles.
+    The FOVs are one group of :func:`~harpy.io._cosmx._sections._group_fovs`.
+    Harpy derives the group from where the tiles lie: it is not a region
+    defined in the CosMx software, and a section need not match a tissue
+    section exactly. ``fovs``, ``shape`` and ``fov_bounds_px`` follow from the
+    tiles.
 
     Attributes
     ----------
