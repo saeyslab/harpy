@@ -43,8 +43,8 @@ def _coordinate_system_record(
         "source_origin_px": {"x": mosaic.origin_x_px, "y": mosaic.origin_y_px},
         "orientation": {"flip_x": flip_x, "flip_y": flip_y},
         "mosaic_grouping": {
-            "mode": preview.mosaic_mode,
-            "adjacency_tolerance_px": preview.adjacency_tolerance_px,
+            "sections": preview.sections,
+            "min_section_fovs": preview.min_section_fovs,
         },
     }
     if preview.manifest.run.acquisition_timestamp is not None:

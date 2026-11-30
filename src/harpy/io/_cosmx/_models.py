@@ -5,7 +5,6 @@ import re
 from collections.abc import Sequence
 from dataclasses import KW_ONLY, dataclass
 from pathlib import Path
-from typing import Literal
 
 import numpy as np
 
@@ -23,8 +22,6 @@ _PRODUCTS = (
     _TRANSCRIPTS_PRODUCT,
 )
 _INSTANCE_ID_DTYPE = np.dtype(np.uint32)
-_MOSAIC_MODES = ("spatial_groups", "single")
-_MosaicMode = Literal["spatial_groups", "single"]
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 
 

@@ -22,7 +22,7 @@ from harpy.io._cosmx._models import _TRANSCRIPTS_PRODUCT
 @pytest.fixture
 def ingestible_cosmx_path(decoded_cosmx_path: Path) -> Path:
     """Populate positioned synthetic FOVs with minimal valid transcripts."""
-    preview = _reader._preview_cosmx(_reader._discover_cosmx(decoded_cosmx_path))
+    preview = _reader._preview_cosmx(_reader._discover_cosmx(decoded_cosmx_path), sections=2, min_section_fovs=1)
     for fov in preview.included_fovs:
         path = preview.manifest.fovs_by_id[fov].transcripts
         assert path is not None
@@ -47,7 +47,7 @@ def test_cosmx_reads_one_sample_with_sample_scoped_names_and_metadata(
     output = tmp_path / "cosmx.zarr"
 
     sdata = cosmx(
-        {"sample_a": CosmxSample(path=ingestible_cosmx_path)},
+        {"sample_a": CosmxSample(path=ingestible_cosmx_path, sections=2, min_section_fovs=1)},
         output,
         image_chunks=(1, 4, 4),
         labels_chunks=(4, 4),
@@ -90,7 +90,7 @@ def test_cosmx_reads_one_sample_with_sample_scoped_names_and_metadata(
         assert record["mosaic"] == mosaic
         assert record["fovs"] == [int(fov) for fov in bounds]
         assert record["fov_bounds"] == bounds
-        assert record["mosaic_grouping"] == {"mode": "spatial_groups", "adjacency_tolerance_px": 1}
+        assert record["mosaic_grouping"] == {"sections": 2, "min_section_fovs": 1}
     # Element records hold only their own fields.
     assert metadata["images"]["sample_a_morphology_image_mosaic_1"].keys() == {"channels"}
     assert metadata["labels"]["sample_a_instance_labels_mosaic_1"].keys() == {"instance_id_encoding"}
@@ -128,18 +128,18 @@ def test_cosmx_writes_two_samples_with_independent_configuration(
         {
             "sample_a": CosmxSample(
                 path=ingestible_cosmx_path,
+                sections=1,
+                min_section_fovs=2,
                 fovs=[1, 2],
                 channels=["U"],
-                adjacency_tolerance_px=0,
                 coordinate_system="pixels",
                 flip_x=False,
             ),
             "sample_b": CosmxSample(
                 path=ingestible_cosmx_path,
+                sections=1,
                 fovs=[3],
                 channels=["B"],
-                mosaic_mode="single",
-                adjacency_tolerance_px=99,
                 flip_y=True,
             ),
         },
@@ -166,10 +166,10 @@ def test_cosmx_writes_two_samples_with_independent_configuration(
     assert set(metadata) == {"sample_a_pixels_1", "sample_b_global_1"}
     assert metadata["sample_a_pixels_1"]["sample_id"] == "sample_a"
     assert metadata["sample_a_pixels_1"]["orientation"] == {"flip_x": False, "flip_y": False}
-    assert metadata["sample_a_pixels_1"]["mosaic_grouping"] == {"mode": "spatial_groups", "adjacency_tolerance_px": 0}
+    assert metadata["sample_a_pixels_1"]["mosaic_grouping"] == {"sections": 1, "min_section_fovs": 2}
     assert metadata["sample_b_global_1"]["sample_id"] == "sample_b"
     assert metadata["sample_b_global_1"]["orientation"] == {"flip_x": True, "flip_y": True}
-    assert metadata["sample_b_global_1"]["mosaic_grouping"] == {"mode": "single", "adjacency_tolerance_px": None}
+    assert metadata["sample_b_global_1"]["mosaic_grouping"] == {"sections": 1, "min_section_fovs": 5}
 
 
 def test_cosmx_deduplicates_identical_feature_panels_across_samples(
