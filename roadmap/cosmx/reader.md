@@ -225,8 +225,9 @@ Per sample, logged at info level:
 
 - the number of sections and stray sections, and the section gap;
 - per section: its FOV count, the largest gap bridged inside it, and the two FOVs that gap joins;
-- the margin: the section gap over the largest gap bridged inside a section, strays excluded; or "no
-  gap inside the sections" when no section bridges a gap;
+- the margin, one number per sample,
+  `section gap / max(largest gap bridged inside each section)`, strays excluded, with both numbers in
+  the line; or "no gap inside the sections" when no section bridges a gap;
 - per stray section: its FOVs, its distance to the nearest section, and that distance as a fraction
   of the section gap.
 
@@ -255,7 +256,8 @@ sections=1 in this sample's hp.io.CosmxSample.
 - [ ] The gaps of #299 come from `RNA_FOV_Locations.csv`; the reader groups on the morphology TIFFs'
       `X_mm`/`Y_mm`, rounded to pixels (`_discovery.py`, `_normalize_positions`). Confirm on
       flowcell H, at least, that the reader's positions give the same section gap and the stray at
-      0.63 of it.
+      0.63 of it. Check also, on the 16 flowcells, whether a stray lies between two sections, as a
+      stepping stone that lowers the section gap; see [Limitations](#limitations).
 
 ## 1. The grouping
 
@@ -376,6 +378,17 @@ min_section_fovs=1`, and a selection of one group, such as `fovs=(1,)` or `fovs=
   stray side it rests on one FOV.
 - Single linkage chains: a line of FOVs running between two sections would join them. The margin
   shows how close a sample is to that.
+- A stray between two sections is a stepping stone. The section gap is fixed in the first pass,
+  before strays are known, so single linkage reaches one section from the other through the stray,
+  and the section gap is the larger of the two steps, smaller than the distance between the sections
+  themselves. In `test_group_fovs_splits_off_a_stray_between_the_sections`, the sections lie
+  2,000 px apart, but the section gap is 1,000 px, from the stray to the second section. The cut
+  stays correct; the stray threshold is stricter and the margin lower, on the side of caution. One
+  stray halfway between two sections halves the section gap; fragments of fewer than
+  `min_section_fovs` FOVs, which join their section across at most 0.06 of it in #299, still join.
+  Several strays in a chain between two sections lower it further. One number drives the cut, the
+  stray threshold, the margin and the log, so that the log can be checked against the rules applied;
+  the distance between the sections themselves is not reported.
 
 ## Out of scope
 
@@ -409,3 +422,8 @@ min_section_fovs=1`, and a selection of one group, such as `fovs=(1,)` or `fovs=
 - 2026-11-29: a diagram of an example in the docstring of `_group_fovs`, with a test that reproduces
   it. Moved the grouping to its own module, `_sections.py`, and its tests to `test_sections.py`;
   `_preview.py` and `test_preview.py` are back to their state at 22c5e22 until step 2.
+- 2026-11-30: worked examples with tests in the docstrings of `_single_linkage_merges` and
+  `_section_grouping`, a schematic of the distance in `_fov_distances`, and the margin's formula,
+  with both numbers in its log line. Kept one section gap for the cut, the stray threshold, the
+  margin and the log; a stray between two sections lowers it, recorded under Limitations and to be
+  checked in section 0.
