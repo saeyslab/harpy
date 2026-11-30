@@ -74,8 +74,9 @@ def cosmx(
     canvas: one per tissue section, and one per stray section, a small group
     of FOVs far from every section, such as FOVs placed off the tissue.
     ``sections`` and ``min_section_fovs`` of :class:`CosmxSample` set the
-    grouping. The log reports it for each sample, and warns when the sections
-    lie close together for the gaps inside them.
+    grouping, which the Notes of :class:`CosmxSample` explain. The log reports
+    the grouping of each sample, and warns when the sections lie close
+    together for the gaps inside them.
 
     Harpy numbers the mosaics of a sample, not CosMx. The numbers count from
     1: first the sections, in order of decreasing FOV count, then the stray

@@ -69,9 +69,10 @@ def test_section_grouping_docstring_example(
 
 
 def test_group_fovs_docstring_example() -> None:
-    # The example drawn in the docstring of _group_fovs. The hole between FOVs 3 and 4 is 150 px, the gap
-    # to the fragment FOV 6 100 px, and the section gap, between FOVs 6 and 8, 2,150 px. FOV 7 lies 800 px
-    # below FOV 3, 0.37 of the section gap.
+    # The example drawn in the docstring of _group_fovs, and in the Notes of hp.io.CosmxSample: a change to
+    # it changes both docstrings. The hole between FOVs 3 and 4 is 150 px, the gap to the fragment FOV 6
+    # 100 px, and the section gap, between FOVs 6 and 8, 2,150 px. FOV 7 lies 800 px below FOV 3, 0.37 of
+    # the section gap.
     positions = _positions(
         {
             **_row(1, [0, 100, 200]),

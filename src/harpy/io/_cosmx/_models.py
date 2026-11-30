@@ -67,6 +67,57 @@ class CosmxSample:
     flip_x, flip_y
         Local-axis orientation applied consistently to the sample's rasters
         and transcript coordinates.
+
+    Notes
+    -----
+    The reader groups the FOVs of a sample by the gaps between them, in
+    source pixels:
+
+    1. The gap between two FOVs is the distance between their edges: 0 when
+       they touch, also at a corner.
+    2. Groups grow by joining the two closest groups, smallest gap first, as
+       in single-linkage clustering.
+    3. A group of at least ``min_section_fovs`` FOVs can be a section. The
+       ``sections - 1`` largest gaps that join two such groups separate the
+       sections; the smallest of them is the section gap.
+    4. A smaller group joins a section only when it lies closer to it than a
+       quarter of the section gap; otherwise it is a stray section.
+
+    For example, with ``sections=2`` and the default ``min_section_fovs=5``::
+
+        ┌──┬──┬──┐  ┌──┬──┐  ┌──┐                     ┌──┬──┬──┬──┐
+        │ 1│ 2│ 3│  │ 4│ 5│  │ 6│                     │ 8│ 9│10│11│
+        └──┴──┴──┘  └──┴──┘  └──┘                     ├──┼──┼──┴──┘
+                                 ◄── section gap ──►  │12│13│
+                                                      └──┴──┘
+                   ┌──┐
+                   │ 7│
+                   └──┘
+
+        mosaic 1   section         FOVs 1-6: FOVs 1-3 and 4-5 join across a
+                                   hole of 150 px, and FOV 6 joins FOV 5,
+                                   both well under a quarter of the section gap.
+        mosaic 2   section         FOVs 8-13.
+        mosaic 3   stray section   FOV 7: fewer than 5 FOVs, and 800 px from
+                                   the nearest section, more than a quarter
+                                   of the 2,150 px section gap.
+
+    The log reports the grouping of each sample, and its margin: the section
+    gap over the largest gap bridged inside a section, here 2,150 px over
+    150 px, 14.3. Below 2, the sections are hard to tell from the gaps inside
+    them, and the log warns. A line of FOVs running between two sections joins
+    them, as in any single linkage; the margin shows how close a sample is to
+    that.
+
+    To change the grouping:
+
+    - an FOV off the tissue that joined a section: leave it out of ``fovs``;
+    - a piece of a section that became a stray section: lower
+      ``min_section_fovs`` to at most its number of FOVs;
+    - small sections, such as TMA cores: lower ``min_section_fovs``; with
+      ``1``, every group counts as a section;
+    - with ``sections=1``, all FOVs form one mosaic; the log names the
+      largest gap bridged, and the settings to split there.
     """
 
     path: str | Path

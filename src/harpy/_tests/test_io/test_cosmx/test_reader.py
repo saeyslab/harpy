@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import tifffile
+from loguru import logger
 from spatialdata import SpatialData, read_zarr
 from spatialdata.transformations import Identity, get_transformation
 
@@ -330,6 +331,30 @@ def test_cosmx_names_the_sample_in_grouping_errors(decoded_cosmx_path: Path, tmp
     ):
         cosmx({"s1": CosmxSample(decoded_cosmx_path, sections=2)}, tmp_path / "out.zarr", points=False)
     assert not (tmp_path / "out.zarr").exists()
+
+
+def test_cosmx_logs_the_grouping_warnings_after_the_diagnostics(decoded_cosmx_path: Path) -> None:
+    # The fixture's sections bridge no gap, so the grouping gives no margin to warn about: set a warning.
+    config = CosmxSample(decoded_cosmx_path, sections=2, min_section_fovs=1)
+    preview = _reader._preview_cosmx(_reader._discover_cosmx(decoded_cosmx_path), sections=2, min_section_fovs=1)
+    warning = "Margin: 1.5, the section gap, 30 px, over the largest gap bridged inside a section, 20 px."
+    preview = replace(preview, warnings=(warning,))
+    records = []
+    sink_id = logger.add(
+        records.append, level="INFO", filter=lambda record: record["name"] == "harpy.io._cosmx._reader"
+    )
+    try:
+        _reader._log_prepared_samples((_reader._PreparedCosmxSample("s1", config, preview),))
+    finally:
+        logger.remove(sink_id)
+
+    logged = [(record.record["level"].name, record.record["message"]) for record in records]
+    assert preview.excluded_fovs == (4,)
+    assert logged == [
+        *(("INFO", f"CosMx sample 's1': {message}") for message in preview.diagnostics),
+        ("WARNING", f"CosMx sample 's1': {warning}"),
+        ("WARNING", "CosMx sample 's1' excludes FOVs [4]."),
+    ]
 
 
 def test_cosmx_rejects_configuration_errors_before_staging(decoded_cosmx_path: Path, tmp_path: Path) -> None:
