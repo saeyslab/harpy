@@ -404,10 +404,13 @@ Settings and records:
 - [x] The validator rejects a mosaic whose number disagrees with its FOV count: a section with fewer
       than `min_section_fovs` FOVs, a stray section with more, and a mosaic other than 1 with
       `sections=1`.
-- [ ] The existing tests that build a preview or a `CosmxSample`, about 78 calls, pass their grouping:
+- [x] The existing tests that build a preview or a `CosmxSample`, about 78 calls, pass their grouping:
       the fixture's full selection (FOVs 1 and 2 touch, FOV 3 is far) `sections=2` with
       `min_section_fovs=1`, and a selection of one group, such as `fovs=(1,)` or `fovs=(1, 2)`,
-      `sections=1`. Done for `test_preview.py` and `test_models.py` in step 2.
+      `sections=1`. Done for `test_preview.py` and `test_models.py` in step 2. A selection of two
+      groups, `fovs=[2, 3]` or `fovs=[1, 3]`, is `sections=2` with `min_section_fovs=1` too; the
+      records built by hand in `test_images.py`, `test_labels.py` and `test_transcripts.py` hold the
+      new `mosaic_grouping`.
 
 ## Implementation order
 
@@ -416,7 +419,7 @@ Settings and records:
 3. [x] The preview and the models (section 1, step 2, and section 2), with the reader's call to the
        preview (the first two tasks of section 4).
 4. [x] The record and its validation (section 3).
-5. [ ] The reader and its docstrings (section 4); the existing tests; the CosMx tests.
+5. [x] The reader and its docstrings (section 4); the existing tests; the CosMx tests.
 
 ## Limitations
 
@@ -504,3 +507,6 @@ Settings and records:
   `_group_fovs`, which `test_group_fovs_docstring_example` reproduces, the margin, and how to change
   the grouping; `hp.io.cosmx` points there. `assign_cosmx_fovs` no longer calls a mosaic a group of
   adjacent FOVs.
+- 2026-11-30: the test updates done. Every test states its grouping; no expectation changed, as the
+  fixture's FOVs 1 and 2 touch, or lie 1 px apart, and FOV 3 lies far from them, which the new
+  grouping splits as the old did. The 276 CosMx tests pass. Left: the check of section 0.
