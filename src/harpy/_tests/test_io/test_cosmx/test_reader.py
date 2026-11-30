@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import tifffile
+from loguru import logger
 from spatialdata import SpatialData, read_zarr
 from spatialdata.transformations import Identity, get_transformation
 
@@ -22,7 +23,7 @@ from harpy.io._cosmx._models import _TRANSCRIPTS_PRODUCT
 @pytest.fixture
 def ingestible_cosmx_path(decoded_cosmx_path: Path) -> Path:
     """Populate positioned synthetic FOVs with minimal valid transcripts."""
-    preview = _reader._preview_cosmx(_reader._discover_cosmx(decoded_cosmx_path))
+    preview = _reader._preview_cosmx(_reader._discover_cosmx(decoded_cosmx_path), sections=2, min_section_fovs=1)
     for fov in preview.included_fovs:
         path = preview.manifest.fovs_by_id[fov].transcripts
         assert path is not None
@@ -47,7 +48,7 @@ def test_cosmx_reads_one_sample_with_sample_scoped_names_and_metadata(
     output = tmp_path / "cosmx.zarr"
 
     sdata = cosmx(
-        {"sample_a": CosmxSample(path=ingestible_cosmx_path)},
+        {"sample_a": CosmxSample(path=ingestible_cosmx_path, sections=2, min_section_fovs=1)},
         output,
         image_chunks=(1, 4, 4),
         labels_chunks=(4, 4),
@@ -90,7 +91,7 @@ def test_cosmx_reads_one_sample_with_sample_scoped_names_and_metadata(
         assert record["mosaic"] == mosaic
         assert record["fovs"] == [int(fov) for fov in bounds]
         assert record["fov_bounds"] == bounds
-        assert record["mosaic_grouping"] == {"mode": "spatial_groups", "adjacency_tolerance_px": 1}
+        assert record["mosaic_grouping"] == {"sections": 2, "min_section_fovs": 1}
     # Element records hold only their own fields.
     assert metadata["images"]["sample_a_morphology_image_mosaic_1"].keys() == {"channels"}
     assert metadata["labels"]["sample_a_instance_labels_mosaic_1"].keys() == {"instance_id_encoding"}
@@ -128,18 +129,18 @@ def test_cosmx_writes_two_samples_with_independent_configuration(
         {
             "sample_a": CosmxSample(
                 path=ingestible_cosmx_path,
+                sections=1,
+                min_section_fovs=2,
                 fovs=[1, 2],
                 channels=["U"],
-                adjacency_tolerance_px=0,
                 coordinate_system="pixels",
                 flip_x=False,
             ),
             "sample_b": CosmxSample(
                 path=ingestible_cosmx_path,
+                sections=1,
                 fovs=[3],
                 channels=["B"],
-                mosaic_mode="single",
-                adjacency_tolerance_px=99,
                 flip_y=True,
             ),
         },
@@ -166,10 +167,10 @@ def test_cosmx_writes_two_samples_with_independent_configuration(
     assert set(metadata) == {"sample_a_pixels_1", "sample_b_global_1"}
     assert metadata["sample_a_pixels_1"]["sample_id"] == "sample_a"
     assert metadata["sample_a_pixels_1"]["orientation"] == {"flip_x": False, "flip_y": False}
-    assert metadata["sample_a_pixels_1"]["mosaic_grouping"] == {"mode": "spatial_groups", "adjacency_tolerance_px": 0}
+    assert metadata["sample_a_pixels_1"]["mosaic_grouping"] == {"sections": 1, "min_section_fovs": 2}
     assert metadata["sample_b_global_1"]["sample_id"] == "sample_b"
     assert metadata["sample_b_global_1"]["orientation"] == {"flip_x": True, "flip_y": True}
-    assert metadata["sample_b_global_1"]["mosaic_grouping"] == {"mode": "single", "adjacency_tolerance_px": None}
+    assert metadata["sample_b_global_1"]["mosaic_grouping"] == {"sections": 1, "min_section_fovs": 5}
 
 
 def test_cosmx_deduplicates_identical_feature_panels_across_samples(
@@ -178,8 +179,8 @@ def test_cosmx_deduplicates_identical_feature_panels_across_samples(
 ) -> None:
     sdata = cosmx(
         {
-            "sample_a": CosmxSample(path=ingestible_cosmx_path, fovs=[1]),
-            "sample_b": CosmxSample(path=ingestible_cosmx_path, fovs=[2]),
+            "sample_a": CosmxSample(path=ingestible_cosmx_path, sections=1, fovs=[1]),
+            "sample_b": CosmxSample(path=ingestible_cosmx_path, sections=1, fovs=[2]),
         },
         tmp_path / "panels.zarr",
         images=False,
@@ -197,7 +198,7 @@ def test_cosmx_deduplicates_identical_feature_panels_across_samples(
 
 def test_planned_panels_compare_contracts_without_changing_existing_registry(decoded_cosmx_path, tmp_path):
     prepared = _reader._prepare_cosmx_samples(
-        {"sample": CosmxSample(path=decoded_cosmx_path)},
+        {"sample": CosmxSample(path=decoded_cosmx_path, sections=2, min_section_fovs=1)},
         output=tmp_path / "output.zarr",
         products=(_TRANSCRIPTS_PRODUCT,),
     )
@@ -224,8 +225,8 @@ def test_cosmx_keeps_different_feature_panels_separate(
 
     sdata = cosmx(
         {
-            "sample_a": CosmxSample(path=ingestible_cosmx_path, fovs=[1]),
-            "sample_b": CosmxSample(path=second_path, fovs=[1]),
+            "sample_a": CosmxSample(path=ingestible_cosmx_path, sections=1, fovs=[1]),
+            "sample_b": CosmxSample(path=second_path, sections=1, fovs=[1]),
         },
         tmp_path / "different_panels.zarr",
         images=False,
@@ -248,7 +249,7 @@ def test_cosmx_intersects_fovs_only_across_enabled_modalities(
     (decoded_cosmx_path / "CellStatsDir" / "FOV00002" / "CellLabels_F00002.tif").unlink()
 
     morphology_only = cosmx(
-        {"sample": CosmxSample(path=decoded_cosmx_path)},
+        {"sample": CosmxSample(path=decoded_cosmx_path, sections=2, min_section_fovs=1)},
         tmp_path / "morphology.zarr",
         instance_labels=False,
         compartment_labels=False,
@@ -261,7 +262,7 @@ def test_cosmx_intersects_fovs_only_across_enabled_modalities(
     assert represented == {1, 2, 3}
 
     with_instance_labels = cosmx(
-        {"sample": CosmxSample(path=decoded_cosmx_path)},
+        {"sample": CosmxSample(path=decoded_cosmx_path, sections=2, min_section_fovs=1)},
         tmp_path / "labels.zarr",
         compartment_labels=False,
         points=False,
@@ -307,7 +308,7 @@ def test_cosmx_transcript_only_ignores_morphology_image_inconsistencies(
         _reader._discover_cosmx(ingestible_cosmx_path)
 
     sdata = cosmx(
-        {"sample": CosmxSample(path=ingestible_cosmx_path)},
+        {"sample": CosmxSample(path=ingestible_cosmx_path, sections=2, min_section_fovs=1)},
         tmp_path / f"transcripts_{inconsistency}.zarr",
         images=False,
         instance_labels=False,
@@ -322,18 +323,54 @@ def test_cosmx_transcript_only_ignores_morphology_image_inconsistencies(
     }
 
 
+def test_cosmx_names_the_sample_in_grouping_errors(decoded_cosmx_path: Path, tmp_path: Path) -> None:
+    # The fixture has 3 FOVs, fewer than the default min_section_fovs of 5 for two sections.
+    with pytest.raises(
+        ValueError,
+        match=r"^CosMx sample 's1': Cannot group 3 FOVs into 2 sections of at least min_section_fovs=5 FOVs",
+    ):
+        cosmx({"s1": CosmxSample(decoded_cosmx_path, sections=2)}, tmp_path / "out.zarr", points=False)
+    assert not (tmp_path / "out.zarr").exists()
+
+
+def test_cosmx_logs_the_grouping_warnings_after_the_diagnostics(decoded_cosmx_path: Path) -> None:
+    # The fixture's sections bridge no gap, so the grouping gives no margin to warn about: set a warning.
+    config = CosmxSample(decoded_cosmx_path, sections=2, min_section_fovs=1)
+    preview = _reader._preview_cosmx(_reader._discover_cosmx(decoded_cosmx_path), sections=2, min_section_fovs=1)
+    warning = "Margin: 1.5, the section gap, 30 px, over the largest gap bridged inside a section, 20 px."
+    preview = replace(preview, warnings=(warning,))
+    records = []
+    sink_id = logger.add(
+        records.append, level="INFO", filter=lambda record: record["name"] == "harpy.io._cosmx._reader"
+    )
+    try:
+        _reader._log_prepared_samples((_reader._PreparedCosmxSample("s1", config, preview),))
+    finally:
+        logger.remove(sink_id)
+
+    logged = [(record.record["level"].name, record.record["message"]) for record in records]
+    assert preview.excluded_fovs == (4,)
+    assert logged == [
+        *(("INFO", f"CosMx sample 's1': {message}") for message in preview.diagnostics),
+        ("WARNING", f"CosMx sample 's1': {warning}"),
+        ("WARNING", "CosMx sample 's1' excludes FOVs [4]."),
+    ]
+
+
 def test_cosmx_rejects_configuration_errors_before_staging(decoded_cosmx_path: Path, tmp_path: Path) -> None:
     output = tmp_path / "invalid.zarr"
 
     with pytest.raises(ValueError, match="non-empty mapping"):
         cosmx({}, output)
     with pytest.raises(ValueError, match="sample identifier must match"):
-        cosmx({"invalid-id": CosmxSample(path=decoded_cosmx_path)}, output, points=False)
+        cosmx(
+            {"invalid-id": CosmxSample(path=decoded_cosmx_path, sections=2, min_section_fovs=1)}, output, points=False
+        )
     with pytest.raises(ValueError, match="planned by both"):
         cosmx(
             {
-                "Sample": CosmxSample(path=decoded_cosmx_path),
-                "sample": CosmxSample(path=decoded_cosmx_path),
+                "Sample": CosmxSample(path=decoded_cosmx_path, sections=2, min_section_fovs=1),
+                "sample": CosmxSample(path=decoded_cosmx_path, sections=2, min_section_fovs=1),
             },
             output,
             instance_labels=False,
@@ -342,7 +379,7 @@ def test_cosmx_rejects_configuration_errors_before_staging(decoded_cosmx_path: P
         )
     with pytest.raises(ValueError, match="at least one enabled modality"):
         cosmx(
-            {"sample": CosmxSample(path=decoded_cosmx_path)},
+            {"sample": CosmxSample(path=decoded_cosmx_path, sections=2, min_section_fovs=1)},
             output,
             images=False,
             instance_labels=False,
@@ -351,7 +388,7 @@ def test_cosmx_rejects_configuration_errors_before_staging(decoded_cosmx_path: P
         )
     with pytest.raises(ValueError, match="planned by both"):
         cosmx(
-            {"sample": CosmxSample(path=decoded_cosmx_path)},
+            {"sample": CosmxSample(path=decoded_cosmx_path, sections=2, min_section_fovs=1)},
             output,
             output_image_name="shared",
             output_instance_labels_name="shared",
@@ -370,7 +407,7 @@ def test_cosmx_failure_while_writing_later_sample_preserves_existing_store(
 ) -> None:
     output = tmp_path / "existing.zarr"
     cosmx(
-        {"original": CosmxSample(path=decoded_cosmx_path)},
+        {"original": CosmxSample(path=decoded_cosmx_path, sections=2, min_section_fovs=1)},
         output,
         instance_labels=False,
         compartment_labels=False,
@@ -392,8 +429,8 @@ def test_cosmx_failure_while_writing_later_sample_preserves_existing_store(
     with pytest.raises(RuntimeError, match="planned second-sample failure"):
         cosmx(
             {
-                "sample_a": CosmxSample(path=decoded_cosmx_path),
-                "sample_b": CosmxSample(path=decoded_cosmx_path),
+                "sample_a": CosmxSample(path=decoded_cosmx_path, sections=2, min_section_fovs=1),
+                "sample_b": CosmxSample(path=decoded_cosmx_path, sections=2, min_section_fovs=1),
             },
             output,
             instance_labels=False,
@@ -413,12 +450,21 @@ def test_cosmx_rejects_source_output_alias_and_unrecognized_overwrite(
 ) -> None:
     nested_output = decoded_cosmx_path / "nested-output.zarr"
     with pytest.raises(ValueError, match="must not equal or contain one another"):
-        cosmx({"sample": CosmxSample(path=decoded_cosmx_path)}, nested_output, points=False)
+        cosmx(
+            {"sample": CosmxSample(path=decoded_cosmx_path, sections=2, min_section_fovs=1)},
+            nested_output,
+            points=False,
+        )
 
     output = tmp_path / "unrecognized.zarr"
     SpatialData().write(output)
     with pytest.raises(ValueError, match="not created by the CosMx reader"):
-        cosmx({"sample": CosmxSample(path=decoded_cosmx_path)}, output, points=False, overwrite=True)
+        cosmx(
+            {"sample": CosmxSample(path=decoded_cosmx_path, sections=2, min_section_fovs=1)},
+            output,
+            points=False,
+            overwrite=True,
+        )
     assert read_zarr(output).attrs.get("harpy") is None
 
 
@@ -435,13 +481,13 @@ def test_cosmx_rejects_existing_output_before_source_discovery(
     existing = tmp_path / "existing.zarr"
     existing.mkdir()
     with pytest.raises(FileExistsError, match="already exists"):
-        cosmx({"sample": CosmxSample(path=decoded_cosmx_path)}, existing, points=False)
+        cosmx({"sample": CosmxSample(path=decoded_cosmx_path, sections=2, min_section_fovs=1)}, existing, points=False)
 
     unrecognized = tmp_path / "unrecognized.zarr"
     SpatialData().write(unrecognized)
     with pytest.raises(ValueError, match="not created by the CosMx reader"):
         cosmx(
-            {"sample": CosmxSample(path=decoded_cosmx_path)},
+            {"sample": CosmxSample(path=decoded_cosmx_path, sections=2, min_section_fovs=1)},
             unrecognized,
             points=False,
             overwrite=True,

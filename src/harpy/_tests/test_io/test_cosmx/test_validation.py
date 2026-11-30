@@ -17,7 +17,7 @@ from spatialdata.transformations import Identity, Scale, set_transformation
 from harpy import __version__
 from harpy._feature_panels import _parse_feature_panel
 from harpy.io import CosmxSample, cosmx, validate_cosmx_store
-from harpy.io._cosmx._validation import _validate_cosmx_sdata
+from harpy.io._cosmx._validation import _validate_cosmx_sdata, _validate_mosaic_grouping
 from harpy.points import add_feature_panel
 from harpy.points._points import add_points
 
@@ -36,7 +36,8 @@ _PANEL_RECORD = {
 def reader_store(decoded_cosmx_path: Path, tmp_path: Path) -> Path:
     output = tmp_path / "reader.zarr"
     cosmx(
-        {"sample": CosmxSample(path=decoded_cosmx_path)},
+        # FOVs 1 and 2 touch, and FOV 3 lies far from them: two sections, mosaics 1 and 2.
+        {"sample": CosmxSample(path=decoded_cosmx_path, sections=2, min_section_fovs=1)},
         output,
         points=False,
         image_chunks=(1, 4, 4),
@@ -144,6 +145,111 @@ def test_validate_cosmx_store_rejects_invalid_mosaic_number(reader_store: Path, 
         ),
     ):
         validate_cosmx_store(reader_store)
+
+
+@pytest.mark.parametrize(
+    ("grouping", "message"),
+    [
+        (
+            # As in stores written before the grouping into sections.
+            {"mode": "spatial_groups", "adjacency_tolerance_px": 0},
+            "mosaic_grouping.sections is required; run the CosMx reader again to rewrite the store.",
+        ),
+        (
+            {"sections": 2},
+            "mosaic_grouping.min_section_fovs is required; run the CosMx reader again to rewrite the store.",
+        ),
+        ({"sections": 0, "min_section_fovs": 1}, "mosaic_grouping.sections must be a positive integer, found 0."),
+        ({"sections": True, "min_section_fovs": 1}, "mosaic_grouping.sections must be a positive integer, found True."),
+        ({"sections": "2", "min_section_fovs": 1}, "mosaic_grouping.sections must be a positive integer, found '2'."),
+        (
+            {"sections": 2, "min_section_fovs": 1.0},
+            "mosaic_grouping.min_section_fovs must be a positive integer, found 1.0.",
+        ),
+    ],
+)
+def test_validate_cosmx_store_rejects_invalid_mosaic_grouping(
+    reader_store: Path,
+    grouping: dict[str, object],
+    message: str,
+) -> None:
+    sdata = read_zarr(reader_store)
+    attrs = deepcopy(sdata.attrs)
+    for record in attrs["harpy"]["coordinate_systems"].values():
+        record["mosaic_grouping"] = grouping
+    sdata.attrs = attrs
+    sdata.write_attrs()
+
+    with pytest.raises(ValueError, match=re.escape(f"harpy.coordinate_systems['sample_global_1'].{message}")):
+        validate_cosmx_store(reader_store)
+
+
+@pytest.mark.parametrize(
+    ("grouping", "message"),
+    [
+        (
+            {"sections": 2, "min_section_fovs": 2},
+            "records mosaic 2 with 1 FOV, but its mosaic_grouping has sections=2 and min_section_fovs=2: mosaics up "
+            "to 2 are sections, of at least 2 FOVs each.",
+        ),
+        (
+            {"sections": 1, "min_section_fovs": 1},
+            "records mosaic 2 with 1 FOV, but its mosaic_grouping has sections=1, which gives one mosaic, number 1.",
+        ),
+    ],
+)
+def test_validate_cosmx_store_rejects_mosaics_numbered_against_the_grouping(
+    reader_store: Path,
+    grouping: dict[str, int],
+    message: str,
+) -> None:
+    sdata = read_zarr(reader_store)
+    attrs = deepcopy(sdata.attrs)
+    for record in attrs["harpy"]["coordinate_systems"].values():
+        record["mosaic_grouping"] = grouping
+    sdata.attrs = attrs
+    sdata.write_attrs()
+
+    with pytest.raises(
+        ValueError,
+        match=re.escape(
+            f"harpy.coordinate_systems['sample_global_2'] {message} Run the CosMx reader again to rewrite the store."
+        ),
+    ):
+        validate_cosmx_store(reader_store)
+
+
+@pytest.mark.parametrize(
+    ("sections", "min_section_fovs", "mosaic", "fov_count", "valid"),
+    [
+        # With sections=1, the one mosaic is number 1, whatever its size.
+        (1, 5, 1, 1, True),
+        (1, 5, 2, 1, False),
+        # Mosaics 1 to sections are sections, of at least min_section_fovs FOVs.
+        (2, 3, 2, 3, True),
+        (2, 3, 2, 2, False),
+        # The mosaics after them are stray sections, of fewer.
+        (2, 3, 3, 2, True),
+        (2, 3, 3, 3, False),
+        # With min_section_fovs=1, no mosaic is a stray section.
+        (2, 1, 3, 1, False),
+    ],
+)
+def test_validate_mosaic_grouping_checks_the_numbering_of_each_record(
+    sections: int,
+    min_section_fovs: int,
+    mosaic: int,
+    fov_count: int,
+    valid: bool,
+) -> None:
+    record = {"mosaic_grouping": {"sections": sections, "min_section_fovs": min_section_fovs}}
+    fovs = list(range(1, fov_count + 1))
+
+    if valid:
+        _validate_mosaic_grouping(record, mosaic=mosaic, fovs=fovs, path="record")
+    else:
+        with pytest.raises(ValueError, match=rf"^CosMx metadata record records mosaic {mosaic} with "):
+            _validate_mosaic_grouping(record, mosaic=mosaic, fovs=fovs, path="record")
 
 
 def test_validate_cosmx_store_requires_the_coordinate_system_registry(reader_store: Path) -> None:
@@ -476,7 +582,7 @@ def _write_points_store(
         "fov_bounds": {"1": {"y0": 0, "x0": 0, "y1": 8, "x1": 8}},
         "source_origin_px": {"x": 0, "y": 0},
         "orientation": {"flip_x": True, "flip_y": False},
-        "mosaic_grouping": {"mode": "spatial_groups", "adjacency_tolerance_px": 0},
+        "mosaic_grouping": {"sections": 1, "min_section_fovs": 5},
     }
     harpy_metadata: dict[str, Any] = {
         "metadata_version": 1,

@@ -3,9 +3,8 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import KW_ONLY, dataclass
 from pathlib import Path
-from typing import Literal
 
 import numpy as np
 
@@ -23,8 +22,6 @@ _PRODUCTS = (
     _TRANSCRIPTS_PRODUCT,
 )
 _INSTANCE_ID_DTYPE = np.dtype(np.uint32)
-_MOSAIC_MODES = ("spatial_groups", "single")
-_MosaicMode = Literal["spatial_groups", "single"]
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 
 
@@ -35,13 +32,26 @@ class CosmxSample:
     ``coordinate_system`` is a base name. The reader prefixes it with the
     sample identifier supplied to :func:`harpy.io.cosmx` and appends the mosaic
     number. General FOV and channel sequences are copied to tuples so this
-    frozen configuration never retains caller-owned mutable lists.
+    frozen configuration never retains caller-owned mutable lists. All fields
+    after ``path`` are keyword-only.
 
     Parameters
     ----------
     path
         Decoded CosMx run directory, or a parent containing exactly one
         decoded run.
+    sections
+        Number of tissue sections on the slide; required. The reader groups the
+        FOVs into this many sections, one mosaic each, by the gaps between
+        them; ``sections=1`` places all FOVs in one mosaic. Groups of fewer
+        than ``min_section_fovs`` FOVs far from every section, such as FOVs
+        placed off the tissue, become stray sections, each a mosaic of its own,
+        numbered after the sections. The log reports the grouping, and how to
+        change it.
+    min_section_fovs
+        Smallest number of FOVs of a section. Lower it for samples with small
+        sections, such as TMA cores; with ``1``, every group counts as a
+        section, and none is a stray section.
     fovs
         Optional requested FOV numbers. An ID absent from the run manifest
         raises an error. A known requested FOV that lacks a position or a
@@ -51,26 +61,71 @@ class CosmxSample:
         Optional morphology channel IDs or unambiguous biological names.
         Selection preserves acquisition order and has no effect when morphology
         ingestion is disabled.
-    mosaic_mode
-        ``"spatial_groups"`` derives separate adjacency-based mosaics;
-        ``"single"`` places every included FOV in one bounding canvas.
-    adjacency_tolerance_px
-        Maximum FOV gap bridged in spatial-group mode. ``None`` selects the
-        reader default. The value is normalized to ``None`` in single-mosaic
-        mode because adjacency grouping is not performed.
     coordinate_system
         Base name for this sample's coordinate systems, one per mosaic, in
         pixels. It must match ``^[A-Za-z][A-Za-z0-9_]*$``.
     flip_x, flip_y
         Local-axis orientation applied consistently to the sample's rasters
         and transcript coordinates.
+
+    Notes
+    -----
+    The reader groups the FOVs of a sample by the gaps between them, in
+    source pixels:
+
+    1. The gap between two FOVs is the distance between their edges: 0 when
+       they touch, also at a corner.
+    2. Groups grow by joining the two closest groups, smallest gap first, as
+       in single-linkage clustering.
+    3. A group of at least ``min_section_fovs`` FOVs can be a section. The
+       ``sections - 1`` largest gaps that join two such groups separate the
+       sections; the smallest of them is the section gap.
+    4. A smaller group joins a section only when it lies closer to it than a
+       quarter of the section gap; otherwise it is a stray section.
+
+    For example, with ``sections=2`` and the default ``min_section_fovs=5``::
+
+        ┌──┬──┬──┐  ┌──┬──┐  ┌──┐                     ┌──┬──┬──┬──┐
+        │ 1│ 2│ 3│  │ 4│ 5│  │ 6│                     │ 8│ 9│10│11│
+        └──┴──┴──┘  └──┴──┘  └──┘                     ├──┼──┼──┴──┘
+                                 ◄── section gap ──►  │12│13│
+                                                      └──┴──┘
+                   ┌──┐
+                   │ 7│
+                   └──┘
+
+        mosaic 1   section         FOVs 1-6: FOVs 1-3 and 4-5 join across a
+                                   hole of 150 px, and FOV 6 joins FOV 5,
+                                   both well under a quarter of the section gap.
+        mosaic 2   section         FOVs 8-13.
+        mosaic 3   stray section   FOV 7: fewer than 5 FOVs, and 800 px from
+                                   the nearest section, more than a quarter
+                                   of the 2,150 px section gap.
+
+    The log reports the grouping of each sample, and its margin: the section
+    gap over the largest gap bridged inside a section, here 2,150 px over
+    150 px, 14.3. Below 2, the sections are hard to tell from the gaps inside
+    them, and the log warns. A line of FOVs running between two sections joins
+    them, as in any single linkage; the margin shows how close a sample is to
+    that.
+
+    To change the grouping:
+
+    - an FOV off the tissue that joined a section: leave it out of ``fovs``;
+    - a piece of a section that became a stray section: lower
+      ``min_section_fovs`` to at most its number of FOVs;
+    - small sections, such as TMA cores: lower ``min_section_fovs``; with
+      ``1``, every group counts as a section;
+    - with ``sections=1``, all FOVs form one mosaic; the log names the
+      largest gap bridged, and the settings to split there.
     """
 
     path: str | Path
+    _: KW_ONLY
+    sections: int
+    min_section_fovs: int = 5
     fovs: Sequence[int] | None = None
     channels: Sequence[str] | None = None
-    mosaic_mode: _MosaicMode = "spatial_groups"
-    adjacency_tolerance_px: int | None = None
     coordinate_system: str = "global"
     flip_x: bool = True
     flip_y: bool = False
@@ -81,19 +136,9 @@ class CosmxSample:
         if self.channels is not None:
             channels = (self.channels,) if isinstance(self.channels, str) else tuple(self.channels)
             object.__setattr__(self, "channels", channels)
-        if self.mosaic_mode not in _MOSAIC_MODES:
-            raise ValueError(f"Unknown CosMx mosaic mode {self.mosaic_mode!r}; expected one of {_MOSAIC_MODES}.")
-        if self.mosaic_mode == "single":
-            object.__setattr__(self, "adjacency_tolerance_px", None)
-        elif self.adjacency_tolerance_px is not None and (
-            not isinstance(self.adjacency_tolerance_px, int)
-            or isinstance(self.adjacency_tolerance_px, bool)
-            or self.adjacency_tolerance_px < 0
-        ):
-            raise ValueError(
-                "CosMx adjacency tolerance must be a nonnegative integer or None, "
-                f"found {self.adjacency_tolerance_px!r}."
-            )
+        for name, value in (("sections", self.sections), ("min_section_fovs", self.min_section_fovs)):
+            if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+                raise ValueError(f"CosMx {name} must be a positive integer, found {value!r}.")
         _validate_identifier(self.coordinate_system, name="coordinate-system base name")
 
 
@@ -222,13 +267,13 @@ class _CosmxManifest:
 
 @dataclass(frozen=True)
 class _CosmxMosaicGeometry:
-    """Geometry of one derived spatial group of nearby CosMx FOVs.
+    """Geometry of one mosaic: a section or a stray section of CosMx FOVs.
 
-    The FOVs form one connected mosaic group under the configured adjacency
-    rule. Harpy derives the group from where the tiles lie: it is not a region
-    defined in the CosMx software, and need not match a tissue section or
-    other biological structure. ``fovs``, ``shape`` and ``fov_bounds_px``
-    follow from the tiles.
+    The FOVs are one group of :func:`~harpy.io._cosmx._sections._group_fovs`.
+    Harpy derives the group from where the tiles lie: it is not a region
+    defined in the CosMx software, and a section need not match a tissue
+    section exactly. ``fovs``, ``shape`` and ``fov_bounds_px`` follow from the
+    tiles.
 
     Attributes
     ----------
@@ -290,15 +335,44 @@ class _CosmxMosaicGeometry:
 
 @dataclass(frozen=True)
 class _CosmxPreview:
+    """The planned FOV selection and mosaics of one sample, before any payload is read.
+
+    Attributes
+    ----------
+    manifest
+        Discovered files, positions and run metadata of the sample.
+    included_fovs
+        Sorted FOVs that are read: requested, with a stage position, and with
+        a source for every enabled product.
+    excluded_fovs
+        Sorted FOVs of the manifest that are not read.
+    unpositioned_fovs
+        Sorted FOVs without a stage position, as they have no morphology TIFF;
+        they are always excluded.
+    mosaics
+        One geometry per group of the grouping, numbered from 1: the sections
+        first, then the stray sections.
+    diagnostics
+        Messages to log at info level, from discovery, selection and grouping.
+    sections, min_section_fovs
+        The grouping settings; see :func:`~harpy.io._cosmx._sections._group_fovs`.
+    warnings
+        Messages to log as warnings, from the grouping.
+    products
+        Products enabled for this read; FOV availability is intersected across
+        them.
+    """
+
     manifest: _CosmxManifest
     included_fovs: tuple[int, ...]
     excluded_fovs: tuple[int, ...]
     unpositioned_fovs: tuple[int, ...]
     mosaics: tuple[_CosmxMosaicGeometry, ...]
     diagnostics: tuple[str, ...]
+    sections: int
+    min_section_fovs: int
+    warnings: tuple[str, ...] = ()
     products: tuple[str, ...] = _PRODUCTS
-    mosaic_mode: _MosaicMode = "spatial_groups"
-    adjacency_tolerance_px: int | None = 0
 
     def __post_init__(self) -> None:
         if not self.products or len(set(self.products)) != len(self.products):
@@ -308,18 +382,9 @@ class _CosmxPreview:
             raise ValueError(
                 f"Unknown CosMx preview products {sorted(unknown_products)}; expected a subset of {_PRODUCTS}."
             )
-        if self.mosaic_mode not in _MOSAIC_MODES:
-            raise ValueError(f"Unknown CosMx mosaic mode {self.mosaic_mode!r}; expected one of {_MOSAIC_MODES}.")
-        if self.mosaic_mode == "spatial_groups" and (
-            not isinstance(self.adjacency_tolerance_px, int)
-            or isinstance(self.adjacency_tolerance_px, bool)
-            or self.adjacency_tolerance_px < 0
-        ):
-            raise ValueError(
-                f"CosMx adjacency tolerance must be a nonnegative integer, found {self.adjacency_tolerance_px!r}."
-            )
-        if self.mosaic_mode == "single" and self.adjacency_tolerance_px is not None:
-            raise ValueError("CosMx single-mosaic mode does not use an adjacency tolerance.")
+        for name, value in (("sections", self.sections), ("min_section_fovs", self.min_section_fovs)):
+            if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+                raise ValueError(f"CosMx {name} must be a positive integer, found {value!r}.")
         _validate_sorted_unique_fovs(self.included_fovs, name="included FOVs")
         _validate_sorted_unique_fovs(self.excluded_fovs, name="excluded FOVs")
         _validate_sorted_unique_fovs(self.unpositioned_fovs, name="unpositioned FOVs")
@@ -347,6 +412,7 @@ class _CosmxPreview:
         mosaic_fovs = tuple(fov for mosaic in self.mosaics for fov in mosaic.fovs)
         if len(set(mosaic_fovs)) != len(mosaic_fovs) or set(mosaic_fovs) != included:
             raise ValueError("Every included CosMx FOV must belong to exactly one mosaic.")
+        _validate_section_mosaics(self.mosaics, sections=self.sections, min_section_fovs=self.min_section_fovs)
         _validate_preview_mosaics(self.manifest, self.mosaics, products=self.products)
 
     @property
@@ -407,6 +473,44 @@ def _validate_sorted_unique_fovs(fovs: tuple[int, ...], *, name: str) -> None:
         raise ValueError(f"CosMx {name} must be sorted and unique, found {fovs}.")
     for fov in fovs:
         _validate_fov(fov)
+
+
+def _validate_section_mosaics(
+    mosaics: tuple[_CosmxMosaicGeometry, ...],
+    *,
+    sections: int,
+    min_section_fovs: int,
+) -> None:
+    """Check the numbering of sections and stray sections.
+
+    Mosaics 1 to ``sections`` are the sections, and the mosaics after them the
+    stray sections. With ``sections`` of 2 or more, the sections have at least
+    ``min_section_fovs`` FOVs each, and the stray sections fewer. With
+    ``sections=1``, one mosaic holds all FOVs. Without FOVs, there are no
+    mosaics.
+    """
+    if not mosaics:
+        return
+    if sections == 1:
+        if len(mosaics) != 1:
+            raise ValueError(f"CosMx preview with sections=1 must have one mosaic, found {len(mosaics)}.")
+        return
+    if len(mosaics) < sections:
+        raise ValueError(
+            f"CosMx preview with sections={sections} must have at least {sections} mosaics, found {len(mosaics)}."
+        )
+    small_sections = [mosaic.mosaic for mosaic in mosaics[:sections] if len(mosaic.fovs) < min_section_fovs]
+    if small_sections:
+        raise ValueError(
+            f"CosMx mosaics {small_sections} are sections, numbered up to sections={sections}, but have fewer "
+            f"than min_section_fovs={min_section_fovs} FOVs."
+        )
+    large_strays = [mosaic.mosaic for mosaic in mosaics[sections:] if len(mosaic.fovs) >= min_section_fovs]
+    if large_strays:
+        raise ValueError(
+            f"CosMx mosaics {large_strays} are stray sections, numbered after sections={sections}, but have "
+            f"min_section_fovs={min_section_fovs} FOVs or more."
+        )
 
 
 def _validate_preview_mosaics(

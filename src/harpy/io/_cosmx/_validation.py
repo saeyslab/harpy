@@ -23,7 +23,8 @@ from harpy.io._cosmx._constants import (
     _MOSAIC_KEY,
     _SAMPLE_ID_KEY,
 )
-from harpy.io._cosmx._models import _INSTANCE_ID_DTYPE, _MOSAIC_MODES, _validate_identifier
+from harpy.io._cosmx._models import _INSTANCE_ID_DTYPE, _validate_identifier
+from harpy.io._cosmx._sections import _count
 from harpy.metadata import validate_coordinate_system_metadata
 from harpy.metadata._registry import (
     _COORDINATE_SYSTEMS_METADATA_KEY,
@@ -603,24 +604,56 @@ def _validate_coordinate_system_record(record: Mapping[str, object], *, path: st
         if not isinstance(orientation.get(axis), bool):
             raise ValueError(f"CosMx metadata {path}.orientation.{axis} must be a bool.")
 
-    grouping = _require_mapping(record.get("mosaic_grouping"), path=f"{path}.mosaic_grouping")
-    mode = grouping.get("mode")
-    if mode not in _MOSAIC_MODES:
-        raise ValueError(f"CosMx metadata {path}.mosaic_grouping.mode must be one of {_MOSAIC_MODES}, found {mode!r}.")
-    if "adjacency_tolerance_px" not in grouping:
-        raise ValueError(f"CosMx metadata {path}.mosaic_grouping.adjacency_tolerance_px is required.")
-    tolerance = grouping.get("adjacency_tolerance_px")
-    if mode == "single":
-        if tolerance is not None:
-            raise ValueError(
-                f"CosMx metadata {path}.mosaic_grouping.adjacency_tolerance_px must be None in single mode."
-            )
-    else:
-        _require_nonnegative_integer(tolerance, path=f"{path}.mosaic_grouping.adjacency_tolerance_px")
+    _validate_mosaic_grouping(record, mosaic=mosaic, fovs=fovs, path=path)
 
     if "acquisition_timestamp" in record:
         _require_nonempty_string(record["acquisition_timestamp"], path=f"{path}.acquisition_timestamp")
     return sample_id, mosaic
+
+
+def _validate_mosaic_grouping(record: Mapping[str, object], *, mosaic: int, fovs: list[int], path: str) -> None:
+    """Validate the grouping settings of a record, and that its mosaic number agrees with them.
+
+    Mosaics 1 to ``sections`` are the sections, of at least ``min_section_fovs``
+    FOVs each, and the mosaics after them stray sections, of fewer; with
+    ``sections=1``, the one mosaic is number 1. A stray section has no field
+    of its own, so its number is what identifies it. The check needs only the
+    record itself, so it holds for any subset of a sample's mosaics.
+    """
+    grouping_path = f"{path}.mosaic_grouping"
+    grouping = _require_mapping(record.get("mosaic_grouping"), path=grouping_path)
+    settings = []
+    for field in ("sections", "min_section_fovs"):
+        if field not in grouping:
+            raise ValueError(
+                f"CosMx metadata {grouping_path}.{field} is required; run the CosMx reader again to rewrite the store."
+            )
+        value = grouping[field]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(f"CosMx metadata {grouping_path}.{field} must be a positive integer, found {value!r}.")
+        settings.append(value)
+    sections, min_section_fovs = settings
+
+    counted = f"CosMx metadata {path} records mosaic {mosaic} with {_count(len(fovs), 'FOV')}"
+    if sections == 1:
+        if mosaic != 1:
+            raise ValueError(
+                f"{counted}, but its mosaic_grouping has sections=1, which gives one mosaic, number 1. Run the CosMx "
+                "reader again to rewrite the store."
+            )
+    elif mosaic <= sections:
+        if len(fovs) < min_section_fovs:
+            raise ValueError(
+                f"{counted}, but its mosaic_grouping has sections={sections} and min_section_fovs={min_section_fovs}: "
+                f"mosaics up to {sections} are sections, of at least {min_section_fovs} FOVs each. Run the CosMx "
+                "reader again to rewrite the store."
+            )
+    elif len(fovs) >= min_section_fovs:
+        raise ValueError(
+            f"{counted}, but its mosaic_grouping has sections={sections} and min_section_fovs={min_section_fovs}: "
+            f"mosaics after {sections} are stray sections, of fewer than {min_section_fovs} FOVs each. Run the CosMx "
+            "reader again to rewrite the store."
+        )
 
 
 def _validate_fov_bounds(record: Mapping[str, object], *, fovs: list[int], path: str) -> None:

@@ -70,19 +70,28 @@ def cosmx(
     generated element and coordinate system is prefixed by its sample ID,
     including for a one-entry mapping.
 
-    The FOVs of a sample are grouped into mosaics: a mosaic is a group of
-    adjacent FOVs, stitched into one canvas. For each mosaic, the reader
-    writes one element per enabled product, named
+    The FOVs of a sample are grouped into mosaics, each stitched into one
+    canvas: one per tissue section, and one per stray section, a small group
+    of FOVs far from every section, such as FOVs placed off the tissue.
+    ``sections`` and ``min_section_fovs`` of :class:`CosmxSample` set the
+    grouping, which the Notes of :class:`CosmxSample` explain. The log reports
+    the grouping of each sample, and warns when the sections lie close
+    together for the gaps inside them.
+
+    Harpy numbers the mosaics of a sample, not CosMx. The numbers count from
+    1: first the sections, in order of decreasing FOV count, then the stray
+    sections, in the same order. A mosaic numbered above ``sections``, which
+    its record holds under ``mosaic_grouping``, is a stray section.
+
+    For each mosaic, the reader writes one element per enabled product, named
     ``<sample>_<base>_mosaic_<n>``, unscaled in the mosaic's own pixel
-    coordinate system, ``<sample>_<coordinate_system>_<n>``. Harpy assigns the
-    mosaic numbers, not CosMx: they count from 1, in order of decreasing FOV
-    count. The facts of each mosaic, such as its sample, number ``<n>`` and
-    pixel size, are recorded once, under the name of its coordinate system,
-    so an element's mosaic follows from the coordinate system it lies in,
-    without parsing names. Elements derived from the reader's elements, such
-    as a segmentation of a morphology image, keep their source's coordinate
-    systems and so the same lookup. ``mosaic_mode`` of :class:`CosmxSample`
-    sets how FOVs are grouped.
+    coordinate system, ``<sample>_<coordinate_system>_<n>``. The facts of each
+    mosaic, such as its sample, number ``<n>`` and pixel size, are recorded
+    once, under the name of its coordinate system, so an element's mosaic
+    follows from the coordinate system it lies in, without parsing names.
+    Elements derived from the reader's elements, such as a segmentation of a
+    morphology image, keep their source's coordinate systems and so the same
+    lookup.
 
     The complete output is transactional. Data are written directly into a
     temporary sibling Zarr store and published only after that store can be
@@ -160,8 +169,8 @@ def cosmx(
         │       │   ├── flip_x: <bool>
         │       │   └── flip_y: <bool>
         │       ├── mosaic_grouping
-        │       │   ├── mode: "spatial_groups" | "single"
-        │       │   └── adjacency_tolerance_px: <int> | None
+        │       │   ├── sections: <int>
+        │       │   └── min_section_fovs: <int>
         │       └── acquisition_timestamp: <source OrigTimeStamp>  [optional]
         │
         ├── images
@@ -217,9 +226,10 @@ def cosmx(
     half-open bounds ``[y0, y1) × [x0, x1)`` in units of the coordinate
     system, the intrinsic frame of the mosaic's elements at full resolution,
     keyed by FOV number as a string; see :func:`harpy.io.assign_cosmx_fovs`.
-    ``source_origin_px``, the upper-left corner of the mosaic in the source
-    pixel frame, and ``mosaic_grouping``, the sample's grouping settings, are
-    in pixels of the CosMx source. ``microns_per_unit``, ``orientation``,
+    ``source_origin_px`` is the upper-left corner of the mosaic in the source
+    pixel frame, in pixels of the CosMx source. ``mosaic_grouping`` holds the
+    sample's ``sections`` and ``min_section_fovs``, the settings of the
+    grouping. ``microns_per_unit``, ``orientation``,
     ``mosaic_grouping`` and ``acquisition_timestamp`` are the same in each
     coordinate system of a sample. ``acquisition_timestamp`` is the source
     ``OrigTimeStamp`` preserved verbatim when it is non-empty and consistent
@@ -280,8 +290,9 @@ def cosmx(
     0, raises.
 
     FOV selection is permissive for known FOVs. For each sample, the reader
-    intersects requested and positioned FOVs with availability across all
-    enabled modalities. Known requested FOVs that do not satisfy that
+    intersects requested and positioned FOVs (FOVs with a morphology TIFF,
+    which gives their stage position) with availability across all enabled
+    modalities. Known requested FOVs that do not satisfy that
     intersection are excluded, reported through logging, and not persisted as
     exclusion metadata. An ID absent from the manifest raises immediately, and
     a sample for which no requested FOV remains usable also raises.
@@ -548,6 +559,8 @@ def _log_prepared_samples(samples: tuple[_PreparedCosmxSample, ...]) -> None:
     for sample in samples:
         for message in sample.preview.diagnostics:
             log.info(f"CosMx sample {sample.sample_id!r}: {message}")
+        for message in sample.preview.warnings:
+            log.warning(f"CosMx sample {sample.sample_id!r}: {message}")
         if sample.preview.excluded_fovs:
             log.warning(f"CosMx sample {sample.sample_id!r} excludes FOVs {list(sample.preview.excluded_fovs)}.")
 
@@ -572,13 +585,17 @@ def _prepare_cosmx_samples(
         manifest = _discover_cosmx(config.path, products=products)
         _validate_source_output_paths(manifest.root, output)
         requested_fovs = manifest.fov_ids if config.fovs is None else tuple(sorted({int(fov) for fov in config.fovs}))
-        preview = _preview_cosmx(
-            manifest,
-            fovs=requested_fovs,
-            products=products,
-            mosaic_mode=config.mosaic_mode,
-            adjacency_tolerance_px=config.adjacency_tolerance_px,
-        )
+        try:
+            preview = _preview_cosmx(
+                manifest,
+                fovs=requested_fovs,
+                products=products,
+                sections=config.sections,
+                min_section_fovs=config.min_section_fovs,
+            )
+        except ValueError as error:
+            # The grouping's messages point to "this sample's hp.io.CosmxSample": name the sample.
+            raise ValueError(f"CosMx sample {sample_id!r}: {error}") from error
         if not preview.mosaics:
             raise ValueError(
                 f"CosMx sample {sample_id!r} has no common positioned FOVs for the requested selection and "

@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from harpy.io._cosmx._discovery import _discover_cosmx
 from harpy.io._cosmx._models import (
     CosmxSample,
     _CosmxChannel,
@@ -16,31 +17,49 @@ from harpy.io._cosmx._models import (
     _CosmxRunMetadata,
     _MorphologyPosition,
 )
+from harpy.io._cosmx._preview import _preview_cosmx
 
 
-def test_cosmx_sample_copies_sequences_and_normalizes_single_mosaic_tolerance() -> None:
+def test_cosmx_sample_copies_sequences() -> None:
     fovs = [2, 1]
     channels = ["U", "B"]
 
-    sample = CosmxSample(
-        path="sample",
-        fovs=fovs,
-        channels=channels,
-        mosaic_mode="single",
-        adjacency_tolerance_px=42,
-    )
+    sample = CosmxSample(path="sample", sections=2, fovs=fovs, channels=channels)
     fovs.append(3)
     channels.append("G")
 
     assert sample.fovs == (2, 1)
     assert sample.channels == ("U", "B")
-    assert sample.adjacency_tolerance_px is None
+    assert (sample.sections, sample.min_section_fovs) == (2, 5)
+
+
+def test_cosmx_sample_requires_sections_as_a_keyword() -> None:
+    with pytest.raises(TypeError, match="missing 1 required keyword-only argument: 'sections'"):
+        CosmxSample(path="sample")  # type: ignore[call-arg]
+    with pytest.raises(TypeError, match="takes 2 positional arguments"):
+        CosmxSample("sample", 2)  # type: ignore[misc]
+
+
+@pytest.mark.parametrize(
+    ("updates", "name"),
+    [
+        ({"sections": 0}, "sections"),
+        ({"sections": True}, "sections"),
+        ({"sections": 1.5}, "sections"),
+        ({"min_section_fovs": 0}, "min_section_fovs"),
+    ],
+)
+def test_cosmx_sample_rejects_invalid_grouping_settings(updates: dict[str, object], name: str) -> None:
+    values = {"path": "sample", "sections": 2, **updates}
+
+    with pytest.raises(ValueError, match=rf"CosMx {name} must be a positive integer"):
+        CosmxSample(**values)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("coordinate_system", ["", "global-name", "1global", " global"])
 def test_cosmx_sample_rejects_invalid_coordinate_system_base(coordinate_system: str) -> None:
     with pytest.raises(ValueError, match="coordinate-system base name must match"):
-        CosmxSample(path="sample", coordinate_system=coordinate_system)
+        CosmxSample(path="sample", sections=1, coordinate_system=coordinate_system)
 
 
 def _run_metadata(**updates: object) -> _CosmxRunMetadata:
@@ -97,6 +116,8 @@ def _preview() -> _CosmxPreview:
         unpositioned_fovs=(2,),
         mosaics=(_geometry(),),
         diagnostics=(),
+        sections=1,
+        min_section_fovs=5,
     )
 
 
@@ -217,6 +238,48 @@ def test_preview_rejects_inconsistent_fov_and_mosaic_relationships() -> None:
         replace(preview, unpositioned_fovs=())
     with pytest.raises(ValueError, match="exactly one mosaic"):
         replace(preview, mosaics=(_geometry(tile_origins={2: (0, 0)}),))
+
+
+@pytest.mark.parametrize(
+    ("updates", "name"),
+    [({"sections": 0}, "sections"), ({"sections": True}, "sections"), ({"min_section_fovs": 0}, "min_section_fovs")],
+)
+def test_preview_rejects_invalid_grouping_settings(updates: dict[str, object], name: str) -> None:
+    with pytest.raises(ValueError, match=rf"CosMx {name} must be a positive integer"):
+        replace(_preview(), **updates)
+
+
+@pytest.mark.parametrize(
+    ("updates", "message"),
+    [
+        ({"sections": 3}, r"sections=3 must have at least 3 mosaics, found 2"),
+        ({"sections": 1}, r"sections=1 must have one mosaic, found 2"),
+        (
+            {"min_section_fovs": 2},
+            r"mosaics \[2\] are sections, numbered up to sections=2, but have fewer than min_section_fovs=2 FOVs",
+        ),
+    ],
+)
+def test_preview_rejects_mosaics_inconsistent_with_the_sections(
+    decoded_cosmx_path: Path, updates: dict[str, object], message: str
+) -> None:
+    # The fixture's FOVs 1 and 2 form section 1, and FOV 3 section 2.
+    preview = _preview_cosmx(_discover_cosmx(decoded_cosmx_path), sections=2, min_section_fovs=1)
+
+    with pytest.raises(ValueError, match=message):
+        replace(preview, **updates)
+
+
+def test_preview_rejects_a_stray_section_as_large_as_a_section(decoded_cosmx_path: Path) -> None:
+    # With FOV 2 moved 12 px away from FOV 1, each of the fixture's three FOVs is a section of its own.
+    manifest = _discover_cosmx(decoded_cosmx_path)
+    positions = tuple(replace(position, x_px=20) if position.fov == 2 else position for position in manifest.positions)
+    preview = _preview_cosmx(replace(manifest, positions=positions), sections=3, min_section_fovs=1)
+    assert [mosaic.fovs for mosaic in preview.mosaics] == [(1,), (2,), (3,)]
+
+    # With sections=2, mosaic 3 would be a stray section, but it has min_section_fovs FOVs.
+    with pytest.raises(ValueError, match=r"mosaics \[3\] are stray sections, numbered after sections=2"):
+        replace(preview, sections=2)
 
 
 def test_preview_rejects_geometry_inconsistent_with_manifest() -> None:
