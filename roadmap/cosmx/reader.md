@@ -79,6 +79,12 @@ relative paths without line numbers, as the code moves while it changes.
       keep track of and validate.
 - [x] **`stray_fraction` is not recorded.** It is not a setting, and the Harpy version in the store's
       provenance pins it.
+- [x] **The validator checks the numbering, per record.** As there is no `stray` field, the number
+      of a mosaic is what tells a section from a stray section; the validator checks it against the
+      record's own `fovs` and `mosaic_grouping`: with `sections=1`, the mosaic is number 1; otherwise
+      a mosaic numbered up to `sections` has at least `min_section_fovs` FOVs, and one numbered after
+      it fewer. It does not require every mosaic of a sample to be present, as it does not require
+      contiguous mosaic numbers now.
 - [x] **No gap inside the sections.** When no section bridges a gap, because all their FOVs touch,
       the margin would be infinite. The diagnostics then say "no gap inside the sections" instead of
       a margin, and do not warn.
@@ -319,12 +325,18 @@ In [`io/_cosmx/_models.py`](../../src/harpy/io/_cosmx/_models.py).
 
 ## 3. The record and its validation
 
-- [ ] `_coordinate_system_record` (`_metadata.py`) writes the new `mosaic_grouping`.
-- [ ] `_validate_coordinate_system_record` (`_validation.py`) checks it. `mosaic_grouping` stays in
-      `_RUN_FIELDS`.
-- [ ] To decide: whether the validator also checks the numbering of sections and stray sections on
-      a written store, from each record's `fovs` and `mosaic_grouping`, as `_CosmxPreview` does.
-- [ ] Remove `_MOSAIC_MODES` and `_MosaicMode` (`_models.py`), once the validator no longer checks
+- [x] `_coordinate_system_record` (`_metadata.py`) writes the new `mosaic_grouping`.
+- [x] `_validate_coordinate_system_record` (`_validation.py`) checks it, in
+      `_validate_mosaic_grouping`. `mosaic_grouping` stays in `_RUN_FIELDS`. A store written before
+      has no `sections`, and is told to run the reader again.
+- [x] The validator checks the numbering of sections and stray sections per record, as decided.
+- [x] The validator's tests: the `reader_store` fixture of `test_validation.py` passes its grouping,
+      `sections=2` with `min_section_fovs=1`, and the record of `_write_points_store` the new
+      `mosaic_grouping`; the reader's two mosaics, which are both sections, and stray sections are
+      accepted; missing or invalid settings, and mosaics whose numbers disagree with their FOV
+      counts, are rejected. The two reader tests that assert the record, and the
+      `ingestible_cosmx_path` fixture they use, pass their grouping.
+- [x] Remove `_MOSAIC_MODES` and `_MosaicMode` (`_models.py`), once the validator no longer checks
       the old `mode` and `CosmxSample` no longer has `mosaic_mode`: `_validation.py` imports
       `_MOSAIC_MODES`, so removing them earlier breaks the import of `harpy.io._cosmx`.
 
@@ -383,8 +395,11 @@ Settings and records:
       `min_section_fovs`: in `test_sections.py`, and through the preview in `test_preview.py`.
 - [x] The preview raises when the section gap is 0, as with `sections=2` for a block whose FOVs all
       touch, and suggests `sections=1`: in `test_sections.py`; the preview passes the error on.
-- [ ] The reader writes the new `mosaic_grouping`; the validator accepts it, and rejects one with
+- [x] The reader writes the new `mosaic_grouping`; the validator accepts it, and rejects one with
       missing fields or wrong types.
+- [x] The validator rejects a mosaic whose number disagrees with its FOV count: a section with fewer
+      than `min_section_fovs` FOVs, a stray section with more, and a mosaic other than 1 with
+      `sections=1`.
 - [ ] The existing tests that build a preview or a `CosmxSample`, about 78 calls, pass their grouping:
       the fixture's full selection (FOVs 1 and 2 touch, FOV 3 is far) `sections=2` with
       `min_section_fovs=1`, and a selection of one group, such as `fovs=(1,)` or `fovs=(1, 2)`,
@@ -396,7 +411,7 @@ Settings and records:
 2. [x] The grouping and its tests (section 1, step 1).
 3. [x] The preview and the models (section 1, step 2, and section 2), with the reader's call to the
        preview (the first two tasks of section 4).
-4. [ ] The record and its validation (section 3).
+4. [x] The record and its validation (section 3).
 5. [ ] The reader and its docstrings (section 4); the existing tests; the CosMx tests.
 
 ## Limitations
@@ -470,3 +485,10 @@ Settings and records:
   of the preview. The reader now runs until it writes the records, where `_metadata.py` still reads
   `preview.mosaic_mode` (section 3). The other CosMx tests fail only for lack of `sections`: 88 calls
   to `_preview_cosmx` and 68 to `CosmxSample`, until the test updates.
+- 2026-11-30: `sections` stays required, without a default of 1: a slide of several sections read
+  as one mosaic would be silent, and costly to rewrite. Decided the last item of section 3: the
+  validator checks the numbering of sections and stray sections, per record.
+- 2026-11-30: section 3 done. The record holds `sections` and `min_section_fovs`;
+  `_validate_mosaic_grouping` checks them and the numbering; `_MOSAIC_MODES` and `_MosaicMode` are
+  gone. The reader runs to the end on the test fixture. The other CosMx tests fail only for lack of
+  `sections`: 41 calls to `_preview_cosmx` and 32 to `CosmxSample`, until the test updates.
