@@ -349,10 +349,11 @@ In [`io/_cosmx/_models.py`](../../src/harpy/io/_cosmx/_models.py).
       `_group_fovs` does not know the sample; `_prepare_cosmx_samples` re-raises them prefixed with
       the sample ID, as `_log_prepared_samples` prefixes the log lines. It changes the call to
       `_preview_cosmx` anyway.
-- [ ] `_log_prepared_samples` logs the preview's warnings with `log.warning`.
-- [ ] The docstring of `hp.io.cosmx`: the paragraph on mosaics, which points to `mosaic_mode` and
+- [x] `_log_prepared_samples` logs the preview's warnings with `log.warning`, prefixed with the
+      sample ID, after its diagnostics. Until then, the preview collects them, but nothing logs them.
+- [x] The docstring of `hp.io.cosmx`: the paragraph on mosaics, which points to `mosaic_mode` and
       gets the numbering of sections and stray sections; the metadata tree; and the paragraph on
-      `mosaic_grouping`.
+      `mosaic_grouping`, which says that it is in pixels of the CosMx source, as the tolerance was.
 
 ## Tests
 
@@ -397,6 +398,9 @@ Settings and records:
       touch, and suggests `sections=1`: in `test_sections.py`; the preview passes the error on.
 - [x] The reader writes the new `mosaic_grouping`; the validator accepts it, and rejects one with
       missing fields or wrong types.
+- [x] The reader logs the preview's warnings at warning level, prefixed with the sample ID, after
+      the diagnostics at info level. Tested on `_log_prepared_samples` directly, with a loguru sink,
+      as the fixture gives no margin: its sections bridge no gap.
 - [x] The validator rejects a mosaic whose number disagrees with its FOV count: a section with fewer
       than `min_section_fovs` FOVs, a stray section with more, and a mosaic other than 1 with
       `sections=1`.
@@ -492,3 +496,11 @@ Settings and records:
   `_validate_mosaic_grouping` checks them and the numbering; `_MOSAIC_MODES` and `_MosaicMode` are
   gone. The reader runs to the end on the test fixture. The other CosMx tests fail only for lack of
   `sections`: 41 calls to `_preview_cosmx` and 32 to `CosmxSample`, until the test updates.
+- 2026-11-30: section 4 done. The reader logs the grouping's warnings, which the preview collected
+  but nothing logged; the docstring of `hp.io.cosmx` describes the sections, the stray sections and
+  their numbering, and the new `mosaic_grouping`. Left: the test updates and the check of section 0.
+- 2026-11-30: the mosaics paragraph of `hp.io.cosmx` split in three: grouping, numbering, elements.
+  `hp.io.CosmxSample` explains the grouping in its Notes, for users: the four steps, the example of
+  `_group_fovs`, which `test_group_fovs_docstring_example` reproduces, the margin, and how to change
+  the grouping; `hp.io.cosmx` points there. `assign_cosmx_fovs` no longer calls a mosaic a group of
+  adjacent FOVs.
