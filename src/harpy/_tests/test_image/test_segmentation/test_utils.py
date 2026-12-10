@@ -1,8 +1,11 @@
+import dask.array as da
 import numpy as np
 import pytest
 import scipy
 
 from harpy.image.segmentation._utils import (
+    _across_block_label_iou,
+    _link_labels,
     _linked_label_mapping,
     _relabel_block,
     _smallest_label_per_component,
@@ -94,3 +97,63 @@ def test_relabel_block_changes_only_linked_labels() -> None:
     assert result.tolist() == [[[0, 30, 30, 9], [30, 60, 30, 2**31 + 1]]]
     assert result.dtype == np.uint32
     assert np.array_equal(block, block_before)
+
+
+@pytest.mark.parametrize(
+    ("side_0", "side_1", "expected_pairs"),
+    [
+        ([1, 1, 1, 1], [2, 2, 2, 2], [[1, 2]]),
+        # IoU of 1 and 2 is 7 / 10, exactly `iou_threshold`.
+        ([1] * 10, [2] * 7 + [3] * 3, [[1, 2]]),
+        # IoU of 1 and 2 is 6 / 10, below `iou_threshold`.
+        ([1] * 10, [2] * 6 + [3] * 4, []),
+        ([1, 1, 1, 1], [0, 0, 0, 0], []),
+        ([1, 1, 4, 4], [2, 2, 5, 5], [[1, 2], [4, 5]]),
+    ],
+    ids=[
+        "same object, labelled differently on both sides",
+        "IoU at the threshold",
+        "IoU below the threshold",
+        "label facing background",
+        "two objects side by side",
+    ],
+)
+def test_across_block_label_iou(side_0: list[int], side_1: list[int], expected_pairs: list[list[int]]) -> None:
+    # The strip around one block border, twice: as the block on one side computed it,
+    # and as the block on the other side computed it. Position `k` of both halves is
+    # the same pixel.
+    face = np.array([side_0 + side_1], dtype=np.uint32)
+
+    pairs = _across_block_label_iou(face, axis=1, iou_threshold=0.7)
+
+    assert pairs.T.tolist() == expected_pairs
+    assert pairs.dtype == np.uint32
+
+
+def _give_each_block_own_ids(block: np.ndarray, n_blocks_x: int, block_id: tuple[int, int] | None = None) -> np.ndarray:
+    """Give the labels of every block their own ids above 2**53, as `map_labels` encodes the ids of each chunk."""
+    block_number = block_id[0] * n_blocks_x + block_id[1]
+    result = block.astype(np.uint64)
+    foreground = block > 0
+    result[foreground] += np.uint64(2**60 + 1000 * block_number)
+    return result
+
+
+def test_link_labels_keeps_large_ids_exact() -> None:
+    # Object 1 crosses the chunk border at x = 6; objects 2 and 3 lie inside one chunk.
+    # Above 2**53 a float64 can not hold every integer, so if the ids were cast to
+    # float64 on the way, they would be rounded and no longer match.
+    labels = np.array([[2, 2, 0, 0, 1, 1, 1, 1, 0, 0, 3, 3]] * 4, dtype=np.uint64)
+    iou_depth = {0: 2, 1: 2}
+    blocks = da.overlap.overlap(da.from_array(labels, chunks=(4, 6)), depth=iou_depth, boundary="reflect")
+    blocks = da.map_blocks(_give_each_block_own_ids, blocks, n_blocks_x=2, dtype=np.uint64)
+
+    linked = _link_labels(blocks, iou_depth, iou_threshold=0.7)
+    linked = da.overlap.trim_internal(linked, iou_depth, boundary="reflect").compute()
+
+    # Object 1 is 2**60 + 1 in the left chunk and 2**60 + 1001 in the right chunk, and
+    # keeps the smaller id. Objects 2 and 3 keep their ids.
+    left_1, left_2, right_3 = 2**60 + 1, 2**60 + 2, 2**60 + 1003
+    expected = np.array([[left_2, left_2, 0, 0, left_1, left_1, left_1, left_1, 0, 0, right_3, right_3]] * 4)
+    assert np.array_equal(linked, expected.astype(np.uint64))
+    assert linked.dtype == np.uint64
