@@ -37,6 +37,7 @@ from harpy.image.segmentation._utils import (
 )
 from harpy.image.segmentation.segmentation_models._cellpose import cellpose_callable as _model
 from harpy.shape._shape import add_shapes
+from harpy.utils._deprecation import _warn_deprecated
 
 
 def segment(
@@ -51,7 +52,6 @@ def segment(
     chunks: str | int | tuple[int, int] | None = None,
     boundary: str = "reflect",
     trim: bool = False,
-    iou: bool = True,
     iou_depth: tuple[int, int] | int = 2,
     iou_threshold: float = 0.7,
     crd: tuple[int, int, int, int] | None = None,
@@ -65,15 +65,12 @@ def segment(
     Each chunk of ``image_name`` is passed to ``model`` together with ``depth``
     pixels of its neighbouring chunks, so that Dask can segment images that do
     not fit into memory. The ids that ``model`` returns are made unique across
-    chunks, and the chunks are then combined in one of three ways:
+    chunks, and the chunks are then combined in one of two ways:
 
-    - ``trim=False`` and ``iou=True``: the overlap is cut back to ``iou_depth``
-      pixels on each side of a chunk border, and labels of neighbouring chunks
-      whose intersection over union in that strip is at least
-      ``iou_threshold`` are linked into one label, as in
-      :func:`harpy.im.map_labels`.
-    - ``trim=False`` and ``iou=False``: each chunk keeps only the labels whose
-      center lies in it.
+    - ``trim=False``: the overlap is cut back to ``iou_depth`` pixels on each
+      side of a chunk border, and labels of neighbouring chunks whose
+      intersection over union in that strip is at least ``iou_threshold`` are
+      linked into one label, as in :func:`harpy.im.map_labels`.
     - ``trim=True``: the overlap is cut off, and labels that touch across a
       chunk border are joined, as squidpy does.
 
@@ -130,11 +127,6 @@ def segment(
     trim
         Whether to cut off the overlap and join labels that touch across a chunk
         border. For dense cells or nuclei, ``False`` is recommended.
-    iou
-        With ``trim=False``, whether to link labels across chunk borders by
-        their intersection over union. If ``False``, each chunk keeps only the
-        labels whose center lies in it, which gives good results if
-        neighbouring chunks largely agree on the labels.
     iou_depth
         Width, in pixels, of the strip on each side of a chunk border in which
         the labels of neighbouring chunks are compared for linking: an int for
@@ -173,7 +165,7 @@ def segment(
         lacks; if ``labels_name_align`` is not in ``output_labels_name``; if
         ``image_name`` has neither 3 nor 4 dimensions; if ``boundary`` is not
         one of the values above; if ``iou_depth`` is larger than ``depth`` while
-        ``trim=False`` and ``iou=True``; if ``sdata`` is backed by a remote
+        ``trim=False``; if ``sdata`` is backed by a remote
         store, because intermediate results are written beside the store; or
         if ``sdata`` is backed and already holds an output element, without
         ``overwrite=True``.
@@ -187,6 +179,10 @@ def segment(
 
     With ``trim=False``, the ids of the labels encode the chunk they come from,
     so they are not consecutive.
+
+    The keyword argument ``iou`` is still accepted, and is not passed to
+    ``model``. Deprecated, and will be removed in a future release; use
+    :func:`harpy.im.segment` without it.
 
     See Also
     --------
@@ -244,6 +240,12 @@ def segment(
 
     if not callable(model):
         raise TypeError(f"Expected `model` to be a callable, found `{type(model)}`.")
+
+    # `iou` is no longer a parameter: take it out of the keyword arguments, so that it does not reach `model`.
+    iou = True
+    if "iou" in fn_kwargs:
+        _warn_deprecated("The iou parameter of harpy.im.segment", use="harpy.im.segment without iou")
+        iou = fn_kwargs.pop("iou")
 
     # kwargs to be passed to map_overlap/map_blocks
     kwargs = {}

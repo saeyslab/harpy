@@ -161,6 +161,31 @@ def test_segment_backed_removes_workspace_after_failure(tmp_path: Path) -> None:
     assert _workspaces(tmp_path) == []
 
 
+def _one_object_model(img: np.ndarray) -> np.ndarray:
+    # No `**kwargs`: a keyword argument that reaches the model fails the segmentation.
+    return np.ones((*img.shape[:-1], 1), dtype=np.uint32)
+
+
+@pytest.mark.parametrize("iou", [True, False])
+def test_segment_warns_that_iou_is_deprecated_and_keeps_it_from_the_model(iou: bool) -> None:
+    sdata = _channel_selection_sdata()
+
+    with pytest.warns(FutureWarning, match=r"The iou parameter of harpy\.im\.segment is deprecated"):
+        sdata = segment(
+            sdata,
+            image_name="image",
+            model=_one_object_model,
+            output_labels_name="labels",
+            output_shapes_name=None,
+            depth=2,
+            chunks=4,
+            iou=iou,
+        )
+
+    labels = _get_spatial_element(sdata, element_name="labels").data.compute()
+    assert labels.min() > 0
+
+
 @pytest.mark.parametrize("image_channels", [[], ["missing"]])
 def test_segment_rejects_invalid_image_channels(image_channels):
     sdata = _channel_selection_sdata()
