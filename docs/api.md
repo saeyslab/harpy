@@ -79,6 +79,7 @@ Import platform-specific data, with related configuration and validation helpers
     io.xenium
     io.visium
     io.visium_hd
+    io.stratamap
 ```
 
 ### Transcript readers
