@@ -68,6 +68,8 @@ dependencies = [
     "filelock",
     # for debug logging
     "session-info2",
+    # reading the DRAGEN count, contour and cluster files of hp.io.stratamap
+    "pyarrow",
 ]
 
 [project.optional-dependencies]
