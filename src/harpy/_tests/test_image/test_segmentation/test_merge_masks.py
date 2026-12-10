@@ -3,6 +3,7 @@ import numpy as np
 import pytest
 from pandas import DataFrame
 from spatialdata import SpatialData
+from spatialdata.transformations import Scale
 
 from harpy.image._image import add_labels, get_dataarray
 from harpy.image.segmentation._merge_masks import (
@@ -92,6 +93,182 @@ def test_merge_labels_uses_global_candidate_fraction_across_chunks() -> None:
     result = get_dataarray(sdata, element_name="merged").data.compute()
     expected = np.array([[5, 5, 0, 0, 6, 6]], dtype=np.uint32)
     assert np.array_equal(result, expected)
+
+
+def _sdata_with_labels(**arrays: np.ndarray) -> SpatialData:
+    sdata = SpatialData()
+    for labels_name, array in arrays.items():
+        sdata = add_labels(
+            sdata,
+            arr=da.from_array(np.asarray(array, dtype=np.uint32), chunks=(1, 2)),
+            output_labels_name=labels_name,
+            overwrite=True,
+        )
+    return sdata
+
+
+@pytest.mark.parametrize("chunks", [2, 8])
+def test_merge_labels_overlap_labels_decide_which_candidates_are_kept(chunks: int) -> None:
+    # Nucleus 1 overlaps the cell in 1 of its 2 pixels (0.5 <= threshold), while its
+    # expansion overlaps the cell in 3 of its 5 pixels (0.6 > threshold). Chunks of
+    # size 2 split the expanded nucleus over three chunks.
+    sdata = _sdata_with_labels(
+        cells=np.array([[5, 5, 5, 5, 0, 0, 0, 0]]),
+        nuclei=np.array([[0, 0, 0, 1, 1, 0, 0, 0]]),
+        nuclei_expanded=np.array([[0, 1, 1, 1, 1, 1, 0, 0]]),
+    )
+
+    sdata = merge_labels(
+        sdata,
+        candidate_labels_name="nuclei_expanded",
+        priority_labels_name="cells",
+        overlap_labels_name="nuclei",
+        threshold=0.5,
+        chunks=chunks,
+        output_labels_name="merged_on_nuclei",
+        overwrite=True,
+    )
+    sdata = merge_labels(
+        sdata,
+        candidate_labels_name="nuclei_expanded",
+        priority_labels_name="cells",
+        threshold=0.5,
+        chunks=chunks,
+        output_labels_name="merged_on_expanded",
+        overwrite=True,
+    )
+
+    merged_on_nuclei = get_dataarray(sdata, element_name="merged_on_nuclei").data.compute()
+    merged_on_expanded = get_dataarray(sdata, element_name="merged_on_expanded").data.compute()
+    assert np.array_equal(merged_on_nuclei, np.array([[5, 5, 5, 5, 6, 6, 0, 0]], dtype=np.uint32))
+    assert np.array_equal(merged_on_expanded, np.array([[5, 5, 5, 5, 0, 0, 0, 0]], dtype=np.uint32))
+
+
+def test_merge_labels_overlap_labels_numbering_and_background_only() -> None:
+    # Nuclei 12 and 2 do not overlap the cells and are kept; nucleus 4 lies inside
+    # cell 3 and is dropped. Nucleus 11 has no candidate and is ignored. The kept
+    # candidates are numbered from max(priority) + 1 = 8 in the order of their ids
+    # (2 -> 8, 12 -> 9), not in the order in which they appear in the image. They
+    # are written only where the cells are 0, so cells 7 and 3 keep all their pixels.
+    sdata = _sdata_with_labels(
+        cells=np.array(
+            [
+                [7, 7, 0, 0, 0, 0, 0, 0],
+                [7, 7, 0, 0, 0, 0, 0, 0],
+                [0, 0, 0, 0, 0, 3, 3, 3],
+                [0, 0, 0, 0, 0, 3, 3, 3],
+            ]
+        ),
+        nuclei=np.array(
+            [
+                [0, 0, 12, 0, 0, 0, 0, 0],
+                [0, 0, 12, 0, 0, 0, 0, 11],
+                [0, 0, 0, 0, 0, 4, 4, 0],
+                [2, 0, 0, 0, 0, 4, 4, 0],
+            ]
+        ),
+        nuclei_expanded=np.array(
+            [
+                [0, 12, 12, 12, 0, 0, 0, 0],
+                [0, 12, 12, 12, 0, 0, 0, 0],
+                [0, 0, 0, 0, 4, 4, 4, 0],
+                [2, 2, 0, 0, 4, 4, 4, 0],
+            ]
+        ),
+    )
+
+    sdata = merge_labels(
+        sdata,
+        candidate_labels_name="nuclei_expanded",
+        priority_labels_name="cells",
+        overlap_labels_name="nuclei",
+        threshold=0.5,
+        chunks=2,
+        output_labels_name="merged",
+        overwrite=True,
+    )
+
+    result = get_dataarray(sdata, element_name="merged").data.compute()
+    expected = np.array(
+        [
+            [7, 7, 9, 9, 0, 0, 0, 0],
+            [7, 7, 9, 9, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 3, 3, 3],
+            [8, 8, 0, 0, 0, 3, 3, 3],
+        ],
+        dtype=np.uint32,
+    )
+    assert np.array_equal(result, expected)
+
+
+def test_merge_labels_overlap_labels_raises_for_shape_mismatch() -> None:
+    sdata = _sdata_with_labels(
+        cells=np.zeros((1, 8)),
+        nuclei=np.zeros((1, 6)),
+        nuclei_expanded=np.zeros((1, 8)),
+    )
+
+    with pytest.raises(ValueError, match="overlap labels element 'nuclei' has shape"):
+        merge_labels(
+            sdata,
+            candidate_labels_name="nuclei_expanded",
+            priority_labels_name="cells",
+            overlap_labels_name="nuclei",
+            output_labels_name="merged",
+        )
+
+
+def test_merge_labels_overlap_labels_raises_for_transformation_mismatch() -> None:
+    sdata = _sdata_with_labels(cells=np.zeros((1, 8)), nuclei_expanded=np.array([[0, 1, 1, 1, 0, 0, 0, 0]]))
+    sdata = add_labels(
+        sdata,
+        arr=da.from_array(np.array([[0, 0, 1, 0, 0, 0, 0, 0]], dtype=np.uint32), chunks=(1, 2)),
+        output_labels_name="nuclei",
+        transformations={"global": Scale([2.0, 2.0], axes=("y", "x"))},
+        overwrite=True,
+    )
+
+    with pytest.raises(ValueError, match="should have the same transformations"):
+        merge_labels(
+            sdata,
+            candidate_labels_name="nuclei_expanded",
+            priority_labels_name="cells",
+            overlap_labels_name="nuclei",
+            output_labels_name="merged",
+        )
+
+
+@pytest.mark.parametrize(
+    ("nuclei", "match"),
+    [
+        # Candidate 2 has no nucleus.
+        (np.array([[0, 1, 0, 0, 0, 0, 0, 0]]), r"1 candidate ids .* do not occur .*: \[2\]"),
+        # Ids shifted by one after nuclei 1 and 2 were joined into candidate 1:
+        # nucleus 2 lies inside candidate 1, and candidate 2 holds nucleus 3.
+        (np.array([[1, 0, 0, 2, 0, 0, 3, 0]]), r"For 1 ids, .* lies for half of its area or more outside .*: \[2\]"),
+        # Nuclei 1 and 3 were joined into candidate 1, without shifting ids.
+        (
+            np.array([[1, 0, 3, 0, 0, 2, 0, 0]]),
+            r"1 objects .* lie for more than half of their area inside a candidate with another id: \[3 in 1\]",
+        ),
+    ],
+)
+def test_merge_labels_overlap_labels_raises_for_unpaired_ids(nuclei: np.ndarray, match: str) -> None:
+    sdata = _sdata_with_labels(
+        cells=np.zeros((1, 8)),
+        nuclei=nuclei,
+        nuclei_expanded=np.array([[1, 1, 1, 1, 0, 2, 2, 2]]),
+    )
+
+    with pytest.raises(ValueError, match=match):
+        merge_labels(
+            sdata,
+            candidate_labels_name="nuclei_expanded",
+            priority_labels_name="cells",
+            overlap_labels_name="nuclei",
+            chunks=2,
+            output_labels_name="merged",
+        )
 
 
 def test_match_labels_to_reference(sdata_multi_c_no_backed: SpatialData):
