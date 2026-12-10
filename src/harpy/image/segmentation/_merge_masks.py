@@ -19,6 +19,7 @@ from harpy.image.segmentation._map import map_labels
 from harpy.image.segmentation._utils import _SEG_DTYPE
 from harpy.shape._shape import add_shapes
 from harpy.utils._aggregate import get_instance_size
+from harpy.utils._deprecation import _warn_deprecated
 
 
 def merge_labels(
@@ -341,6 +342,11 @@ def merge_labels_nuclei(
     """
     Merge labels elements using nuclei segmentation.
 
+    .. warning::
+       Deprecated, and will be removed in a future release. Use :func:`harpy.im.merge_labels`, passing
+       `labels_name` as `priority_labels_name`, `labels_name_nuclei_expanded` as `candidate_labels_name` and
+       `labels_name_nuclei` as `overlap_labels_name`.
+
     Given a labels element obtained from nuclei segmentation (`labels_name_nuclei`),
     and corresponding expanded nuclei (`labels_name_nuclei_expanded`), e.g. obtained through `harpy.im.expand_labels`,
     this function merges labels in labels element `labels_name_nuclei_expanded` with `labels_name` in the SpatialData object,
@@ -388,8 +394,6 @@ def merge_labels_nuclei(
     ------
     ValueError
         If any of the specified labels elements cannot be found in `sdata`.
-    ValueError
-        If the labels in `labels_name_nuclei_expanded` do not match the labels in `labels_name_nuclei`.
 
     Notes
     -----
@@ -397,20 +401,19 @@ def merge_labels_nuclei(
     object.
     It leverages dask for potential parallelism and out-of-core computation.
     """
+    _warn_deprecated(
+        "harpy.im.merge_labels_nuclei",
+        use=(
+            "harpy.im.merge_labels, passing labels_name as priority_labels_name, labels_name_nuclei_expanded as "
+            "candidate_labels_name and labels_name_nuclei as overlap_labels_name"
+        ),
+    )
     labels_names = [labels_name, labels_name_nuclei_expanded, labels_name_nuclei]
     for labels_element_name in labels_names:
         if labels_element_name not in [*sdata.labels]:
             raise ValueError(
                 f"Labels element '{labels_element_name}' not found in available labels elements '{[*sdata.labels]}' of sdata."
             )
-
-    se_nuclei_expanded = get_dataarray(sdata, labels_name_nuclei_expanded)
-    se_nuclei = get_dataarray(sdata, labels_name_nuclei)
-
-    (
-        np.array_equal(da.unique(se_nuclei_expanded.data), da.unique(se_nuclei.data)),
-        f"Labels element '{labels_name_nuclei_expanded}' should contain same labels as '{labels_name_nuclei}'.",
-    )
 
     sdata = map_labels(
         sdata,

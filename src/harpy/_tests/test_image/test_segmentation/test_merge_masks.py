@@ -30,17 +30,18 @@ def test_merge_labels(sdata_multi_c_no_backed: SpatialData):
 
 
 def test_merge_labels_nuclei(sdata_multi_c_no_backed: SpatialData):
-    sdata_multi_c_no_backed = merge_labels_nuclei(
-        sdata_multi_c_no_backed,
-        labels_name="masks_whole",
-        labels_name_nuclei_expanded="masks_nuclear",
-        labels_name_nuclei="masks_nuclear",
-        output_labels_name="masks_merged_nuclear",
-        output_shapes_name=None,
-        overwrite=True,
-        chunks=256,
-        depth=100,
-    )
+    with pytest.warns(FutureWarning, match="merge_labels_nuclei is deprecated"):
+        sdata_multi_c_no_backed = merge_labels_nuclei(
+            sdata_multi_c_no_backed,
+            labels_name="masks_whole",
+            labels_name_nuclei_expanded="masks_nuclear",
+            labels_name_nuclei="masks_nuclear",
+            output_labels_name="masks_merged_nuclear",
+            output_shapes_name=None,
+            overwrite=True,
+            chunks=256,
+            depth=100,
+        )
 
     assert "masks_merged_nuclear" in sdata_multi_c_no_backed.labels
     assert isinstance(sdata_multi_c_no_backed, SpatialData)
