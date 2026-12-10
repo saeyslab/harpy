@@ -12,6 +12,7 @@ from dask.array.overlap import ensure_minimum_chunksize
 from dask_image.ndmeasure._utils import _label
 from loguru import logger as log
 from numpy.typing import NDArray
+from scipy.sparse.csgraph import connected_components
 from sklearn import metrics as sk_metrics
 
 _SEG_DTYPE = np.uint32
@@ -403,11 +404,55 @@ def _link_labels(block_labeled, total, depth, iou_threshold=1):
 
     Build a label connectivity graph that groups labels across blocks,
     use this graph to find connected components, and then relabel each
-    block according to those.
+    block according to those. Each connected component takes the smallest
+    label in it, so labels that are not linked to another label keep their value.
     """
     label_groups = _label_adjacency_graph(block_labeled, total, depth, iou_threshold)
-    new_labeling = _label.connected_components_delayed(label_groups)
+    new_labeling = _smallest_label_per_component_delayed(label_groups)
     return _label.relabel_blocks(block_labeled, new_labeling)
+
+
+def _smallest_label_per_component(label_groups: scipy.sparse.csr_matrix) -> NDArray:
+    """
+    Map each label to the smallest label of its connected component.
+
+    `label_groups` is an adjacency matrix with one node per label value and an
+    edge between two labels that were linked across a chunk border.
+
+    Labels must keep their values unless they are linked: for example,
+    `harpy.im.expand_labels` keeps the ids of the labels it expands, so that
+    expanded label `k` still belongs to label `k`. The component numbers of
+    `scipy.sparse.csgraph.connected_components` do not keep them. It walks the
+    nodes `0, 1, 2, ...` and gives each node it has not reached yet the next
+    free number, so one linked pair renumbers every label after it.
+
+    For example, take labels `0` to `6`, where labels `2` and `4` were linked:
+
+    - `connected_components` returns `components = [0, 1, 2, 3, 2, 4, 5]`, where
+      `components[k]` is the number of the component that label `k` belongs to.
+      Using these numbers as labels joins `4` into `2`, as intended, but also
+      maps `5 -> 4` and `6 -> 5`, although `5` and `6` were not linked to
+      anything.
+    - `np.unique(components, return_index=True)` returns, for each component,
+      the first node in it, which is its smallest label:
+      `smallest_label = [0, 1, 2, 3, 5, 6]`.
+    - `smallest_label[components] = [0, 1, 2, 3, 2, 5, 6]`: label `4` takes the
+      smallest label of its component, `2`, and all other labels keep their
+      value.
+
+    Indexing `smallest_label` with `components` works because the components
+    are numbered `0` to `n_components - 1` without gaps.
+    """
+    _, components = connected_components(label_groups, directed=False)
+    # `np.unique` returns, for each component, the first node in it, which is its smallest label.
+    _, smallest_label = np.unique(components, return_index=True)
+    return smallest_label[components]
+
+
+def _smallest_label_per_component_delayed(label_groups) -> Array:
+    """Delayed version of :func:`_smallest_label_per_component`."""
+    smallest_label = dask.delayed(_smallest_label_per_component)(label_groups)
+    return da.from_delayed(smallest_label, shape=(np.nan,), dtype=np.int64)
 
 
 def _across_block_iou_delayed(face, axis, iou_threshold):
