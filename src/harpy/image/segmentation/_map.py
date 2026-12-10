@@ -348,7 +348,6 @@ def _combine_dask_arrays(
         x_labels = da.overlap.trim_internal(x_labels, trim_depth, boundary=boundary)
         x_labels = _link_labels(
             x_labels,
-            x_labels.max(),
             iou_depth,
             iou_threshold=iou_threshold,
         )
