@@ -644,7 +644,6 @@ class SegmentationModel(ABC):
                 _x_labels = da.overlap.trim_internal(_x_labels, trim_depth, boundary=boundary)
                 _x_labels = _link_labels(
                     _x_labels,
-                    _x_labels.max(),
                     iou_depth,
                     iou_threshold=iou_threshold,
                 )
