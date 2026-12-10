@@ -8,8 +8,8 @@ from .segmentation._merge_masks import (
     merge_labels,
     merge_labels_nuclei,
 )
-from .segmentation._segmentation import segment, segment_points
-from .segmentation.segmentation_models import baysor_callable, cellpose_callable, instanseg_callable
+from .segmentation._segmentation import segment
+from .segmentation.segmentation_models import cellpose_callable, instanseg_callable
 
 __all__ = [
     "add_grid_labels",
@@ -18,11 +18,9 @@ __all__ = [
     "filter_labels",
     "cellpose_callable",
     "instanseg_callable",
-    "baysor_callable",
     "map_labels",
     "match_labels_to_reference",
     "merge_labels",
     "merge_labels_nuclei",
     "segment",
-    "segment_points",
 ]

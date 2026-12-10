@@ -19,8 +19,7 @@ from .segmentation._merge_masks import (
     merge_labels,
     merge_labels_nuclei,
 )
-from .segmentation._segmentation import segment, segment_points
-from .segmentation.segmentation_models._baysor import baysor_callable
+from .segmentation._segmentation import segment
 from .segmentation.segmentation_models._cellpose import cellpose_callable
 from .segmentation.segmentation_models._instanseg import instanseg_callable
 
@@ -46,11 +45,9 @@ __all__ = [
     "pixel_clustering_preprocess",
     "rasterize",
     "segment",
-    "segment_points",
     "tiling_correction",
     "transcript_density",
     "cellpose_callable",
     "instanseg_callable",
-    "baysor_callable",
     "_precondition",
 ]
