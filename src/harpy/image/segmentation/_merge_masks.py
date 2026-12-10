@@ -25,6 +25,7 @@ def merge_labels(
     sdata: SpatialData,
     candidate_labels_name: str,
     priority_labels_name: str,
+    overlap_labels_name: str | None = None,
     threshold: float = 0.5,
     chunks: str | int | tuple[int, int] | None = None,
     output_labels_name: str | None = None,
@@ -38,16 +39,28 @@ def merge_labels(
     This function treats `priority_labels_name` as the authoritative segmentation
     and `candidate_labels_name` as a labels element that can fill uncovered regions. For
     each non-zero candidate object, overlaps with all non-zero priority objects
-    are accumulated globally across the full image. A candidate object is kept if:
+    are accumulated globally across the full image. A candidate object `k` is kept if:
 
-    `candidate_fraction = overlap_with_any_priority / area_candidate <= threshold`
+    `candidate_fraction = overlap_with_any_priority / area <= threshold`
 
-    Candidate objects with no overlap with the priority segmentation therefore
-    have `candidate_fraction = 0` and are kept. Accepted candidate objects are
+    The overlap and the area are measured on object `k` of `overlap_labels_name`,
+    or on candidate `k` itself if `overlap_labels_name` is `None`. Candidate
+    objects with no overlap with the priority segmentation therefore have
+    `candidate_fraction = 0` and are kept. Accepted candidate objects are
     written only at pixels where the priority segmentation is `0`.
 
-    Accepted candidate labels are relabeled above the existing priority labels to
-    avoid label-id collisions in the merged result.
+    With `overlap_labels_name`, the rule is evaluated on one labels element and
+    another one is written. For example, to add nuclei that a whole-cell
+    segmentation missed, grown by a few pixels, pass the nuclei as
+    `overlap_labels_name` and their expansion (see :func:`harpy.im.expand_labels`)
+    as `candidate_labels_name`. Whether a nucleus counts as missed is then decided
+    on the nucleus itself: its expansion reaches into neighbouring cells and
+    overlaps them more than the nucleus does.
+
+    Priority labels keep their ids. Accepted candidate objects are numbered
+    `max(priority) + 1, max(priority) + 2, ...` in the order of their candidate
+    ids, so an object in the merged result with an id above `max(priority)` was
+    added from the candidates.
 
     Parameters
     ----------
@@ -58,6 +71,15 @@ def merge_labels(
         merged result when they satisfy the overlap rule.
     priority_labels_name
         The name of the labels element that takes precedence in the merged result.
+    overlap_labels_name
+        The name of a labels element on which the overlap rule is evaluated instead
+        of on `candidate_labels_name`, such as the nuclei from which the candidates
+        were expanded. Object `k` of this element decides on candidate `k`, so it
+        must lie inside candidate `k` for more than half of its area. Objects whose
+        id does not occur in `candidate_labels_name` are ignored, but none of them
+        may lie for more than half of its area inside a candidate, since that
+        candidate would then hold two objects. If `None`, the rule is evaluated on
+        the candidates themselves.
     threshold
         Maximum allowed `candidate_fraction` for keeping a candidate object.
         Must lie between 0 and 1. A value of `0` keeps only candidates with no
@@ -89,11 +111,17 @@ def merge_labels(
     ValueError
         If `threshold` is outside the interval `[0, 1]`.
     ValueError
+        If a candidate id does not occur in `overlap_labels_name`, if object `k`
+        of `overlap_labels_name` lies for half of its area or more outside
+        candidate `k`, or if an object of `overlap_labels_name` without a candidate
+        of its own lies for more than half of its area inside a candidate.
+    ValueError
         If candidate label ids can not be relabeled safely into `_SEG_DTYPE`
         without colliding with priority label ids.
 
     See Also
     --------
+    harpy.im.expand_labels : expand labels, for example nuclei, into candidates for use with `overlap_labels_name`.
     harpy.im.match_labels_to_reference : map labels from a merged or processed labels element back to labels in one or more reference elements.
 
     Example
@@ -110,6 +138,29 @@ def merge_labels(
             chunks=256,
             output_labels_name="masks_merged",
             output_shapes_name="masks_merged_boundaries",
+            overwrite=True,
+        )
+
+    Add nuclei that the whole-cell segmentation missed, expanded by 8 pixels,
+    and decide on the nuclei themselves whether they were missed:
+
+    .. code-block:: python
+
+        sdata = hp.im.expand_labels(
+            sdata,
+            labels_name="masks_nuclear",
+            distance=8,
+            output_labels_name="masks_nuclear_expanded",
+            overwrite=True,
+        )
+
+        sdata = hp.im.merge_labels(
+            sdata,
+            candidate_labels_name="masks_nuclear_expanded",
+            priority_labels_name="masks_whole",
+            overlap_labels_name="masks_nuclear",
+            threshold=0.5,
+            output_labels_name="masks_merged",
             overwrite=True,
         )
 
@@ -136,6 +187,21 @@ def merge_labels(
             "should have the same transformations defined on them."
         )
 
+    overlap_da = None
+    if overlap_labels_name is not None:
+        overlap_da = get_dataarray(sdata, element_name=overlap_labels_name)
+        if overlap_da.shape != candidate_da.shape:
+            raise ValueError(
+                "Only arrays with same shape are currently supported, "
+                f"but overlap labels element '{overlap_labels_name}' has shape {overlap_da.shape}, "
+                f"while candidate labels element '{candidate_labels_name}' has shape {candidate_da.shape}."
+            )
+        if get_transformation(overlap_da, get_all=True) != candidate_transformations:
+            raise ValueError(
+                f"Provided labels elements '{overlap_labels_name}' and '{candidate_labels_name}' "
+                "should have the same transformations defined on them."
+            )
+
     candidate_array = candidate_da.data
     priority_array = priority_da.data
 
@@ -156,35 +222,55 @@ def merge_labels(
     elif candidate_array.chunks != priority_array.chunks:
         priority_array = priority_array.rechunk(candidate_array.chunks)
 
+    # The labels on which the overlap rule is evaluated: object `k` of `overlap_array` decides on candidate `k`.
+    if overlap_da is None:
+        overlap_array = candidate_array
+    else:
+        overlap_array = overlap_da.data
+        if not isinstance(overlap_array, da.Array):
+            overlap_array = da.from_array(overlap_array, chunks=overlap_array.shape)
+        overlap_array = overlap_array.rechunk(candidate_array.chunks)
+
     candidate_ids = np.asarray(da.unique(candidate_array).compute(), dtype=np.int64)
     candidate_ids = candidate_ids[candidate_ids != 0]
 
-    overlap_counts_by_candidate = _get_source_ids_to_reference_overlap_counts(
-        source=candidate_array,
-        reference=priority_array,
-        source_ids=candidate_ids,
-    )
-
-    if candidate_array.ndim == 2:
-        candidate_area_array = candidate_array[None, ...]
+    if overlap_array.ndim == 2:
+        overlap_area_array = overlap_array[None, ...]
     else:
-        candidate_area_array = candidate_array
+        overlap_area_array = overlap_array
 
-    candidate_sizes = get_instance_size(
-        mask=candidate_area_array,
+    # Area of object `k` of `overlap_array`, keyed by candidate id `k`; `0` if `k` does not occur in it.
+    overlap_sizes = get_instance_size(
+        mask=overlap_area_array,
         index=candidate_ids,
         instance_key="instance_id",
         instance_size_key="instance_size",
     )
-    area_by_candidate_id = {
+    overlap_object_area_by_candidate_id = {
         int(candidate_id): int(area)
-        for candidate_id, area in zip(candidate_sizes["instance_id"], candidate_sizes["instance_size"], strict=True)
+        for candidate_id, area in zip(overlap_sizes["instance_id"], overlap_sizes["instance_size"], strict=True)
     }
+
+    if overlap_labels_name is not None:
+        _check_overlap_labels_pair_with_candidates(
+            overlap_array=overlap_array,
+            candidate_array=candidate_array,
+            candidate_ids=candidate_ids,
+            overlap_object_area_by_candidate_id=overlap_object_area_by_candidate_id,
+            overlap_labels_name=overlap_labels_name,
+            candidate_labels_name=candidate_labels_name,
+        )
+
+    overlap_counts_by_candidate = _get_source_ids_to_reference_overlap_counts(
+        source=overlap_array,
+        reference=priority_array,
+        source_ids=candidate_ids,
+    )
 
     kept_candidate_ids: list[int] = []
     for candidate_id in candidate_ids:
         overlap_with_priority = sum(overlap_counts_by_candidate.get(int(candidate_id), {}).values())
-        candidate_fraction = overlap_with_priority / area_by_candidate_id[int(candidate_id)]
+        candidate_fraction = overlap_with_priority / overlap_object_area_by_candidate_id[int(candidate_id)]
         if candidate_fraction <= threshold:
             kept_candidate_ids.append(int(candidate_id))
 
@@ -342,6 +428,136 @@ def merge_labels_nuclei(
         iou_threshold=iou_threshold,
     )
     return sdata
+
+
+def _check_overlap_labels_pair_with_candidates(
+    overlap_array: da.Array,
+    candidate_array: da.Array,
+    candidate_ids: NDArray,
+    overlap_object_area_by_candidate_id: dict[int, int],
+    overlap_labels_name: str,
+    candidate_labels_name: str,
+) -> None:
+    """
+    Check that object `k` of the overlap labels lies inside candidate `k`, and that no other object does.
+
+    `merge_labels` decides on candidate `k` with object `k` of the overlap
+    labels, for example a nucleus and its expansion, so both labels elements
+    must share ids. Each example below shows one row of pixels, with `.` for
+    background.
+
+    Valid: every object lies inside the candidate with its id::
+
+        candidates  1 1 1 1 . 2 2 2
+        overlap     . 1 . . . . 2 .
+
+    Ignored: object 4 has no candidate of its own, but lies inside no candidate
+    either, so it does not affect any decision::
+
+        candidates  1 1 1 1 . 2 2 2 .
+        overlap     . 1 . . . . 2 . 4
+
+    The checks below run in this order, and the first one that fails raises a
+    `ValueError`.
+
+    1. A candidate id does not occur in the overlap labels. Candidate 2 has no
+       object 2, so there is nothing to decide on::
+
+           candidates  1 1 1 1 . 2 2 2
+           overlap     . 1 . . . . . .      -> error: [2]
+
+    2. Object `k` lies for half of its area or more outside candidate `k`. Here
+       the candidate ids were shifted by one: object 2 lies in candidate 1, and
+       candidate 2 holds object 3::
+
+           candidates  1 1 1 1 . 2 2 2
+           overlap     1 . . 2 . . 3 .      -> error: [2]
+
+    3. An object whose id is not a candidate id lies for more than half of its
+       area inside a candidate. Here objects 1 and 3 were joined into
+       candidate 1, which would be decided on object 1 alone::
+
+           candidates  1 1 1 1 . 2 2 2
+           overlap     1 . 3 . . 2 . .      -> error: [3 in 1]
+
+    `overlap_object_area_by_candidate_id` holds the area of object `k` of the overlap labels,
+    keyed by `k`, and `0` for ids that do not occur in them.
+    """
+    # Check 1: every candidate id occurs in the overlap labels.
+    missing_ids = [
+        int(candidate_id)
+        for candidate_id in candidate_ids
+        if overlap_object_area_by_candidate_id[int(candidate_id)] == 0
+    ]
+    if missing_ids:
+        raise ValueError(
+            f"{len(missing_ids)} candidate ids of labels element '{candidate_labels_name}' do not occur in "
+            f"overlap labels element '{overlap_labels_name}': {_format_label_ids(missing_ids)}. Candidate `k` is "
+            f"decided on object `k` of '{overlap_labels_name}', so pass as 'overlap_labels_name' the labels element "
+            f"whose ids '{candidate_labels_name}' shares, such as the nuclei that `harpy.im.expand_labels` expanded "
+            "into the candidates."
+        )
+
+    # Overlap counts of every overlap object, also those without a candidate of their own.
+    inside_counts = _get_source_ids_to_reference_overlap_counts(
+        source=overlap_array,
+        reference=candidate_array,
+    )
+    # Check 2: object `k` lies for more than half of its area inside candidate `k`.
+    unpaired_ids = [
+        int(candidate_id)
+        for candidate_id in candidate_ids
+        if 2 * inside_counts.get(int(candidate_id), {}).get(int(candidate_id), 0)
+        <= overlap_object_area_by_candidate_id[int(candidate_id)]
+    ]
+    if unpaired_ids:
+        raise ValueError(
+            f"For {len(unpaired_ids)} ids, the object in overlap labels element '{overlap_labels_name}' lies for "
+            f"half of its area or more outside the candidate with the same id in '{candidate_labels_name}': "
+            f"{_format_label_ids(unpaired_ids)}. Object `k` of '{overlap_labels_name}' must lie inside candidate `k`, "
+            f"so both labels elements must share ids. Pass as 'overlap_labels_name' the labels element from which "
+            f"'{candidate_labels_name}' was made. If '{candidate_labels_name}' was expanded from "
+            f"'{overlap_labels_name}' with an older version of `harpy.im.expand_labels`, rerun it: older versions "
+            "could shift ids."
+        )
+
+    # Check 3: no object without a candidate of its own lies for more than half of
+    # its area inside a candidate.
+    # Objects without a candidate of their own normally do not touch any candidate, so their areas are only
+    # computed when some do.
+    candidate_id_set = {int(candidate_id) for candidate_id in candidate_ids}
+    overlap_ids_without_candidate = np.asarray(sorted(set(inside_counts) - candidate_id_set), dtype=np.int64)
+    if overlap_ids_without_candidate.size == 0:
+        return
+
+    overlap_sizes = get_instance_size(
+        mask=overlap_array[None, ...] if overlap_array.ndim == 2 else overlap_array,
+        index=overlap_ids_without_candidate,
+        instance_key="instance_id",
+        instance_size_key="instance_size",
+    )
+    joined_objects = []
+    for overlap_id, area in zip(overlap_sizes["instance_id"], overlap_sizes["instance_size"], strict=True):
+        candidate_id, inside = max(inside_counts[int(overlap_id)].items(), key=lambda item: item[1])
+        if 2 * inside > int(area):
+            joined_objects.append(f"{int(overlap_id)} in {candidate_id}")
+    if joined_objects:
+        raise ValueError(
+            f"{len(joined_objects)} objects of overlap labels element '{overlap_labels_name}' have no candidate with "
+            f"their id in '{candidate_labels_name}', but lie for more than half of their area inside a candidate "
+            f"with another id: {_format_label_ids(joined_objects)} (object in candidate). Each candidate must hold "
+            f"one object of '{overlap_labels_name}', the one with its id. If '{candidate_labels_name}' was made with "
+            "`harpy.im.expand_labels`, objects on opposite sides of a chunk border are joined when `depth` is too "
+            "small: rerun it with `depth` larger than the object diameter plus `distance`."
+        )
+
+
+def _format_label_ids(label_ids: list[int] | list[str], max_shown: int = 10) -> str:
+    """Format label ids for an error message, showing at most `max_shown` of them."""
+    shown = ", ".join(str(label_id) for label_id in label_ids[:max_shown])
+    if len(label_ids) > max_shown:
+        shown = f"{shown}, ..."
+    return f"[{shown}]"
 
 
 def _merge_candidate_into_priority_block(
