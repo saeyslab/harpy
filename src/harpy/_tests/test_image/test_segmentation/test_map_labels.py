@@ -1,7 +1,9 @@
+from pathlib import Path
+
 import dask.array as da
 import numpy as np
 import pytest
-from spatialdata import SpatialData
+from spatialdata import SpatialData, read_zarr
 
 from harpy.image import map_labels
 from harpy.image._image import add_labels, get_dataarray
@@ -115,6 +117,67 @@ def test_map_labels_links_objects_in_chunk_layouts(
     # Each object is one label again: input and output ids correspond one to one.
     id_pairs = np.unique(np.stack([labels.ravel(), linked.ravel()]), axis=1)
     assert id_pairs.shape[1] == np.unique(labels).size == np.unique(linked).size
+
+
+def _backed_labels_sdata(tmp_path: Path, labels: np.ndarray) -> SpatialData:
+    sdata = add_labels(SpatialData(), arr=da.from_array(labels, chunks=64), output_labels_name="labels")
+    sdata.write(tmp_path / "sdata.zarr")
+    return read_zarr(tmp_path / "sdata.zarr")
+
+
+def _workspaces(parent: Path) -> list[Path]:
+    """The workspaces of harpy functions beside the store `sdata.zarr` in `parent`."""
+    return list(parent.glob(".sdata.zarr.harpy-*"))
+
+
+def _copy_while_staged(img: np.ndarray, store_parent: str) -> np.ndarray:
+    # `func` runs while the labels are written to the workspace.
+    assert len(list(Path(store_parent).glob(".sdata.zarr.harpy-map_labels-*"))) == 1
+    return img
+
+
+def _failing_func(img: np.ndarray) -> np.ndarray:
+    raise RuntimeError("func failed")
+
+
+def test_map_labels_backed_writes_to_workspace_and_removes_it(tmp_path: Path) -> None:
+    labels = _labels_with_objects((128, 128), [((48, 80), (48, 80)), ((5, 15), (5, 15))])
+    sdata = _backed_labels_sdata(tmp_path, labels)
+
+    sdata = map_labels(
+        sdata,
+        func=_copy_while_staged,
+        labels_name="labels",
+        output_labels_name="labels_linked",
+        depth=20,
+        iou_depth=2,
+        chunks=64,
+        relabel_chunks=True,
+        overwrite=True,
+        store_parent=str(tmp_path),
+    )
+
+    linked = get_dataarray(sdata, element_name="labels_linked").data.compute()
+    id_pairs = np.unique(np.stack([labels.ravel(), linked.ravel()]), axis=1)
+    assert id_pairs.shape[1] == np.unique(labels).size == np.unique(linked).size
+    assert _workspaces(tmp_path) == []
+
+
+def test_map_labels_backed_removes_workspace_after_failure(tmp_path: Path) -> None:
+    sdata = _backed_labels_sdata(tmp_path, _labels_with_objects((128, 128), [((48, 80), (48, 80))]))
+
+    with pytest.raises(RuntimeError, match="func failed"):
+        map_labels(
+            sdata,
+            func=_failing_func,
+            labels_name="labels",
+            output_labels_name="labels_linked",
+            depth=20,
+            chunks=64,
+            overwrite=True,
+        )
+
+    assert _workspaces(tmp_path) == []
 
 
 @pytest.mark.parametrize(

@@ -1,8 +1,5 @@
 from __future__ import annotations
 
-import os
-import shutil
-import uuid
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from types import MappingProxyType
@@ -16,8 +13,8 @@ from numpy.typing import NDArray
 from spatialdata import SpatialData
 from spatialdata.models.models import ScaleFactors_t
 from spatialdata.transformations import Translation, get_transformation
-from upath import UPath
 
+from harpy._storage._workspace import _checkpoint, _staging_workspace
 from harpy.image._image import (
     _get_spatial_element,
     add_labels,
@@ -108,6 +105,9 @@ def map_labels(
         If a labels element in `labels_name` can not be found.
     ValueError
         If number of blocks in z-dimension is not equal to 1.
+    ValueError
+        If `sdata` is backed by a remote store. Intermediate results are written beside the store, which requires a
+        local store.
 
     Notes
     -----
@@ -174,32 +174,29 @@ def map_labels(
     kwargs.setdefault("iou_depth", iou_depth)
     kwargs.setdefault("iou_threshold", iou_threshold)
 
-    if sdata.is_backed():
-        _temp_path = UPath(sdata.path).parent / f"tmp_{uuid.uuid4()}"
-    else:
-        _temp_path = None
+    # Writing the labels still reads the intermediate results, so the workspace must outlive `add_labels`.
+    with _staging_workspace(sdata, function="harpy.im.map_labels") as workspace:
+        # labels_arrays is a list of dask arrays
+        # do some processing on the labels
+        array = _combine_dask_arrays(
+            labels_arrays,
+            relabel_chunks=relabel_chunks,
+            trim=trim,
+            func=func,
+            workspace=workspace,
+            fn_kwargs=fn_kwargs,
+            **kwargs,
+        )
 
-    # labels_arrays is a list of dask arrays
-    # do some processing on the labels
-    array = _combine_dask_arrays(
-        labels_arrays,
-        relabel_chunks=relabel_chunks,
-        trim=trim,
-        func=func,
-        temp_path=_temp_path,
-        fn_kwargs=fn_kwargs,
-        **kwargs,
-    )
-
-    sdata = add_labels(
-        sdata,
-        array,
-        output_labels_name=output_labels_name,
-        chunks=chunks,
-        transformations=transformations,
-        scale_factors=scale_factors,
-        overwrite=overwrite,
-    )
+        sdata = add_labels(
+            sdata,
+            array,
+            output_labels_name=output_labels_name,
+            chunks=chunks,
+            transformations=transformations,
+            scale_factors=scale_factors,
+            overwrite=overwrite,
+        )
 
     # only calculate shapes element if it is specified
     if output_shapes_name is not None:
@@ -214,12 +211,6 @@ def map_labels(
             overwrite=overwrite,
         )
 
-    if _temp_path is not None:
-        temp_path = Path(_temp_path)
-        if temp_path.exists() and temp_path.is_dir():
-            # TODO this will not work if sdata is remote (e.g. s3 bucket).
-            shutil.rmtree(temp_path)
-
     return sdata
 
 
@@ -228,7 +219,7 @@ def _combine_dask_arrays(
     relabel_chunks: bool,
     trim: bool,
     func: Callable[..., NDArray],
-    temp_path: str | Path,
+    workspace: Path | None,
     fn_kwargs: Mapping[str, Any] = MappingProxyType({}),  # keyword arguments to be passed to func
     **kwargs: Any,  # keyword arguments to be passed to map_overlap/map_blocks
 ) -> Array:
@@ -323,18 +314,8 @@ def _combine_dask_arrays(
     # return x_labels.squeeze(0)
 
     if not trim:
-        # write to intermediate zarr store if sdata is backed to reduce ram memory.
-        if temp_path is not None:
-            zarr_path = os.path.join(temp_path, f"labels_{uuid.uuid4()}.zarr")
-            _chunks = x_labels.chunks
-            x_labels.rechunk(x_labels.chunksize).to_zarr(
-                zarr_path,
-                overwrite=False,
-            )
-            x_labels = da.from_zarr(zarr_path)
-            x_labels = x_labels.rechunk(_chunks)
-        else:
-            x_labels = x_labels.persist()
+        # Compute the labels once: on disk in the workspace if sdata is backed, to reduce memory, else in memory.
+        x_labels = _checkpoint(x_labels, workspace, name="labels")
 
         log.info("Linking labels across chunks.")
 
