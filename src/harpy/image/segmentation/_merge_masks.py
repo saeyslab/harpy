@@ -519,9 +519,7 @@ def _check_overlap_labels_pair_with_candidates(
             f"half of its area or more outside the candidate with the same id in '{candidate_labels_name}': "
             f"{_format_label_ids(unpaired_ids)}. Object `k` of '{overlap_labels_name}' must lie inside candidate `k`, "
             f"so both labels elements must share ids. Pass as 'overlap_labels_name' the labels element from which "
-            f"'{candidate_labels_name}' was made. If '{candidate_labels_name}' was expanded from "
-            f"'{overlap_labels_name}' with an older version of `harpy.im.expand_labels`, rerun it: older versions "
-            "could shift ids."
+            f"'{candidate_labels_name}' was made."
         )
 
     # Check 3: no object without a candidate of its own lies for more than half of
@@ -549,9 +547,7 @@ def _check_overlap_labels_pair_with_candidates(
             f"{len(joined_objects)} objects of overlap labels element '{overlap_labels_name}' have no candidate with "
             f"their id in '{candidate_labels_name}', but lie for more than half of their area inside a candidate "
             f"with another id: {_format_label_ids(joined_objects)} (object in candidate). Each candidate must hold "
-            f"one object of '{overlap_labels_name}', the one with its id. If '{candidate_labels_name}' was made with "
-            "`harpy.im.expand_labels`, objects on opposite sides of a chunk border are joined when `depth` is too "
-            "small: rerun it with `depth` larger than the object diameter plus `distance`."
+            f"one object of '{overlap_labels_name}', the one with its id."
         )
 
 

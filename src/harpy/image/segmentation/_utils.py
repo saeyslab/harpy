@@ -456,8 +456,9 @@ def _smallest_label_per_component(label_groups: scipy.sparse.csr_matrix) -> NDAr
     border. The smallest node of a component is then its smallest label.
 
     Labels must keep their values unless they are linked: for example,
-    `harpy.im.expand_labels` keeps the ids of the labels it expands, so that
-    expanded label `k` still belongs to label `k`. The component numbers of
+    `harpy.im.align_labels` gives each label of one labels element the id of the
+    label it overlaps most in another, so that aligned label `k` still belongs
+    to label `k` of the other labels element. The component numbers of
     `scipy.sparse.csgraph.connected_components` do not keep them. It walks the
     nodes `0, 1, 2, ...` and gives each node it has not reached yet the next
     free number, so one linked pair renumbers every label after it.

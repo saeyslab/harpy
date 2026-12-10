@@ -5,6 +5,7 @@ from skimage.segmentation import expand_labels as skimage_expand_labels
 from spatialdata import SpatialData
 from spatialdata.models.models import ScaleFactors_t
 
+from harpy.image._image import _get_spatial_element
 from harpy.image.segmentation._map import map_labels
 
 
@@ -12,14 +13,11 @@ def expand_labels(
     sdata: SpatialData,
     labels_name: str,
     distance: int = 10,
-    depth: tuple[int, int] | int = 100,
     chunks: str | int | tuple[int, int] | None = None,
     output_labels_name: str | None = None,
     output_shapes_name: str | None = None,
     scale_factors: ScaleFactors_t | None = None,
     overwrite: bool = False,
-    iou_depth: tuple[int, int] | int = 2,
-    iou_threshold: float = 0.7,
 ) -> SpatialData:
     """
     Expand cells in the labels element `labels_name` using `skimage.segmentation.expand_labels`.
@@ -32,13 +30,9 @@ def expand_labels(
         The name of the labels element to be expanded.
     distance
         distance passed to skimage.segmentation.expand_labels.
-    depth
-        The depth around the boundary of each block to load when the array is split into blocks
-        (for alignment). This ensures that the split isn't causing misalignment along the edges.
-        Default is 100. Please set depth>cell diameter + distance to avoid chunking effects.
     chunks
-        The desired chunk size for the Dask computation, or "auto" to allow the function to
-        choose an optimal chunk size based on the data. Default is "auto".
+        The chunk size in `y` and `x` for the Dask computation, or "auto" to let Dask choose it. If None, the
+        chunks of `labels_name` are used. Chunks must be at least `distance` pixels in `y` and `x`.
     output_labels_name
         The name of the output labels element where results will be stored. This must be specified.
     output_shapes_name
@@ -48,21 +42,23 @@ def expand_labels(
         Scale factors to apply for multiscale.
     overwrite
         If True, overwrites `output_labels_name` and `output_shapes_name` if they already exist in `sdata`.
-    iou_depth
-        iou depth used for linking labels.
-    iou_threshold
-        iou threshold used for linking labels.
 
     Returns
     -------
     The modified SpatialData object with the expanded labels element.
 
+    Raises
+    ------
+    ValueError
+        If the chunks are smaller than `distance` pixels in `y` or `x`.
+
     Notes
     -----
     The function works with Dask arrays and can handle large datasets that don't fit into memory.
 
-    Expanded labels keep their ids. If `depth` is too small, two labels on opposite sides of a
-    chunk border can be joined into one, which keeps the smaller id.
+    Each chunk is expanded together with `distance` pixels of its neighbouring chunks. These hold every
+    label that can grow into the chunk, so the result is the same as expanding the whole labels element at
+    once. Expanded labels keep their ids, so the chunks need no linking.
 
     Examples
     --------
@@ -70,30 +66,60 @@ def expand_labels(
             sdata,
             labels_name='segmentation_mask',
             distance=10,
-            depth=(100, 100),
             chunks=(1024, 1024),
             output_labels_name='segmentation_mask_expanded',
             output_shapes_name='segmentation_mask_expanded_boundaries',
             overwrite=True,
         )
     """
+    _check_chunks_hold_distance(sdata, labels_name=labels_name, chunks=chunks, distance=distance)
+
     sdata = map_labels(
         sdata,
         labels_name=[labels_name],
         func=_expand_cells,
-        depth=depth,
+        # A label can grow at most `distance` pixels, so with `distance` pixels of its neighbours, a chunk sees every
+        # label that can grow into it. Labels keep their ids across chunks, so the overlap is trimmed off without
+        # linking the chunks.
+        depth=distance,
         chunks=chunks,
         output_labels_name=output_labels_name,
         output_shapes_name=output_shapes_name,
         scale_factors=scale_factors,
         overwrite=overwrite,
         relabel_chunks=False,
-        iou_depth=iou_depth,
-        iou_threshold=iou_threshold,
+        trim=True,
         distance=distance,
     )
 
     return sdata
+
+
+def _check_chunks_hold_distance(
+    sdata: SpatialData,
+    labels_name: str,
+    chunks: str | int | tuple[int, int] | None,
+    distance: int,
+) -> None:
+    """Raise if a chunk is smaller than `distance` in `y` or `x`, so that it can not load `distance` pixels of its neighbours.
+
+    `map_labels` would instead shrink the depth to a quarter of the chunk size, and the expansion would no longer be
+    the same as expanding the whole labels element at once.
+    """
+    x_label = _get_spatial_element(sdata, element_name=labels_name).data
+    if chunks is not None:
+        if not isinstance(chunks, int | str):
+            # `chunks` holds `y` and `x`; keep the `z` dimension of 3D labels in one chunk, as `map_labels` does.
+            chunks = (*x_label.shape[:-2], *chunks)
+        x_label = x_label.rechunk(chunks)
+    chunk_size_y, chunk_size_x = x_label.chunksize[-2:]
+    if distance > min(chunk_size_y, chunk_size_x):
+        raise ValueError(
+            f"harpy.im.expand_labels expands each chunk together with `distance` ({distance}) pixels of its "
+            f"neighbouring chunks, so chunks must be at least {distance} pixels in y and x, but the chunks of labels "
+            f"element '{labels_name}' are {chunk_size_y} x {chunk_size_x} pixels (y x). Pass `chunks` of at least "
+            f"{distance} pixels in y and x."
+        )
 
 
 def _expand_cells(
