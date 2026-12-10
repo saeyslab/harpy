@@ -61,6 +61,9 @@ def expand_labels(
     -----
     The function works with Dask arrays and can handle large datasets that don't fit into memory.
 
+    Expanded labels keep their ids. If `depth` is too small, two labels on opposite sides of a
+    chunk border can be joined into one, which keeps the smaller id.
+
     Examples
     --------
     >>> sdata = expand_labels(
