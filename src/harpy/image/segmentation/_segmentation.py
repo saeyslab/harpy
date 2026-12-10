@@ -1,8 +1,5 @@
 from __future__ import annotations
 
-import os
-import shutil
-import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Mapping
 from copy import deepcopy
@@ -19,13 +16,12 @@ from spatialdata import SpatialData, bounding_box_query
 from spatialdata.models._utils import MappingToCoordinateSystem_t
 from spatialdata.models.models import ScaleFactors_t
 from spatialdata.transformations import get_transformation
-from upath import UPath
 from xarray import DataArray
 
+from harpy._storage._workspace import _checkpoint, _staging_workspace
 from harpy.image._image import (
     _fix_dimensions,
     _get_spatial_element,
-    _get_translation,
     add_labels,
 )
 from harpy.image.segmentation._align_masks import align_labels
@@ -34,18 +30,13 @@ from harpy.image.segmentation._utils import (
     _add_depth_to_chunks_size,
     _check_boundary,
     _clean_up_masks,
-    _get_block_position,
     _link_labels,
     _merge_masks,
     _rechunk_overlap,
     _substract_depth_from_chunks_size,
 )
-from harpy.image.segmentation.segmentation_models._baysor import baysor_callable as _model_points
 from harpy.image.segmentation.segmentation_models._cellpose import cellpose_callable as _model
-from harpy.points._points import add_points
 from harpy.shape._shape import add_shapes
-from harpy.transformations._transformations import _identity_check_transformations_points
-from harpy.utils._keys import _GENES_KEY
 
 
 def segment(
@@ -133,6 +124,9 @@ def segment(
     ------
     TypeError
         If the provided `model` is not a callable.
+    ValueError
+        If `sdata` is backed by a remote store. Intermediate results are written beside the store, which requires a
+        local store.
 
     Example
     --------
@@ -209,143 +203,6 @@ def segment(
         scale_factors=scale_factors,
         overwrite=overwrite,
         image_channels=image_channels,
-        fn_kwargs=fn_kwargs,
-        **kwargs,
-    )
-    return sdata
-
-
-def segment_points(
-    sdata: SpatialData,
-    labels_name: str,  # the prior
-    points_name: str,
-    name_x: str = "x",
-    name_y: str = "y",
-    name_gene: str = _GENES_KEY,
-    model: Callable[..., NDArray] = _model_points,
-    output_labels_name: str | list[str] = "segmentation_mask",
-    output_shapes_name: str | list[str] | None = "segmentation_mask_boundaries",
-    labels_name_align: str | None = None,
-    depth: tuple[int, int] | int = 100,
-    chunks: str | int | tuple[int, int] | None = None,
-    boundary: str = "reflect",
-    trim: bool = False,
-    iou: bool = True,
-    iou_depth: tuple[int, int] | int = 2,
-    iou_threshold: float = 0.7,
-    crd: tuple[int, int, int, int] | None = None,
-    to_coordinate_system: str = "global",
-    scale_factors: ScaleFactors_t | None = None,
-    overwrite: bool = False,
-    **kwargs: Any,
-) -> SpatialData:
-    """
-    Segment images using a `points_name` and a prior (`labels_name`) and add segmentation results (labels element and shapes element) to the SpatialData object.
-
-    Currently only segmentation using a prior is supported (i.e. `labels_name` should be provided).
-    The `points_name` and the `labels_name` should be registered (i.e. same coordinate space in `sdata`).
-
-    Parameters
-    ----------
-    sdata
-        The SpatialData object containing the image element to segment.
-    labels_name
-        The labels element in `sdata` to be used as a prior.
-    points_name
-        The points element in `sdata` to be used for segmentation.
-    name_x
-        Column name for x-coordinates of the transcripts in the points element, by default "x".
-    name_y
-        Column name for y-coordinates of the transcripts in the points element, by default "y".
-    name_gene
-        Column name in the points_name representing gene information.
-    model
-        The segmentation model function used to process the images.
-        Callable should take as input numpy arrays of dimension `(z,y,x,c)`, a pandas dataframe with the transcripts,
-        and parameters 'name_x', 'name_y' and 'name_gene' with the column names of the x and y location and the column
-        name for the transcripts. It should return labels of dimension `(z,y,x,c)`.
-        Currently only 2D segmentation is supported `(y,x)`.
-        It can have an arbitrary number of other parameters.
-    output_labels_name
-        Name of the labels element in which segmentation results will be stored in `sdata`.
-        Can be a list of strings, if `model` returns multi channel mask.
-        If provided as a list, its length should match the `c` dimension of the output of `model`.
-    output_shapes_name
-        Name of the shapes element where boundaries obtained output_labels_name will be stored. If set to None, shapes won't be stored.
-        Can be a list of strings, if `model` returns multi channel mask.
-        If provided as a list, its length should match the `c` dimension of the output of `model`.
-    labels_name_align
-        Name of the labels element in `output_labels_name` to align to if `model` retuns multi channel mask.
-    depth
-        The depth in `y` and `x` dimension. The depth parameter is passed to `dask.array.map_overlap`. If trim is set to `False`,
-        it's recommended to set the depth to a value greater than twice the estimated diameter of the cells/nulcei.
-    chunks
-        Chunk sizes for processing. Can be a string, integer or tuple of integers. If chunks is a Tuple,
-        they contain the chunk size that will be used in `y` and `x` dimension. Chunking in `z` or `c` dimension is not supported.
-    boundary
-        Boundary parameter passed to `dask.array.map_overlap`.
-    trim
-        If set to True, overlapping regions will be processed using the `squidpy` algorithm.
-        If set to False, the `harpy` algorithm will be employed instead. For dense cell distributions,
-        we recommend setting trim to False.
-    iou
-        If set to True, will try to harmonize labels across chunks using a label adjacency graph with an iou threshold (see `harpy.image.segmentation.utils._link_labels`). If set to False, conflicts will be resolved using an algorithm that only retains masks with the center in the chunk.
-        Setting `iou` to False gives good results if there is reasonable agreement of the predicted labels accross adjacent chunks.
-    iou_depth
-        iou depth used for harmonizing labels across chunks. Note that if `labels_name_align` is specified, `iou_depth` will also be used for harmonizing labels between different chunks.
-    iou_threshold
-        iou threshold used for harmonizing labels across chunks. Note that if `labels_name_align` is specified, `iou_threshold` will also be used for harmonizing labels between different chunks.
-    crd
-        The coordinates specifying the region of the image to be segmented. Defines the bounds `(x_min, x_max, y_min, y_max)`.
-    to_coordinate_system
-        The coordinate system to which the `crd` is specified. Ignored if `crd` is None.
-    scale_factors
-        Scale factors to apply for multiscale.
-    overwrite
-        If `True`, overwrites the existing output elements if they exist. Otherwise, raises an error if they exist.
-    **kwargs
-        Additional keyword arguments passed to the provided `model`.
-
-    Returns
-    -------
-    Updated `sdata` object containing the segmentation results.
-
-    Raises
-    ------
-    TypeError
-        If the provided `model` is not callable.
-    """
-    fn_kwargs = kwargs
-
-    if not callable(model):
-        raise TypeError(f"Expected `model` to be a callable, found `{type(model)}`.")
-
-    # kwargs to be passed to map_overlap/map_blocks
-    kwargs = {}
-    kwargs.setdefault("depth", depth)
-    kwargs.setdefault("boundary", boundary)
-    kwargs.setdefault("chunks", chunks)
-    kwargs.setdefault("trim", trim)
-    kwargs.setdefault("iou", iou)
-    kwargs.setdefault("iou_depth", iou_depth)
-    kwargs.setdefault("iou_threshold", iou_threshold)
-
-    segmentation_model = SegmentationModelPoints(model)
-
-    sdata = segmentation_model._segment_element(
-        sdata,
-        labels_name=labels_name,
-        points_name=points_name,
-        name_x=name_x,
-        name_y=name_y,
-        name_gene=name_gene,
-        output_labels_name=output_labels_name,
-        output_shapes_name=output_shapes_name,
-        labels_name_align=labels_name_align,
-        crd=crd,
-        to_coordinate_system=to_coordinate_system,
-        scale_factors=scale_factors,
-        overwrite=overwrite,
         fn_kwargs=fn_kwargs,
         **kwargs,
     )
@@ -536,7 +393,7 @@ class SegmentationModel(ABC):
     def _segment(
         self,
         x: Array,  # array with dimension z,y,x,c
-        temp_path: str | Path,
+        workspace: Path | None,
         c_dim_output_labels: int,
         fn_kwargs: Mapping[str, Any] = MappingProxyType({}),
         **kwargs: Any,  # keyword arguments to be passed to map_overlap/map_blocks
@@ -590,10 +447,6 @@ class SegmentationModel(ABC):
             dtype=_SEG_DTYPE,
             num_blocks=num_blocks,
             shift=shift,
-            # need to pass _output_chunks because we want to query the dask dataframe in case we segment points element,
-            # so we need to know exact location of block in full array,
-            _output_chunks=output_chunks,
-            _depth=depth,
             trim=trim,
             allow_rechunk=False,  # already dealed with correcting for case where depth > chunksize
             chunks=output_chunks,  # e.g. ((7,) ,(1024+60, 1024+60, 452+60), (1024+60, 1024+60, 452+60), (1,) ),
@@ -603,18 +456,8 @@ class SegmentationModel(ABC):
             **kwargs,
         )
 
-        # write to intermediate zarr store if sdata is backed to reduce ram memory.
-        if temp_path is not None:
-            zarr_path = os.path.join(temp_path, f"labels_{uuid.uuid4()}.zarr")
-            _chunks = x_labels.chunks
-            x_labels.rechunk(x_labels.chunksize).to_zarr(
-                zarr_path,
-                overwrite=False,
-            )
-            x_labels = da.from_zarr(zarr_path)
-            x_labels = x_labels.rechunk(_chunks)
-        else:
-            x_labels = x_labels.persist()
+        # Compute the segmentation once: on disk in the workspace if sdata is backed, to reduce memory, else in memory.
+        x_labels = _checkpoint(x_labels, workspace, name="labels")
 
         # we support multi channel labels element
         _all_labels = []
@@ -685,18 +528,9 @@ class SegmentationModel(ABC):
 
         log.info("Linking labels across chunks.")
 
-        if x_labels.shape[-1] > 1:
-            # write to intermediate zarr store, otherwise will redo solving of chunks for each label channel.
-            if temp_path is not None:
-                zarr_path = os.path.join(temp_path, f"labels_{uuid.uuid4()}.zarr")
-                _chunks = x_labels.chunks
-                x_labels.rechunk(x_labels.chunksize).to_zarr(
-                    zarr_path,
-                    overwrite=False,
-                )
-                x_labels = da.from_zarr(zarr_path)
-            else:
-                x_labels = x_labels.persist()
+        # Compute the linked labels once. Writing a labels element to a backed store computes it twice: ome-zarr
+        # reads the whole array for its label metadata before writing it, so the linking would be solved twice.
+        x_labels = _checkpoint(x_labels, workspace, name="labels_linked")
 
         return x_labels
 
@@ -823,36 +657,27 @@ class SegmentationModelStains(SegmentationModel):
         if se_crop is not None:
             x = x.rechunk(x.chunksize)
 
-        if sdata.is_backed():
-            _temp_path = UPath(sdata.path).parent / f"tmp_{uuid.uuid4()}"
-        else:
-            _temp_path = None
+        # Writing the labels still reads the intermediate results, so the workspace must outlive `_add_to_sdata`.
+        with _staging_workspace(sdata, function="harpy.im.segment") as workspace:
+            x_labels = self._segment(
+                x,
+                workspace=workspace,
+                c_dim_output_labels=c_dim_output_labels,
+                fn_kwargs=fn_kwargs,
+                **deepcopy(kwargs),
+            )
 
-        x_labels = self._segment(
-            x,
-            temp_path=_temp_path,
-            c_dim_output_labels=c_dim_output_labels,
-            fn_kwargs=fn_kwargs,
-            **deepcopy(kwargs),
-        )
-
-        sdata = self._add_to_sdata(
-            sdata,
-            x_labels,
-            output_labels_name=output_labels_name,
-            output_shapes_name=output_shapes_name,
-            labels_name_align=labels_name_align,
-            transformations=get_transformation(se, get_all=True),
-            scale_factors=scale_factors,
-            overwrite=overwrite,
-            **kwargs,
-        )
-
-        if _temp_path is not None:
-            temp_path = Path(_temp_path)
-            if temp_path.exists() and temp_path.is_dir():
-                # TODO this will not work if sdata is remote (e.g. s3 bucket).
-                shutil.rmtree(_temp_path)
+            sdata = self._add_to_sdata(
+                sdata,
+                x_labels,
+                output_labels_name=output_labels_name,
+                output_shapes_name=output_shapes_name,
+                labels_name_align=labels_name_align,
+                transformations=get_transformation(se, get_all=True),
+                scale_factors=scale_factors,
+                overwrite=overwrite,
+                **kwargs,
+            )
 
         return sdata
 
@@ -864,216 +689,4 @@ class SegmentationModelStains(SegmentationModel):
         **kwargs,
     ) -> NDArray:
         labels = self._model(block, **fn_kwargs).astype(_SEG_DTYPE)
-        return labels
-
-
-class SegmentationModelPoints(SegmentationModel):
-    def __init__(
-        self,
-        model: Callable[..., NDArray],
-    ):
-        self._model = model
-
-    def _segment_element(
-        self,
-        sdata: SpatialData,
-        labels_name: str,  # prior, required for now
-        points_name: str,
-        name_x: str = "x",
-        name_y: str = "y",
-        name_gene: str = _GENES_KEY,
-        output_labels_name: str | list[str] = "segmentation_mask",
-        output_shapes_name: str | list[str] | None = "segmentation_mask_boundaries",
-        labels_name_align: str | None = None,
-        crd: tuple[int, int, int, int] | None = None,
-        to_coordinate_system: str = "global",
-        scale_factors: ScaleFactors_t | None = None,
-        overwrite: bool = False,
-        fn_kwargs: Mapping[str, Any] = MappingProxyType({}),
-        **kwargs: Any,
-    ) -> SpatialData:
-        fn_kwargs["name_x"] = name_x
-        fn_kwargs["name_y"] = name_y
-        fn_kwargs["name_gene"] = name_gene
-
-        output_labels_name, output_shapes_name = self._precondition_output_element_names(
-            output_labels_name, output_shapes_name
-        )
-        if labels_name_align is not None and labels_name_align not in output_labels_name:
-            raise ValueError(
-                f"'labels_name_align' ('{labels_name_align}') should be one of the values in 'output_labels_name' ({output_labels_name})."
-            )
-        c_dim_output_labels = len(output_labels_name)
-
-        se = _get_spatial_element(sdata, element_name=labels_name)
-
-        # Now we check that there are no scaling and rotations defined on se; and that points element has identiy transformation associated.
-        # We do not allow a transformation other than translation in y and x defined on labels element.
-        _get_translation(se, to_coordinate_system=to_coordinate_system)
-        # We do not allow that a transformation other than identity is defined on points element.
-        _identity_check_transformations_points(sdata.points[points_name], to_coordinate_system=to_coordinate_system)
-
-        se_crop = None
-        if crd is not None:
-            se_crop = bounding_box_query(
-                se,
-                axes=["x", "y"],
-                min_coordinate=[crd[0], crd[2]],
-                max_coordinate=[crd[1], crd[3]],
-                target_coordinate_system=to_coordinate_system,
-            )
-            if se_crop is not None:
-                se = se_crop
-            else:
-                log.warning(
-                    f"Cropped spatial element using crd '{crd}' is None. Falling back to processing on full dataset."
-                )
-
-        # add trivial channel dimension
-        se = se.expand_dims("c")
-
-        x, kwargs = self._precondition(se, kwargs)
-
-        _crd_points = None
-        if se_crop is not None:
-            # rechunk to ensure we do not have irregular chunksize after taking a crop
-            x = x.rechunk(x.chunksize)
-            tx, ty = _get_translation(se_crop, to_coordinate_system=to_coordinate_system)
-            # define crd to original coordinates
-            _crd_points = [tx, tx + se_crop.sizes["x"], ty, ty + se_crop.sizes["y"]]
-        else:
-            _crd_points = None
-
-        # handle taking crops
-        if _crd_points is not None:
-            # need to account for fact that there can be a translation defined on the labels element
-            # query the dask dataframe. We use this query, because spatialdata query pulls query in memory.
-            _ddf = sdata.points[points_name].query(
-                f"{_crd_points[0]} <= {name_x} < {_crd_points[1]} and {_crd_points[2]} <= {name_y} < {_crd_points[3]}"
-            )
-            coordinates = {name_x: name_x, name_y: name_y}
-
-            # we write to points element,
-            # otherwise we would need to do this query again for every chunk we process later on
-            _crd_points_name = f"{points_name}_{'_'.join(str(int(item)) for item in _crd_points)}"
-
-            sdata = add_points(
-                sdata,
-                ddf=_ddf,
-                output_points_name=_crd_points_name,
-                coordinates=coordinates,
-                overwrite=True,
-            )
-
-            self._ddf = sdata.points[_crd_points_name]
-
-        else:
-            # or do sdata.points[ points_name ].to_delayed() # and then apply everything on this.
-            self._ddf = sdata.points[points_name]
-
-        # need this original crd for when we do the query
-        self._crd_points = _crd_points
-
-        if sdata.is_backed():
-            _temp_path = UPath(sdata.path).parent / f"tmp_{uuid.uuid4()}"
-        else:
-            _temp_path = None
-
-        x_labels = self._segment(
-            x,
-            temp_path=_temp_path,
-            c_dim_output_labels=c_dim_output_labels,
-            fn_kwargs=fn_kwargs,
-            **deepcopy(kwargs),
-        )
-
-        sdata = self._add_to_sdata(
-            sdata,
-            x_labels,
-            output_labels_name=output_labels_name,
-            output_shapes_name=output_shapes_name,
-            labels_name_align=labels_name_align,
-            transformations=get_transformation(se, get_all=True),
-            scale_factors=scale_factors,
-            overwrite=overwrite,
-            **kwargs,
-        )
-
-        if _temp_path is not None:
-            temp_path = Path(_temp_path)
-            if temp_path.exists() and temp_path.is_dir():
-                # TODO this will not work if sdata is remote (e.g. s3 bucket).
-                shutil.rmtree(_temp_path)
-
-        return sdata
-
-    def _custom_segment_chunk(
-        self,
-        block: NDArray,
-        block_id: tuple[int, ...],
-        _output_chunks: tuple[tuple[int, ...], ...],
-        _depth: dict[int, int],
-        fn_kwargs: Mapping[str, Any] = MappingProxyType({}),
-        **kwargs,
-    ) -> NDArray:
-        name_x = fn_kwargs.setdefault("name_x", "x")
-        name_y = fn_kwargs.setdefault("name_y", "y")
-        _ = fn_kwargs.setdefault("name_gene", _GENES_KEY)
-
-        # first calculate original chunks position (i.e. without the overlap)
-        original_chunks = _substract_depth_from_chunks_size(_output_chunks, _depth)
-
-        # find position in larger array
-        y_start, y_stop, x_start, x_stop = _get_block_position(original_chunks, block_id)
-
-        # shape size of original image
-        shape_size = (
-            sum(original_chunks[0]),
-            sum(original_chunks[1]),
-            sum(original_chunks[2]),
-            sum(original_chunks[3]),
-        )
-
-        if self._crd_points is None:
-            _crd_points = [0, shape_size[2], 0, shape_size[1]]
-        else:
-            _crd_points = self._crd_points
-
-        x_start = x_start + _crd_points[0]
-        x_stop = x_stop + _crd_points[0]
-        y_start = y_start + _crd_points[2]
-        y_stop = y_stop + _crd_points[2]
-
-        if y_start != _crd_points[2]:
-            y_start = y_start - _depth[1]
-            assert y_start >= _crd_points[2], "Provided query not inside labels region."
-        if y_stop != shape_size[1] + _crd_points[2]:
-            y_stop = y_stop + _depth[1]
-            assert y_stop <= shape_size[1] + _crd_points[2], "Provided query not inside labels region."
-        if x_start != _crd_points[0]:
-            x_start = x_start - _depth[2]
-            assert x_start >= _crd_points[0], "Provided query not inside labels region."
-        if x_stop != shape_size[2] + _crd_points[0]:
-            x_stop = x_stop + _depth[2]
-            assert x_stop <= shape_size[2] + _crd_points[0], "Provided query not inside labels region."
-
-        # query the dask dataframe
-        _ddf = self._ddf.query(f"{x_start} <= {name_x} < {x_stop} and {y_start} <= {name_y} < {y_stop}")
-
-        df = _ddf.compute()
-        # account for the fact that we do a reflect at the boundaries,
-        # i.e. the labels element does a reflect,
-        # so we need to set relative position of points element to labels element correct.
-        # therefore add depth if y_start or x_start is equal to 0/touches crd boundary.
-        df[name_y] -= y_start
-        df[name_x] -= x_start
-        if y_start == _crd_points[2]:
-            df[name_y] += _depth[1]
-        if x_start == _crd_points[0]:
-            df[name_x] += _depth[2]
-
-        labels = self._model(block, df, **fn_kwargs).astype(_SEG_DTYPE)
-        # for debug
-        # labels = block.astype(_SEG_DTYPE)
-
         return labels

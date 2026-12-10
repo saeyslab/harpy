@@ -1,23 +1,19 @@
 import importlib.util
 import os
 from importlib.metadata import version
+from pathlib import Path
 from urllib.error import URLError
 
 import dask
 import dask.array as da
-import dask.dataframe as dd
 import numpy as np
-import pandas as pd
 import pytest
-from dask.dataframe import DataFrame
-from spatialdata import SpatialData
+from spatialdata import SpatialData, read_zarr
 from spatialdata.models import Image2DModel
 
 from harpy.image._image import _get_spatial_element
-from harpy.image.segmentation._segmentation import segment, segment_points
-from harpy.image.segmentation.segmentation_models._baysor import _dummy
+from harpy.image.segmentation._segmentation import segment
 from harpy.image.segmentation.segmentation_models._cellpose import cellpose_callable
-from harpy.points._points import add_points
 
 
 @pytest.fixture(scope="module")
@@ -94,6 +90,75 @@ def test_segment_selects_image_channels_and_preserves_model_channels(
     )
 
     assert "labels" in sdata.labels
+
+
+def _backed_image_sdata(tmp_path: Path) -> SpatialData:
+    _channel_selection_sdata().write(tmp_path / "sdata.zarr")
+    return read_zarr(tmp_path / "sdata.zarr")
+
+
+def _workspaces(parent: Path) -> list[Path]:
+    """The workspaces of harpy functions beside the store `sdata.zarr` in `parent`."""
+    return list(parent.glob(".sdata.zarr.harpy-*"))
+
+
+def _one_object_per_block(img: np.ndarray, n_channels: int, store_parent: str) -> np.ndarray:
+    # The model runs while the segmentation is written to the workspace.
+    assert len(list(Path(store_parent).glob(".sdata.zarr.harpy-segment-*"))) == 1
+    return np.ones((*img.shape[:-1], n_channels), dtype=np.uint32)
+
+
+def _failing_model(img: np.ndarray) -> np.ndarray:
+    raise RuntimeError("model failed")
+
+
+@pytest.mark.parametrize(
+    ("output_labels_name", "labels_name_align"),
+    [("labels", None), (["labels_1", "labels_2"], "labels_1")],
+    ids=["one labels channel", "two labels channels"],
+)
+def test_segment_backed_writes_to_workspace_and_removes_it(
+    tmp_path: Path, output_labels_name: str | list[str], labels_name_align: str | None
+) -> None:
+    sdata = _backed_image_sdata(tmp_path)
+    labels_names = [output_labels_name] if isinstance(output_labels_name, str) else output_labels_name
+
+    sdata = segment(
+        sdata,
+        image_name="image",
+        model=_one_object_per_block,
+        output_labels_name=output_labels_name,
+        output_shapes_name=None,
+        labels_name_align=labels_name_align,
+        depth=2,
+        chunks=4,
+        n_channels=len(labels_names),
+        store_parent=str(tmp_path),
+    )
+
+    # Every 4 x 4 chunk returns one object, and linking joins them into one object.
+    for labels_name in labels_names:
+        labels = _get_spatial_element(sdata, element_name=labels_name).data.compute()
+        assert np.unique(labels).size == 1
+        assert labels.min() > 0
+    assert _workspaces(tmp_path) == []
+
+
+def test_segment_backed_removes_workspace_after_failure(tmp_path: Path) -> None:
+    sdata = _backed_image_sdata(tmp_path)
+
+    with pytest.raises(RuntimeError, match="model failed"):
+        segment(
+            sdata,
+            image_name="image",
+            model=_failing_model,
+            output_labels_name="labels",
+            output_shapes_name=None,
+            depth=2,
+            chunks=4,
+        )
+
+    assert _workspaces(tmp_path) == []
 
 
 @pytest.mark.parametrize("image_channels", [[], ["missing"]])
@@ -210,66 +275,6 @@ def test_segment_3D(sdata_multi_c_no_backed: SpatialData):
 
         assert "masks_cellpose_3D" in sdata_multi_c_no_backed.labels
         assert isinstance(sdata_multi_c_no_backed, SpatialData)
-
-
-def test_segment_points(sdata_multi_c_no_backed: SpatialData):
-    data = {"x": [10], "y": [10], "gene": ["dummy_gene"]}
-
-    # Create the DataFrame
-    df = pd.DataFrame(data)
-
-    ddf = dd.from_pandas(df, npartitions=1)
-
-    coordinates = {"x": "x", "y": "y"}
-
-    sdata_multi_c_no_backed = add_points(
-        sdata_multi_c_no_backed,
-        ddf=ddf,
-        output_points_name="transcripts",
-        coordinates=coordinates,
-        overwrite=False,
-    )
-
-    assert isinstance((sdata_multi_c_no_backed.points["transcripts"]), DataFrame)
-
-    sdata_multi_c_no_backed = segment_points(
-        sdata_multi_c_no_backed,
-        labels_name="masks_whole",
-        points_name="transcripts",
-        name_x="x",
-        name_y="y",
-        name_gene="gene",
-        model=_dummy,
-        output_labels_name="masks_whole_copy_dummy",
-        output_shapes_name="masks_whole_copy_dummy_boundaries",
-        chunks=256,
-        crd=None,
-    )
-
-    output_labels_name = ["masks_whole_copy_dummy_1", "masks_whole_copy_dummy_2"]
-    output_shapes_name = ["masks_whole_copy_dummy_boundaries_1", "masks_whole_copy_dummy_boundaries_2"]
-    # test multi channel support for output labels dimension.
-    sdata_multi_c_no_backed = segment_points(
-        sdata_multi_c_no_backed,
-        labels_name="masks_whole",
-        points_name="transcripts",
-        name_x="x",
-        name_y="y",
-        name_gene="gene",
-        model=_dummy,
-        c_dim=2,
-        output_labels_name=output_labels_name,
-        output_shapes_name=output_shapes_name,
-        labels_name_align=output_labels_name[0],
-        chunks=256,
-        iou_depth=[3, 4],  # this will be used when aligning labels
-        crd=None,
-    )
-
-    for _output_labels_name in output_labels_name:
-        assert _output_labels_name in sdata_multi_c_no_backed.labels
-    for _output_shapes_name in output_shapes_name:
-        assert _output_shapes_name in sdata_multi_c_no_backed.shapes
 
 
 @pytest.mark.skipif(not importlib.util.find_spec("instanseg"), reason="requires the instanseg library")
