@@ -45,74 +45,113 @@ def map_labels(
     iou_threshold: float = 0.7,
     **kwargs: Any,  # keyword arguments to be passed to func
 ) -> SpatialData:
-    """
-    Apply a specified function to a labels element in a SpatialData object.
+    """Apply a function to one or more labels elements chunk by chunk, and add the result as a labels element.
+
+    Each chunk of the labels elements in ``labels_name`` is passed to ``func``
+    together with ``depth`` pixels of its neighbouring chunks, so that Dask can
+    process labels elements that do not fit into memory. The labels that
+    ``func`` returns are then combined across chunks in one of two ways:
+
+    - ``trim=False``: the overlap is cut back to ``iou_depth`` pixels on each
+      side of a chunk border, and labels of neighbouring chunks whose
+      intersection over union in that strip is at least ``iou_threshold`` are
+      linked into one label, which takes the smallest id among them.
+    - ``trim=True``: the overlap is cut off, and the chunks are not linked.
+
+    With ``relabel_chunks=True``, the ids that ``func`` returns need to be
+    unique only within a chunk, such as the ids ``1..n`` of a segmentation
+    model: each id is made unique across chunks before the chunks are
+    combined. With ``relabel_chunks=False``, ``func`` must return ids that are
+    unique across chunks, for example by keeping the ids of its input.
 
     Parameters
     ----------
     sdata
-        Spatial data object containing the labels element to be processed.
+        SpatialData object containing the labels elements in ``labels_name``.
+        If it is backed by a store, the store must be local; see Notes.
     func
-        The Callable to apply to the labels element.
+        Function applied to each chunk. It receives one NumPy array per labels
+        element in ``labels_name``, as positional arguments in that order, each
+        of shape ``(z, y, x)`` and including the overlap of ``depth`` pixels;
+        ``z`` has size 1 for 2D labels. It also receives ``**kwargs``, and
+        returns one labels array of the same shape.
     labels_name
-        The labels element(s) in `sdata` to process.
+        Labels element, or list of labels elements, to pass to ``func``. They
+        must have the same shape and the same transformations.
     output_labels_name
-        The name of the output labels element where results will be stored. This must be specified.
+        Name of the labels element to write the result to. Required.
     output_shapes_name
-        The name of the output shapes element where results will be stored.
+        Name of the shapes element to write the polygons of the resulting
+        labels to. If ``None``, no shapes element is written.
     depth
-        The overlapping depth used in `dask.array.map_overlap`.
-        If specified as a tuple or dict, it contains the depth used in 'y' and 'x' dimension.
-        The depth around the boundary of each block to load when the array is split into blocks
-        (for alignment). This ensures that the split isn't causing misalignment along the edges.
-        Default is 100. Please set depth>cell diameter to avoid chunking effects.
+        Number of pixels that each chunk loads from its neighbouring chunks
+        before ``func`` is applied: an int for ``y`` and ``x``, or a tuple
+        ``(y, x)``. With ``trim=False``, set it larger than the diameter of the
+        objects, so that neighbouring chunks agree on the objects that cross
+        their border. It must be at least ``iou_depth``. If it exceeds the chunk
+        size, it is reduced to a quarter of the chunk size.
     chunks
-        Specification for rechunking the data before applying the function.
-        If chunks is a Tuple, they should contain desired chunk size for 'y', 'x'.
+        Chunk size in ``y`` and ``x`` to rechunk the labels elements to before
+        ``func`` is applied: an int for both, a tuple ``(y, x)``, or ``"auto"``.
+        If ``None``, the chunks of the labels elements are kept.
     scale_factors
-        Scale factors to apply for multiscale.
+        Scale factors for a multiscale output labels element. If ``None``, a
+        single scale is written.
     overwrite
-        If True, overwrites the output element if it already exists in `sdata`.
+        Whether existing ``output_labels_name`` and ``output_shapes_name``
+        elements may be replaced.
     relabel_chunks
-        Whether to relabel the labels of each chunk after being processed by func. If set to True, a bit shift will be applied, ensuring no collisions.
+        Whether to make the ids that ``func`` returns unique across chunks,
+        before the chunks are combined. Use ``True`` when ``func`` numbers
+        objects per chunk, and ``False`` when it keeps ids that are unique
+        across chunks.
     trim
-        Whether to trim overlap added by map_overlap, or postprocess the chunks to avoid chunking effects.
-        Set to true if you do not expect chunking effects from `func`, e.g. `func` is a filter on size or shape of individual labels, and is designed carefully
-        to prevent chunking effects.
+        Whether to cut off the overlap without linking the chunks. Use ``True``
+        only when each chunk, given ``depth`` pixels of its neighbours, labels
+        its own pixels as ``func`` would label the whole labels element, and
+        with ``relabel_chunks=False``: objects that cross a chunk border are
+        not joined.
     iou_depth
-        iou depth used for linking labels. Ignored if `trim` is set to True.
+        Width, in pixels, of the strip on each side of a chunk border in which
+        the labels of neighbouring chunks are compared for linking: an int for
+        ``y`` and ``x``, or a tuple ``(y, x)``. Ignored if ``trim=True``.
     iou_threshold
-        iou threshold used for linking labels. Ignored if `trim` is set to True.
+        Minimum intersection over union, in that strip, for two labels of
+        neighbouring chunks to be linked. Ignored if ``trim=True``.
     **kwargs
-        Keyword arguments to be passed to func.
+        Keyword arguments passed to ``func``.
 
     Returns
     -------
-    The `sdata` object with the processed labels element added to the specified `output_labels_name`.
-    If `output_shapes_name` is provided, a shapes element will be created corresponding to this labels element.
+    spatialdata.SpatialData
+        The supplied ``sdata``, with the labels element ``output_labels_name``
+        and, if given, the shapes element ``output_shapes_name``.
 
     Raises
     ------
     ValueError
-        If `output_labels_name` is not provided.
-    ValueError
-        If `chunks` is a Tuple, and does not match (y,x).
-    ValueError
-        If `depth` is a Tuple, and does not match (y,x).
-    ValueError
-        If `iou_depth` is a Tuple, and does not match (y,x).
-    ValueError
-        If a labels element in `labels_name` can not be found.
-    ValueError
-        If number of blocks in z-dimension is not equal to 1.
-    ValueError
-        If `sdata` is backed by a remote store. Intermediate results are written beside the store, which requires a
-        local store.
+        If ``output_labels_name`` is ``None``; if a labels element in
+        ``labels_name`` is not in ``sdata``; if ``iou_depth`` is larger than
+        ``depth`` while ``trim=False``; if ``sdata`` is backed by a remote
+        store, because intermediate results are written beside the store; or
+        if ``sdata`` is backed and already holds an output element, without
+        ``overwrite=True``.
 
     Notes
     -----
-    This function is designed for processing labels elements stored in a SpatialData object using dask for potential
-    parallelism and out-of-core computation. It takes care of relabeling across chunks, to avoid collisions.
+    With ``trim=False``, the result of ``func`` is computed once before the
+    chunks are linked: if ``sdata`` is backed, into a temporary folder beside
+    its store, ``.<store name>.harpy-map_labels-<token>``, which is removed
+    afterwards, also after a failure; otherwise in memory.
+
+    With ``relabel_chunks=True``, the ids of the result encode the chunk they
+    come from, so they are not consecutive.
+
+    See Also
+    --------
+    harpy.im.expand_labels : Expand labels, with ``trim=True`` and ``relabel_chunks=False``.
+    harpy.im.align_labels : Give the labels of one labels element the ids of another, with linking.
+    harpy.im.segment : Segment an image element chunk by chunk, with the same linking.
     """
     fn_kwargs = kwargs
 

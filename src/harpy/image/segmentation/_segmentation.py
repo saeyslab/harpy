@@ -60,75 +60,140 @@ def segment(
     overwrite: bool = False,
     **kwargs: Any,
 ) -> SpatialData:
-    """
-    Segment images using a provided model and add segmentation results (labels element and shapes element) to the SpatialData object.
+    """Segment an image element chunk by chunk with ``model``, and add the labels and, optionally, their polygons.
+
+    Each chunk of ``image_name`` is passed to ``model`` together with ``depth``
+    pixels of its neighbouring chunks, so that Dask can segment images that do
+    not fit into memory. The ids that ``model`` returns are made unique across
+    chunks, and the chunks are then combined in one of three ways:
+
+    - ``trim=False`` and ``iou=True``: the overlap is cut back to ``iou_depth``
+      pixels on each side of a chunk border, and labels of neighbouring chunks
+      whose intersection over union in that strip is at least
+      ``iou_threshold`` are linked into one label, as in
+      :func:`harpy.im.map_labels`.
+    - ``trim=False`` and ``iou=False``: each chunk keeps only the labels whose
+      center lies in it.
+    - ``trim=True``: the overlap is cut off, and labels that touch across a
+      chunk border are joined, as squidpy does.
+
+    ``model`` can return several labels channels, for example nuclei and
+    cells, each written to its own labels element in ``output_labels_name``.
 
     Parameters
     ----------
     sdata
-        The SpatialData object containing the image element to segment.
+        SpatialData object containing ``image_name``. If it is backed by a
+        store, the store must be local; see Notes.
     image_name
-        The image element in `sdata` to be segmented.
+        Image element to segment.
     image_channels
-        Channel coordinate or coordinates from `image_name` to pass to the segmentation model. The requested order is
-        preserved. Selection is lazy and does not create an intermediate image. If `None`, all image channels are used.
-        This is distinct from a model-specific `channels` keyword supplied through `**kwargs`.
+        Channel coordinate, or list of channel coordinates, of ``image_name`` to
+        pass to ``model``, in that order. The selection is lazy and does not
+        create an intermediate image. If ``None``, all channels are used. This
+        is distinct from a model-specific ``channels`` keyword passed through
+        ``**kwargs``.
     model
-        The segmentation model function used to process the images.
-        Callable should take as input numpy arrays of dimension `(z,y,x,c)` and return labels of dimension `(z,y,x,c)`. It can have an arbitrary number of other parameters.
+        Segmentation model applied to each chunk. It receives a NumPy array of
+        shape ``(z, y, x, c)`` that includes the overlap of ``depth`` pixels;
+        ``z`` has size 1 for 2D images. It also receives ``**kwargs``, and
+        returns labels of shape ``(z, y, x, c)``, with one channel per labels
+        element in ``output_labels_name``. Its ids need to be unique only within
+        the chunk.
     output_labels_name
-        Name of the labels element in which segmentation results will be stored in `sdata`.
-        Can be a list of strings, if `model` returns multi channel mask.
-        If provided as a list, its length should match the `c` dimension of the output of `model`.
+        Name of the labels element to write the segmentation to, or a list of
+        names, one per labels channel that ``model`` returns.
     output_shapes_name
-        Name of the shapes element where boundaries obtained output_labels_name will be stored. If set to None, shapes won't be stored.
-        Can be a list of strings, if `model` returns multi channel mask.
-        If provided as a list, its length should match the `c` dimension of the output of `model`.
+        Name of the shapes element to write the polygons of the labels to, or a
+        list of names, one per labels element in ``output_labels_name``. If
+        ``None``, no shapes element is written.
     labels_name_align
-        Name of the labels element in `output_labels_name` to align to if `model` retuns multi channel mask.
+        Labels element in ``output_labels_name`` to align the others to, if
+        ``model`` returns several labels channels: each label of another labels
+        element takes the id of the label it overlaps most in this one, with
+        :func:`harpy.im.align_labels`, and labels that overlap none are removed.
+        If ``None``, the labels elements are not aligned.
     depth
-        The depth in `y` and x dimension. The depth parameter is passed to `dask.array.map_overlap`. If trim is set to `False`,
-        it's recommended to set the depth to a value greater than twice the estimated diameter of the cells/nulcei.
+        Number of pixels that each chunk loads from its neighbouring chunks
+        before it is segmented: an int for ``y`` and ``x``, or a tuple
+        ``(y, x)``. With ``trim=False``, set it to more than twice the diameter
+        of the cells or nuclei. If it exceeds the chunk size, it is reduced to a
+        quarter of the chunk size.
     chunks
-        Chunk sizes for processing. Can be a string, integer or tuple of integers. If chunks is a `tuple`,
-        they  contain the chunk size that will be used in `y` and `x` dimension. Chunking in `z` or `c` dimension is not supported.
+        Chunk size in ``y`` and ``x`` for the segmentation: an int for both, a
+        tuple ``(y, x)``, or a string such as ``"auto"``. If ``None``, the
+        chunks of ``image_name`` are used. Chunking in ``z`` or ``c`` is not
+        supported.
     boundary
-        Boundary parameter passed to `dask.array.map_overlap`.
+        How :func:`dask.array.map_overlap` fills the overlap at the edges of the
+        image: ``"reflect"``, ``"periodic"`` or ``"nearest"``.
     trim
-        If set to `True`, overlapping regions will be processed using the `squidpy` algorithm.
-        If set to `False`, the `harpy` algorithm will be employed instead. For dense cell distributions,
-        we recommend setting trim to `False`.
+        Whether to cut off the overlap and join labels that touch across a chunk
+        border. For dense cells or nuclei, ``False`` is recommended.
     iou
-        If set to `True`, will try to harmonize labels across chunks using a label adjacency graph with an iou threshold (see `harpy.image.segmentation.utils._link_labels`). If set to `False`, conflicts will be resolved using an algorithm that only retains masks with the center in the chunk.
-        Setting `iou` to `False` gives good results if there is reasonable agreement of the predicted labels across adjacent chunks.
+        With ``trim=False``, whether to link labels across chunk borders by
+        their intersection over union. If ``False``, each chunk keeps only the
+        labels whose center lies in it, which gives good results if
+        neighbouring chunks largely agree on the labels.
     iou_depth
-        iou depth used for harmonizing labels across chunks. Note that if `labels_name_align` is specified, `iou_depth` will also be used for harmonizing labels between different chunks.
+        Width, in pixels, of the strip on each side of a chunk border in which
+        the labels of neighbouring chunks are compared for linking: an int for
+        ``y`` and ``x``, or a tuple ``(y, x)``. It must be at most ``depth``.
+        Also used to align the labels elements to ``labels_name_align``.
     iou_threshold
-        iou threshold used for harmonizing labels across chunks. Note that if `labels_name_align` is specified, `iou_threshold` will also be used for harmonizing labels between different chunks.
+        Minimum intersection over union, in that strip, for two labels of
+        neighbouring chunks to be linked. Also used to align the labels
+        elements to ``labels_name_align``.
     crd
-        The coordinates specifying the region of the image to be segmented. Defines the bounds `(x_min, x_max, y_min, y_max)`.
+        Region of the image to segment, as ``(x_min, x_max, y_min, y_max)`` in
+        ``to_coordinate_system``. If ``None``, or if the region does not overlap
+        the image, the whole image is segmented.
     to_coordinate_system
-        The coordinate system to which the `crd` is specified. Ignored if `crd` is None.
+        Coordinate system of ``crd``. Ignored if ``crd`` is ``None``.
     scale_factors
-        Scale factors to apply for multiscale.
+        Scale factors for multiscale output labels elements. If ``None``, a
+        single scale is written.
     overwrite
-        If `True`, overwrites the existing output elements if they exist. Otherwise, raises an error if they exist.
+        Whether existing output elements may be replaced.
     **kwargs
-        Additional keyword arguments passed to the provided `model`.
+        Keyword arguments passed to ``model``.
 
     Returns
     -------
-    Updated `sdata` object containing the segmentation results.
+    spatialdata.SpatialData
+        The supplied ``sdata``, with the labels elements ``output_labels_name``
+        and, if given, the shapes elements ``output_shapes_name``.
 
     Raises
     ------
     TypeError
-        If the provided `model` is not a callable.
+        If ``model`` is not callable.
     ValueError
-        If `sdata` is backed by a remote store. Intermediate results are written beside the store, which requires a
-        local store.
+        If ``image_channels`` is empty or names channels that ``image_name``
+        lacks; if ``labels_name_align`` is not in ``output_labels_name``; if
+        ``image_name`` has neither 3 nor 4 dimensions; if ``boundary`` is not
+        one of the values above; if ``iou_depth`` is larger than ``depth`` while
+        ``trim=False`` and ``iou=True``; if ``sdata`` is backed by a remote
+        store, because intermediate results are written beside the store; or
+        if ``sdata`` is backed and already holds an output element, without
+        ``overwrite=True``.
 
-    Example
+    Notes
+    -----
+    The segmentation, and then the combined labels, are each computed once
+    before they are written: if ``sdata`` is backed, into a temporary folder
+    beside its store, ``.<store name>.harpy-segment-<token>``, which is
+    removed afterwards, also after a failure; otherwise in memory.
+
+    With ``trim=False``, the ids of the labels encode the chunk they come from,
+    so they are not consecutive.
+
+    See Also
+    --------
+    harpy.im.map_labels : Apply a function to labels elements chunk by chunk, with the same linking.
+    harpy.im.align_labels : Give the labels of one labels element the ids of another.
+
+    Examples
     --------
     .. code-block:: python
 
