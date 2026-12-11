@@ -3,8 +3,9 @@ import os
 import dask.array as da
 import numpy as np
 import pytest
+from loguru import logger
 from spatialdata import SpatialData
-from spatialdata.models import TableModel
+from spatialdata.models import Labels2DModel, TableModel
 
 from harpy import SpatialBounds
 from harpy.utils._query import _crd_to_iterable_of_iterables, bounding_box_query
@@ -155,3 +156,32 @@ def test_bounding_box_query_multiple_coordinate_systems_crd_none(sdata_transcrip
         labels_queried = labels_queried[labels_queried != 0]
 
         assert np.all(np.isin(ids, labels_queried))
+
+
+def test_bounding_box_query_warns_for_the_labels_element_that_crd_misses() -> None:
+    labels = Labels2DModel.parse(da.ones((30, 40), dtype=np.uint32), dims=("y", "x"))
+    sdata = SpatialData(labels={"labels_a": labels, "labels_b": labels})
+    messages = []
+    sink_id = logger.add(
+        messages.append,
+        format="{message}",
+        level="WARNING",
+        filter=lambda record: record["name"] == "harpy.utils._query",
+    )
+    try:
+        sdata_queried = bounding_box_query(
+            sdata,
+            labels_name=["labels_a", "labels_b"],
+            to_coordinate_system=["global", "global"],
+            crd=[None, SpatialBounds(x=(100, 200), y=(100, 200))],
+        )
+    finally:
+        logger.remove(sink_id)
+
+    assert [*sdata_queried.labels] == ["labels_a"]
+    assert len(messages) == 1
+    assert messages[0].strip() == (
+        "Querying labels element 'labels_b' with crd x 100..200, y 100..200 in coordinate system 'global' resulted "
+        "in an empty labels element. Therefore labels element 'labels_b' will not be present in the resulting "
+        "SpatialData object, and instances in tables annotated by 'labels_b' are removed from the tables."
+    )

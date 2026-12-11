@@ -105,9 +105,10 @@ def bounding_box_query(
             # set labels_id to empty array, so for this labels element, all instances will be removed from table.
             labels_ids.append(np.array([]))
             log.warning(
-                f"query with crd {crd} to coordinate system '{to_coordinate_system}' for labels element '{labels_name}' resulted in empty labels element."
-                f"Therefore labels element '{labels_name}' will not be present in resulting spatialdata object. "
-                f"Instances in tables annotated by '{labels_name}' will also be removed from the tables."
+                f"Querying labels element '{_labels_name}' with crd x {_crd[0]:g}..{_crd[1]:g}, "
+                f"y {_crd[2]:g}..{_crd[3]:g} in coordinate system '{_to_coordinate_system}' resulted in an empty "
+                f"labels element. Therefore labels element '{_labels_name}' will not be present in the resulting "
+                f"SpatialData object, and instances in tables annotated by '{_labels_name}' are removed from the tables."
             )
         else:
             labels_ids.append(da.unique(se_queried.data).compute())
