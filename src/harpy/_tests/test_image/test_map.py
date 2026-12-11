@@ -373,7 +373,9 @@ def test_map_image_rejects_crd_outside_the_image(crd: Any) -> None:
 def test_map_image_rejects_z_bounds_in_crd(crd: Any) -> None:
     sdata = _translated_image_sdata()
 
-    with pytest.raises(ValueError, match=r"crd has z bounds 0\.\.1, but harpy\.im\.map_image crops .* in x and y only"):
+    with pytest.raises(
+        ValueError, match=r"crd has z bounds 0\.\.1, but harpy\.im\.map_image applies x and y bounds only"
+    ):
         _map_image_crop(sdata, crd)
 
     assert "image_mapped" not in sdata.images

@@ -8,6 +8,7 @@ from numpy.typing import NDArray
 from spatialdata import SpatialData
 from spatialdata.models.models import ScaleFactors_t
 
+from harpy._spatial_bounds import SpatialBounds, _normalize_xy_spatial_bounds
 from harpy.image._image import _get_spatial_element
 from harpy.image._map import map_image
 
@@ -26,7 +27,7 @@ def enhance_contrast(
     chunks: str | tuple[int, ...] | int | None = 10000,
     depth: tuple[int, ...] | dict[int, int] | int = 3000,
     output_image_name: str = "clahe",
-    crd: tuple[int, int, int, int] | None = None,
+    crd: SpatialBounds | tuple[float, float, float, float] | None = None,
     to_coordinate_system: str = "global",
     scale_factors: ScaleFactors_t | None = None,
     overwrite: bool = False,
@@ -58,7 +59,9 @@ def enhance_contrast(
         The name of the image element where the enhanced image will be stored.
         The default value is "clahe".
     crd
-        The coordinates specifying the region of the image to be processed. Defines the bounds (x_min, x_max, y_min, y_max).
+        The region of the image to be processed, in `to_coordinate_system`, as :class:`harpy.SpatialBounds`,
+        for example `hp.SpatialBounds(x=(x_min, x_max), y=(y_min, y_max))`. A tuple (x_min, x_max, y_min, y_max)
+        is also accepted.
     to_coordinate_system
         The coordinate system to which the `crd` is specified. Ignored if `crd` is None.
     scale_factors
@@ -74,6 +77,8 @@ def enhance_contrast(
     ------
     ValueError
         If the dimensions in `image_name` of `sdata` is not equal to (c,(z),y,x)
+    ValueError
+        If `crd` has z bounds, invalid bounds, or does not overlap `image_name`.
 
     Notes
     -----
@@ -146,7 +151,7 @@ def enhance_contrast(
         fn_kwargs=fn_kwargs,
         chunks=chunks,
         blockwise=True,
-        crd=crd,
+        crd=_normalize_xy_spatial_bounds(crd, function="harpy.im.enhance_contrast"),
         to_coordinate_system=to_coordinate_system,
         scale_factors=scale_factors,
         overwrite=overwrite,

@@ -6,10 +6,33 @@ import pytest
 from spatialdata import SpatialData
 from spatialdata.models import TableModel
 
-from harpy.utils._query import bounding_box_query
+from harpy import SpatialBounds
+from harpy.utils._query import _crd_to_iterable_of_iterables, bounding_box_query
 
 
-@pytest.mark.parametrize("crd", [[2000, 3000, 3000, 4000], None])
+@pytest.mark.parametrize(
+    ("crd", "expected"),
+    [
+        (None, [None]),
+        ((0, 10, 20, 30), [(0.0, 10.0, 20.0, 30.0)]),
+        (SpatialBounds(x=(0, 10), y=(20, 30)), [(0.0, 10.0, 20.0, 30.0)]),
+        (
+            [SpatialBounds(x=(0, 10), y=(20, 30)), None, (1, 2, 3, 4)],
+            [(0.0, 10.0, 20.0, 30.0), None, (1.0, 2.0, 3.0, 4.0)],
+        ),
+    ],
+    ids=["None", "tuple", "SpatialBounds", "one per labels element"],
+)
+def test_crd_to_iterable_of_iterables_gives_one_tuple_per_labels_element(crd, expected) -> None:
+    assert _crd_to_iterable_of_iterables(crd) == expected
+
+
+def test_crd_to_iterable_of_iterables_rejects_z_bounds() -> None:
+    with pytest.raises(ValueError, match=r"but harpy\.utils\.bounding_box_query applies x and y bounds only"):
+        _crd_to_iterable_of_iterables([SpatialBounds(x=(0, 10), y=(20, 30), z=(0, 1))])
+
+
+@pytest.mark.parametrize("crd", [[2000, 3000, 3000, 4000], SpatialBounds(x=(2000, 3000), y=(3000, 4000)), None])
 def test_bounding_box_query(sdata_transcripts, tmpdir, crd):
     labels_name = "segmentation_mask"
 

@@ -26,17 +26,17 @@ class SpatialBounds:
 
     This type describes coordinate bounds, not integer raster slices. The
     consuming function defines their coordinate system and boundary behavior.
-    Currently these functions accept this type:
+    :func:`harpy.qc.summarize_points` applies all bounds in
+    ``to_coordinate_system`` units, after the full coordinate transformation,
+    with minima included and maxima excluded. Its output grid remains XY, even
+    when z bounds restrict which points are counted.
 
-    - :func:`harpy.qc.summarize_points`: all bounds use ``to_coordinate_system``
-      units and are applied after the full coordinate transformation, with
-      minima included and maxima excluded. Its output grid remains XY, even
-      when z bounds restrict which points are counted.
-    - :func:`harpy.im.segment`, :func:`harpy.im.map_image` and
-      :func:`harpy.im.combine`: the image is cropped to the x and y bounds with
-      :func:`spatialdata.bounding_box_query`, in ``to_coordinate_system``, or in
-      ``"global"`` for :func:`harpy.im.combine`. They reject z bounds, and
-      bounds that do not overlap the image.
+    The ``crd`` parameter of other Harpy functions, such as
+    :func:`harpy.im.segment`, :func:`harpy.pl.plot_sdata` and
+    :func:`harpy.io.read_transcripts`, accepts this type too, as well as a
+    tuple ``(xmin, xmax, ymin, ymax)``. These functions apply the x and y
+    bounds only and reject z bounds; their docstrings describe how they apply
+    the bounds.
 
     Examples
     --------
@@ -88,3 +88,28 @@ def _normalize_spatial_bounds(crd: SpatialBounds | tuple[float, ...] | None) -> 
         return SpatialBounds(x=values[:2], y=values[2:4], z=values[4:] if len(values) == 6 else None)
     except (TypeError, ValueError) as e:
         raise ValueError(f"Invalid crd: expected SpatialBounds or (xmin, xmax, ymin, ymax[, zmin, zmax]). {e}") from e
+
+
+def _normalize_xy_spatial_bounds(crd: SpatialBounds | tuple[float, ...] | None, function: str) -> SpatialBounds | None:
+    """Normalize `crd` as `_normalize_spatial_bounds` does, for a function that applies x and y bounds only.
+
+    Raises a `ValueError` if `crd` has z bounds, rather than ignoring them.
+    """
+    bounds = _normalize_spatial_bounds(crd)
+    if bounds is not None and bounds.z is not None:
+        raise ValueError(
+            f"crd has z bounds {bounds.z[0]:g}..{bounds.z[1]:g}, but {function} applies x and y bounds only. Leave "
+            f"out z, for example hp.SpatialBounds(x={bounds.x}, y={bounds.y})."
+        )
+    return bounds
+
+
+def _xy_crd_tuple(
+    crd: SpatialBounds | tuple[float, ...] | None, function: str
+) -> tuple[float, float, float, float] | None:
+    """Return `crd` as a validated tuple `(xmin, xmax, ymin, ymax)`, for a function that indexes into the bounds.
+
+    Accepts the same input as `_normalize_xy_spatial_bounds`, and raises for the same reasons.
+    """
+    bounds = _normalize_xy_spatial_bounds(crd, function=function)
+    return None if bounds is None else bounds.as_tuple()

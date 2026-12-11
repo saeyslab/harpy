@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 import scanpy as sc
 
+from harpy import SpatialBounds
 from harpy.image._image import add_image, add_labels
 from harpy.plot._plot import plot_image, plot_labels, plot_shapes
 from harpy.plot._sanity import sanity
@@ -216,14 +217,28 @@ def test_plot_shapes_3D(sdata_transcripts_no_backed, tmp_path):
     )
 
 
-def test_sanity(sdata_transcripts_no_backed, tmp_path):
+@pytest.mark.parametrize(
+    "crd", [[500, 1500, 1500, 2500], SpatialBounds(x=(500, 1500), y=(1500, 2500))], ids=["list", "SpatialBounds"]
+)
+def test_sanity(sdata_transcripts_no_backed, tmp_path, crd):
     sanity(
         sdata_transcripts_no_backed,
         image_name="raw_image",
         points_name="transcripts",
         shapes_name="segmentation_mask_boundaries",
-        crd=[500, 1500, 1500, 2500],
+        crd=crd,
         plot_cell_number=True,
         n_sample=10000,
         output=os.path.join(tmp_path, "sanity_plot"),
     )
+
+
+def test_sanity_rejects_crd_outside_the_image(sdata_transcripts_no_backed, tmp_path):
+    with pytest.raises(ValueError, match=r"does not overlap image element 'raw_image'"):
+        sanity(
+            sdata_transcripts_no_backed,
+            image_name="raw_image",
+            points_name="transcripts",
+            crd=SpatialBounds(x=(1e6, 1e6 + 100), y=(1e6, 1e6 + 100)),
+            output=os.path.join(tmp_path, "sanity_plot"),
+        )

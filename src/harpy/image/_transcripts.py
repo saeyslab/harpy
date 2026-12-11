@@ -9,7 +9,8 @@ from spatialdata import SpatialData
 from spatialdata.models.models import ScaleFactors_t
 from spatialdata.transformations import Translation
 
-from harpy.image._image import _get_boundary, add_image, get_dataarray
+from harpy._spatial_bounds import SpatialBounds, _normalize_xy_spatial_bounds
+from harpy.image._image import _get_boundary, _raise_crd_outside_element, add_image, get_dataarray
 from harpy.transformations._transformations import _identity_check_transformations_points
 
 
@@ -37,7 +38,7 @@ def transcript_density(
     name_z: str | None = None,
     z_index: int | None = None,
     chunks: int = 1024,
-    crd: tuple[int, int, int, int] | None = None,
+    crd: SpatialBounds | tuple[float, float, float, float] | None = None,
     to_coordinate_system: str = "global",
     scale_factors: ScaleFactors_t | None = None,
     output_image_name: str = "transcript_density",
@@ -73,8 +74,10 @@ def transcript_density(
     chunks
         Chunksize for calculation of density using gaussian filter.
     crd
-        The coordinates for a region of interest in the format (xmin, xmax, ymin, ymax).
-        If provided, the density is computed only for this region, by default None.
+        The region of interest, in `to_coordinate_system`, as :class:`harpy.SpatialBounds`, for example
+        `hp.SpatialBounds(x=(xmin, xmax), y=(ymin, ymax))`. A tuple (xmin, xmax, ymin, ymax) is also accepted.
+        If provided, the density is computed only for this region, clipped to `image_name`. Non-integer bounds are
+        widened to the whole pixels they touch. z bounds are not supported; use `z_index`. By default None.
     to_coordinate_system
         The coordinate system that holds `image_name` and `points_name`.
         This coordinate system should be the intrinsic coordinate system in pixels.
@@ -91,10 +94,17 @@ def transcript_density(
     Updated :class:`spatialdata.SpatialData` object with the added transcript density
     image element.
 
+    Raises
+    ------
+    ValueError
+        If `z_index` is specified, but `name_z` is None.
+    ValueError
+        If `crd` has z bounds, invalid bounds, or does not overlap `image_name`.
+
     Examples
     --------
     >>> sdata = SpatialData(...)
-    >>> sdata = transcript_density(sdata, points_name="transcripts", crd=(2000, 4000, 2000, 4000))
+    >>> sdata = transcript_density(sdata, points_name="transcripts", crd=hp.SpatialBounds(x=(2000, 4000), y=(2000, 4000)))
 
     """
     if z_index is not None and name_z is None:
@@ -120,17 +130,27 @@ def transcript_density(
 
     img_boundary = _get_boundary(se, to_coordinate_system=to_coordinate_system)
 
+    bounds = _normalize_xy_spatial_bounds(crd, function="harpy.im.transcript_density")
     # if crd is None, get boundary from image at image_name if given,
-    if crd is None:
+    if bounds is None:
         crd = img_boundary
     else:
+        # The density image has whole pixels: widen non-integer bounds to the pixels they touch.
+        crd = (
+            int(np.floor(bounds.x[0])),
+            int(np.ceil(bounds.x[1])),
+            int(np.floor(bounds.y[0])),
+            int(np.ceil(bounds.y[1])),
+        )
         # fix crd so it falls in boundaries of image_name, otherwise possible issues with registration transcripts, and size of the generated image.
-        _crd = [
+        _crd = (
             max(img_boundary[0], crd[0]),
             min(img_boundary[1], crd[1]),
             max(img_boundary[2], crd[2]),
             min(img_boundary[3], crd[3]),
-        ]
+        )
+        if _crd[1] <= _crd[0] or _crd[3] <= _crd[2]:
+            _raise_crd_outside_element(bounds, se, to_coordinate_system=to_coordinate_system, element_name=image_name)
         if _crd != crd:
             log.warning(
                 f"Provided crd didn't fully fit within the image element '{image_name}' with image boundary '{img_boundary}'. "

@@ -18,10 +18,11 @@ from scipy.cluster.hierarchy import dendrogram, ward
 from scipy.sparse import csr_matrix
 from scipy.stats import zscore
 from sklearn.metrics.pairwise import cosine_similarity
-from spatialdata import SpatialData, bounding_box_query
+from spatialdata import SpatialData
 from spatialdata.models import TableModel
 
-from harpy.image._image import _get_spatial_element
+from harpy._spatial_bounds import SpatialBounds
+from harpy.image._image import _crop_to_crd, _get_spatial_element
 from harpy.plot._utils import _get_distinct_colors
 from harpy.utils._keys import _INSTANCE_KEY, _REGION_KEY, ClusteringKey
 
@@ -37,7 +38,7 @@ except ImportError:
 def pixel_clusters(
     sdata: SpatialData,
     labels_name: str,
-    crd: tuple[int, int, int, int] | None = None,
+    crd: SpatialBounds | tuple[float, float, float, float] | None = None,
     to_coordinate_system: str = "global",
     ax: Axes | None = None,
     output: str | Path | None = None,
@@ -54,7 +55,9 @@ def pixel_clusters(
     labels_name
         The labels element in `sdata` used to identify clusters.
     crd
-        The coordinates for the region of interest in the format `(xmin, xmax, ymin, ymax)`. If `None`, the entire image is considered, by default `None`.
+        The region of interest, in `to_coordinate_system`, as :class:`harpy.SpatialBounds`, for example
+        `hp.SpatialBounds(x=(xmin, xmax), y=(ymin, ymax))`. A tuple `(xmin, xmax, ymin, ymax)` is also accepted.
+        If `None`, the entire labels element is plotted.
     to_coordinate_system
         Coordinate system to plot.
     ax
@@ -73,7 +76,7 @@ def pixel_clusters(
     Raises
     ------
     ValueError
-        If the cropped spatial element derived from `crd` is `None`.
+        If `crd` has z bounds, invalid bounds, or does not overlap `labels_name`.
 
     See Also
     --------
@@ -89,19 +92,16 @@ def pixel_clusters(
 
     labels_name_crop = None
     if crd is not None:
-        se_crop = bounding_box_query(
+        se = _crop_to_crd(
             se,
-            axes=["x", "y"],
-            min_coordinate=[crd[0], crd[2]],
-            max_coordinate=[crd[1], crd[3]],
-            target_coordinate_system=to_coordinate_system,
+            crd=crd,
+            to_coordinate_system=to_coordinate_system,
+            element_name=labels_name,
+            function="harpy.pl.pixel_clusters",
+            element_type="labels",
         )
-        if se_crop is not None:
-            labels_name_crop = f"_labels_{uuid.uuid4()}_"
-            sdata[labels_name_crop] = se_crop
-            se = se_crop
-        else:
-            raise ValueError(f"Cropped spatial element using crd '{crd}' is None.")
+        labels_name_crop = f"_labels_{uuid.uuid4()}_"
+        sdata[labels_name_crop] = se
 
     if labels_name_crop is not None:
         # recompute unique labels in the crop

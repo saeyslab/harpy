@@ -2,11 +2,24 @@ import importlib
 import os
 
 import dask
+import dask.array as da
 import matplotlib
 import matplotlib.pyplot as plt
+import numpy as np
 import pytest
+from spatialdata import SpatialData
+from spatialdata.models import Labels2DModel
 
+from harpy import SpatialBounds
 from harpy.plot._flowsom import pixel_clusters, pixel_clusters_heatmap
+
+
+def test_plot_pixel_clusters_rejects_crd_outside_the_labels() -> None:
+    labels = Labels2DModel.parse(da.ones((30, 40), dtype=np.uint32), dims=("y", "x"))
+    sdata = SpatialData(labels={"clusters": labels})
+
+    with pytest.raises(ValueError, match=r"does not overlap labels element 'clusters', which spans x 0\.\.40"):
+        pixel_clusters(sdata, labels_name="clusters", crd=SpatialBounds(x=(100, 200), y=(100, 200)))
 
 
 @pytest.mark.skipif(not importlib.util.find_spec("flowsom"), reason="requires the flowSOM library")
@@ -64,7 +77,7 @@ def test_plot_pixel_clusters(sdata_blobs, tmp_path):
     pixel_clusters(
         sdata_blobs,
         labels_name=f"{image_name}_metaclusters",
-        crd=(100, 300, 100, 300),
+        crd=SpatialBounds(x=(100, 300), y=(100, 300)),
         ax=axes[1],
     )
 

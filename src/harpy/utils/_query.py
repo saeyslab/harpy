@@ -11,6 +11,7 @@ from spatialdata import bounding_box_query as bounding_box_query_spatialdata
 from spatialdata.models import TableModel
 from spatialdata.transformations import get_transformation
 
+from harpy._spatial_bounds import SpatialBounds, _xy_crd_tuple
 from harpy.image._image import add_labels, get_dataarray
 from harpy.table.io._add_table import add_table
 
@@ -19,7 +20,10 @@ def bounding_box_query(
     sdata: SpatialData,
     labels_name: str | Iterable[str],
     to_coordinate_system: str | Iterable[str] | None,
-    crd: tuple[int, int, int, int] | Iterable[tuple[int, int, int, int] | None] | None,
+    crd: SpatialBounds
+    | tuple[float, float, float, float]
+    | Iterable[SpatialBounds | tuple[float, float, float, float] | None]
+    | None,
     copy_image: bool = True,
     copy_shapes: bool = True,
     copy_points: bool = True,
@@ -37,7 +41,9 @@ def bounding_box_query(
     to_coordinate_system
         The coordinate system(s) to which the query provided via `crd` is defined. If `None`, will use 'global'.
     crd
-        Coordinates defining the bounding box, specified as a tuple of four integers (x_min, y_min, x_max, y_max), or an iterable of such tuples.
+        Bounding box, as :class:`harpy.SpatialBounds`, for example `hp.SpatialBounds(x=(x_min, x_max), y=(y_min, y_max))`,
+        or as a tuple (x_min, x_max, y_min, y_max); or an iterable of these, one per labels element in `labels_name`,
+        in which an item can be `None`. z bounds are not supported.
         Setting `crd` to `None` can be useful if you want to filter elements in table elements that are annotated by specific labels elements.
         E.g. setting `labels_name="labels_a"` and `crd=None` will result in AnnData objects in `sdata.tables` containing only instances annotated by `"labels_a"`.
     copy_image
@@ -58,6 +64,8 @@ def bounding_box_query(
     ------
     AssertionError
         If the number of provided `labels_name`, `crd` and `to_coordinate_system` is not equal.
+    ValueError
+        If a `crd` has z bounds or invalid bounds.
     """
 
     def _fix_name(name: str | Iterable[str]):
@@ -196,17 +204,23 @@ def bounding_box_query(
 
 
 def _crd_to_iterable_of_iterables(
-    crd: tuple[int, int, int, int] | Iterable[tuple[int, int, int, int] | None] | None,
-) -> Iterable[tuple[int, int, int, int]]:
-    _iterable_elements = False
-    if crd is not None:
-        for element in crd:
-            # check if any of the elements is iterable, if so, we are probably dealing with an Iterable of Iterables.
-            if (isinstance(element, Iterable) and not isinstance(element, str)) or element is None:
-                _iterable_elements = True
-                break
+    crd: SpatialBounds
+    | tuple[float, float, float, float]
+    | Iterable[SpatialBounds | tuple[float, float, float, float] | None]
+    | None,
+) -> list[tuple[float, float, float, float] | None]:
+    """Return one validated tuple `(x_min, x_max, y_min, y_max)`, or None, per labels element."""
+    if crd is None or isinstance(crd, SpatialBounds):
+        crds = [crd]
+    else:
+        crds = list(crd)
+        # A single tuple holds numbers; an iterable of crds holds SpatialBounds, tuples or None.
+        if not any(
+            element is None
+            or isinstance(element, SpatialBounds)
+            or (isinstance(element, Iterable) and not isinstance(element, str))
+            for element in crds
+        ):
+            crds = [crd]
 
-    if not _iterable_elements:
-        crd = [crd]
-
-    return crd
+    return [_xy_crd_tuple(_crd, function="harpy.utils.bounding_box_query") for _crd in crds]
