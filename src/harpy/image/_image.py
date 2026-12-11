@@ -5,13 +5,14 @@ import numpy as np
 import xarray as xr
 from dask.array import Array
 from loguru import logger as log
-from spatialdata import SpatialData
+from spatialdata import SpatialData, bounding_box_query, get_extent
 from spatialdata.models._utils import MappingToCoordinateSystem_t
 from spatialdata.models.models import ScaleFactors_t
 from spatialdata.transformations import get_transformation
 from spatialdata.transformations.transformations import Affine, Identity, Sequence, Translation
 from xarray import DataArray, DataTree
 
+from harpy._spatial_bounds import SpatialBounds, _normalize_spatial_bounds
 from harpy.image._manager import ImageElementManager, LabelsElementManager
 from harpy.transformations._transformations import _get_translation_values
 
@@ -40,6 +41,45 @@ def _substract_translation_crd(
         crd = None
 
     return crd
+
+
+def _crop_to_crd(
+    spatial_image: DataArray,
+    crd: SpatialBounds | tuple[float, float, float, float],
+    to_coordinate_system: str,
+    element_name: str,
+    function: str,
+) -> DataArray:
+    """Return the part of `spatial_image` inside the x and y bounds of `crd`, in `to_coordinate_system`.
+
+    `crd` is a `SpatialBounds`, or a tuple `(x_min, x_max, y_min, y_max)`. Raises a `ValueError` if it has z bounds,
+    which the crop does not cover, or if it does not overlap the image, rather than falling back to the whole image,
+    which can take far longer to process than the requested region.
+    """
+    bounds = _normalize_spatial_bounds(crd)
+    if bounds.z is not None:
+        raise ValueError(
+            f"crd has z bounds {bounds.z[0]:g}..{bounds.z[1]:g}, but {function} crops image element "
+            f"'{element_name}' in x and y only. "
+            f"Leave out z, for example hp.SpatialBounds(x={bounds.x}, y={bounds.y})."
+        )
+    cropped = bounding_box_query(
+        spatial_image,
+        axes=["x", "y"],
+        min_coordinate=[bounds.x[0], bounds.y[0]],
+        max_coordinate=[bounds.x[1], bounds.y[1]],
+        target_coordinate_system=to_coordinate_system,
+    )
+    if cropped is None:
+        extent = get_extent(spatial_image, coordinate_system=to_coordinate_system)
+        (x_min, x_max), (y_min, y_max) = extent["x"], extent["y"]
+        raise ValueError(
+            f"crd x {bounds.x[0]:g}..{bounds.x[1]:g}, y {bounds.y[0]:g}..{bounds.y[1]:g} in coordinate system "
+            f"'{to_coordinate_system}' does not overlap image element '{element_name}', which spans "
+            f"x {x_min:g}..{x_max:g} and y {y_min:g}..{y_max:g} there. Pass a crd that overlaps that region, or "
+            "crd=None to process the whole image."
+        )
+    return cropped
 
 
 def _get_boundary(spatial_image: DataArray, to_coordinate_system: str = "global") -> tuple[int, int, int, int]:

@@ -1,10 +1,14 @@
 from typing import Any
 
+import dask.array as da
 import numpy as np
 import pytest
 from numpy.typing import NDArray
 from spatialdata import SpatialData
+from spatialdata.models import Image2DModel
+from spatialdata.transformations import Translation
 
+from harpy import SpatialBounds
 from harpy.image import _precondition, map_image
 
 
@@ -314,3 +318,62 @@ def test_apply(sdata_multi_c_no_backed: SpatialData):
     res = sdata_multi_c_no_backed["combine_z"].sel(c=1, z=1.5).compute()
     res2 = sdata_multi_c_no_backed["combine_z_apply"].sel(c=1, z=1.5).compute()
     assert np.array_equal(res * fn_kwargs[1][1.5]["parameter"], res2)
+
+
+def _translated_image_sdata() -> SpatialData:
+    """An image of 40 x 30 pixels with values 0, 1, 2, ..., translated to x = 100..140 and y = 50..80."""
+    image = Image2DModel.parse(
+        da.arange(30 * 40, dtype=np.uint16).reshape(1, 30, 40),
+        dims=("c", "y", "x"),
+        transformations={"global": Translation([100, 50], axes=("x", "y"))},
+    )
+    return SpatialData(images={"image": image})
+
+
+def _map_image_crop(sdata: SpatialData, crd: Any) -> SpatialData:
+    return map_image(
+        sdata,
+        image_name="image",
+        output_image_name="image_mapped",
+        func=_multiply,
+        fn_kwargs={"parameter": 2},
+        crd=crd,
+        overwrite=True,
+    )
+
+
+def test_map_image_crops_the_same_with_spatial_bounds_as_with_a_tuple() -> None:
+    # The region x = 110..150, y = 60..75 reaches beyond the image at x = 140, so the crop ends there:
+    # 30 pixels in x and 15 in y.
+    crd_tuple = (110, 150, 60, 75)
+    crd_bounds = SpatialBounds(x=(110, 150), y=(60, 75))
+
+    from_tuple = _map_image_crop(_translated_image_sdata(), crd_tuple)["image_mapped"]
+    from_bounds = _map_image_crop(_translated_image_sdata(), crd_bounds)["image_mapped"]
+
+    assert from_bounds.shape == from_tuple.shape == (1, 15, 30)
+    assert np.array_equal(from_bounds.data.compute(), from_tuple.data.compute())
+
+
+@pytest.mark.parametrize("crd", [(0, 10, 0, 10), SpatialBounds(x=(0, 10), y=(0, 10))], ids=["tuple", "SpatialBounds"])
+def test_map_image_rejects_crd_outside_the_image(crd: Any) -> None:
+    sdata = _translated_image_sdata()
+
+    with pytest.raises(
+        ValueError, match=r"does not overlap image element 'image', which spans x 100\.\.140 and y 50\.\.80"
+    ):
+        _map_image_crop(sdata, crd)
+
+    assert "image_mapped" not in sdata.images
+
+
+@pytest.mark.parametrize(
+    "crd", [(110, 120, 60, 70, 0, 1), SpatialBounds(x=(110, 120), y=(60, 70), z=(0, 1))], ids=["tuple", "SpatialBounds"]
+)
+def test_map_image_rejects_z_bounds_in_crd(crd: Any) -> None:
+    sdata = _translated_image_sdata()
+
+    with pytest.raises(ValueError, match=r"crd has z bounds 0\.\.1, but harpy\.im\.map_image crops .* in x and y only"):
+        _map_image_crop(sdata, crd)
+
+    assert "image_mapped" not in sdata.images

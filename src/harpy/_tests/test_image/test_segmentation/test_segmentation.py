@@ -11,6 +11,7 @@ import pytest
 from spatialdata import SpatialData, read_zarr
 from spatialdata.models import Image2DModel
 
+from harpy import SpatialBounds
 from harpy.image._image import _get_spatial_element
 from harpy.image.segmentation._segmentation import segment
 from harpy.image.segmentation.segmentation_models._cellpose import cellpose_callable
@@ -184,6 +185,41 @@ def test_segment_warns_that_iou_is_deprecated_and_keeps_it_from_the_model(iou: b
 
     labels = _get_spatial_element(sdata, element_name="labels").data.compute()
     assert labels.min() > 0
+
+
+def test_segment_crops_to_spatial_bounds() -> None:
+    sdata = _channel_selection_sdata()
+
+    sdata = segment(
+        sdata,
+        image_name="image",
+        model=_one_object_model,
+        output_labels_name="labels",
+        output_shapes_name=None,
+        depth=2,
+        crd=SpatialBounds(x=(2, 7), y=(1, 4)),
+    )
+
+    assert _get_spatial_element(sdata, element_name="labels").shape == (3, 5)
+
+
+@pytest.mark.parametrize(
+    "crd", [(100, 110, 100, 110), SpatialBounds(x=(100, 110), y=(100, 110))], ids=["tuple", "SpatialBounds"]
+)
+def test_segment_rejects_crd_outside_the_image(crd: tuple[int, int, int, int] | SpatialBounds) -> None:
+    sdata = _channel_selection_sdata()
+
+    with pytest.raises(ValueError, match=r"does not overlap image element 'image', which spans x 0\.\.8 and y 0\.\.8"):
+        segment(
+            sdata,
+            image_name="image",
+            model=_one_object_model,
+            output_labels_name="labels",
+            output_shapes_name=None,
+            crd=crd,
+        )
+
+    assert "labels" not in sdata.labels
 
 
 @pytest.mark.parametrize("image_channels", [[], ["missing"]])

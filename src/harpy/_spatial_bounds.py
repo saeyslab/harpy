@@ -26,10 +26,17 @@ class SpatialBounds:
 
     This type describes coordinate bounds, not integer raster slices. The
     consuming function defines their coordinate system and boundary behavior.
-    Currently :func:`harpy.qc.summarize_points` accepts this type: all bounds
-    use ``to_coordinate_system`` units and are applied after the full coordinate
-    transformation, with minima included and maxima excluded. Its output grid
-    remains XY, even when z bounds restrict which points are counted.
+    Currently these functions accept this type:
+
+    - :func:`harpy.qc.summarize_points`: all bounds use ``to_coordinate_system``
+      units and are applied after the full coordinate transformation, with
+      minima included and maxima excluded. Its output grid remains XY, even
+      when z bounds restrict which points are counted.
+    - :func:`harpy.im.segment`, :func:`harpy.im.map_image` and
+      :func:`harpy.im.combine`: the image is cropped to the x and y bounds with
+      :func:`spatialdata.bounding_box_query`, in ``to_coordinate_system``, or in
+      ``"global"`` for :func:`harpy.im.combine`. They reject z bounds, and
+      bounds that do not overlap the image.
 
     Examples
     --------

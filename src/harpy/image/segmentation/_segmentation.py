@@ -12,14 +12,16 @@ import numpy as np
 from dask.array import Array
 from loguru import logger as log
 from numpy.typing import NDArray
-from spatialdata import SpatialData, bounding_box_query
+from spatialdata import SpatialData
 from spatialdata.models._utils import MappingToCoordinateSystem_t
 from spatialdata.models.models import ScaleFactors_t
 from spatialdata.transformations import get_transformation
 from xarray import DataArray
 
+from harpy._spatial_bounds import SpatialBounds
 from harpy._storage._workspace import _checkpoint, _staging_workspace
 from harpy.image._image import (
+    _crop_to_crd,
     _fix_dimensions,
     _get_spatial_element,
     add_labels,
@@ -54,7 +56,7 @@ def segment(
     trim: bool = False,
     iou_depth: tuple[int, int] | int = 2,
     iou_threshold: float = 0.7,
-    crd: tuple[int, int, int, int] | None = None,
+    crd: SpatialBounds | tuple[float, float, float, float] | None = None,
     to_coordinate_system: str = "global",
     scale_factors: ScaleFactors_t | None = None,
     overwrite: bool = False,
@@ -137,9 +139,11 @@ def segment(
         neighbouring chunks to be linked. Also used to align the labels
         elements to ``labels_name_align``.
     crd
-        Region of the image to segment, as ``(x_min, x_max, y_min, y_max)`` in
-        ``to_coordinate_system``. If ``None``, or if the region does not overlap
-        the image, the whole image is segmented.
+        Region of the image to segment, in ``to_coordinate_system``, as
+        :class:`harpy.SpatialBounds`, for example
+        ``hp.SpatialBounds(x=(x_min, x_max), y=(y_min, y_max))``. A tuple
+        ``(x_min, x_max, y_min, y_max)`` is also accepted. If ``None``, the
+        whole image is segmented.
     to_coordinate_system
         Coordinate system of ``crd``. Ignored if ``crd`` is ``None``.
     scale_factors
@@ -163,11 +167,12 @@ def segment(
     ValueError
         If ``image_channels`` is empty or names channels that ``image_name``
         lacks; if ``labels_name_align`` is not in ``output_labels_name``; if
-        ``image_name`` has neither 3 nor 4 dimensions; if ``boundary`` is not
-        one of the values above; if ``iou_depth`` is larger than ``depth`` while
-        ``trim=False``; if ``sdata`` is backed by a remote
-        store, because intermediate results are written beside the store; or
-        if ``sdata`` is backed and already holds an output element, without
+        ``crd`` has z bounds, invalid bounds, or does not overlap
+        ``image_name``; if ``image_name`` has neither 3 nor 4 dimensions; if
+        ``boundary`` is not one of the values above; if ``iou_depth`` is larger
+        than ``depth`` while ``trim=False``; if ``sdata`` is backed by a remote
+        store, because intermediate results are written beside the store; or if
+        ``sdata`` is backed and already holds an output element, without
         ``overwrite=True``.
 
     Notes
@@ -219,7 +224,7 @@ def segment(
         sdata = hp.im.segment(
             sdata,
             image_name="raw_image",
-            crd=[1000, 2000, 3000, 4000],  # only segment a crop
+            crd=hp.SpatialBounds(x=(1000, 2000), y=(3000, 4000)),  # only segment a crop
             output_labels_name="segmentation_mask_computed",
             output_shapes_name=None,
             model=hp.im.cellpose_callable,
@@ -667,7 +672,7 @@ class SegmentationModelStains(SegmentationModel):
         output_labels_name: str | list[str] = "segmentation_mask",
         output_shapes_name: str | list[str] | None = "segmentation_mask_boundaries",
         labels_name_align: str | None = None,
-        crd: tuple[int, int, int, int] | None = None,
+        crd: SpatialBounds | tuple[float, float, float, float] | None = None,
         to_coordinate_system: str = "global",
         scale_factors: ScaleFactors_t | None = None,
         overwrite: bool = False,
@@ -702,26 +707,19 @@ class SegmentationModelStains(SegmentationModel):
                 )
             se = se.sel(c=selected_channels)
 
-        se_crop = None
         if crd is not None:
-            se_crop = bounding_box_query(
+            se = _crop_to_crd(
                 se,
-                axes=["x", "y"],
-                min_coordinate=[crd[0], crd[2]],
-                max_coordinate=[crd[1], crd[3]],
-                target_coordinate_system=to_coordinate_system,
+                crd=crd,
+                to_coordinate_system=to_coordinate_system,
+                element_name=image_name,
+                function="harpy.im.segment",
             )
-            if se_crop is not None:
-                se = se_crop
-            else:
-                log.warning(
-                    f"Cropped spatial element using crd '{crd}' is None. Falling back to processing on full dataset."
-                )
 
         x, kwargs = self._precondition(se, kwargs)
 
         # rechunk to ensure we do not have irregular chunksize after taking a crop
-        if se_crop is not None:
+        if crd is not None:
             x = x.rechunk(x.chunksize)
 
         # Writing the labels still reads the intermediate results, so the workspace must outlive `_add_to_sdata`.

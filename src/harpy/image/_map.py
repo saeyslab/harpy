@@ -8,11 +8,13 @@ import xarray as xr
 from dask.array import Array
 from loguru import logger as log
 from numpy.typing import NDArray
-from spatialdata import SpatialData, bounding_box_query, map_raster
+from spatialdata import SpatialData, map_raster
 from spatialdata.models.models import ScaleFactors_t
 from spatialdata.transformations import get_transformation
 
+from harpy._spatial_bounds import SpatialBounds
 from harpy.image._image import (
+    _crop_to_crd,
     _get_spatial_element,
     add_image,
 )
@@ -27,7 +29,7 @@ def map_image(
     chunks: str | int | tuple[int, ...] | None = None,
     depth: tuple[int, int] | dict[int, int] | int | None = None,
     blockwise: bool = True,
-    crd: tuple[int, int, int, int] | None = None,
+    crd: SpatialBounds | tuple[float, float, float, float] | None = None,
     to_coordinate_system: str = "global",
     scale_factors: ScaleFactors_t | None = None,
     overwrite: bool = False,
@@ -65,7 +67,9 @@ def map_image(
         If `True`, `func` will be distributed with `dask.array.map_overlap` or `dask.array.map_blocks`,
         otherwise `func` is applied to the full data. If `False`, `depth` is ignored.
     crd
-        The coordinates specifying the region of the image to be processed. Defines the bounds (x_min, x_max, y_min, y_max).
+        The region of the image to be processed, in `to_coordinate_system`, as :class:`harpy.SpatialBounds`,
+        for example `hp.SpatialBounds(x=(x_min, x_max), y=(y_min, y_max))`. A tuple (x_min, x_max, y_min, y_max)
+        is also accepted.
     to_coordinate_system
         The coordinate system to which the `crd` is specified. Ignored if `crd` is None.
     scale_factors
@@ -84,6 +88,8 @@ def map_image(
     ------
     ValueError
         If depth is a Tuple, and does not match (y,x).
+    ValueError
+        If `crd` has z bounds, invalid bounds, or does not overlap `image_name`.
 
     Notes
     -----
@@ -126,19 +132,13 @@ def map_image(
     se = _get_spatial_element(sdata, image_name)
 
     if crd is not None:
-        se_crop = bounding_box_query(
+        se = _crop_to_crd(
             se,
-            axes=["x", "y"],
-            min_coordinate=[crd[0], crd[2]],
-            max_coordinate=[crd[1], crd[3]],
-            target_coordinate_system=to_coordinate_system,
+            crd=crd,
+            to_coordinate_system=to_coordinate_system,
+            element_name=image_name,
+            function="harpy.im.map_image",
         )
-        if se_crop is not None:
-            se = se_crop
-        else:
-            log.warning(
-                f"Cropped spatial element using crd '{crd}' is None. Falling back to processing on full dataset."
-            )
 
     if chunks is not None:
         se = se.chunk(chunks)
