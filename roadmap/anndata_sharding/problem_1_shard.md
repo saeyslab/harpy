@@ -764,10 +764,10 @@ Add questions that come up during implementation here.
 
 ### Code, in [`src/harpy/_storage/_anndata.py`](../../src/harpy/_storage/_anndata.py)
 
-- [ ] Add `_stored_blocks`, and use it in `_dense_lazy_chunks` for `"storage"` and in
-      `_decode_anndata_element` for string arrays.
-- [ ] In `_dense_lazy_chunks`, round `"auto"` to whole shards when its target holds at least one shard,
-      comparing with `min(element.shards[0], n_rows)`.
+- [x] Add `_stored_blocks`, and use it in `_dense_lazy_chunks` for `"storage"` and in
+      `_decode_anndata_element` for string arrays. Done in part 1, 2026-12-13.
+- [x] In `_dense_lazy_chunks`, round `"auto"` to whole shards when its target holds at least one shard,
+      comparing with `min(element.shards[0], n_rows)`. Done in part 1, 2026-12-13.
 - [ ] Add `_STORED_SHARD_BYTES` and `_choose_dense_stored_shards`.
 - [ ] In `_block_length`, round dense `"auto"` and `"storage"` rows to whole shards of the destination
       layout when at least one fits, otherwise to whole chunks; integers stay exact.
@@ -784,30 +784,42 @@ Tests that lower `_STORED_CHUNK_BYTES` must lower `_STORED_SHARD_BYTES` as well.
 test array is a single shard capped at its rows: tests of several shards, such as the counting-store
 test, then pass without exercising more than one shard.
 
-- [ ] Rework the seven failing tests:
+- [x] Rework the seven failing tests (done in part 1, 2026-12-13):
   - pass explicit `shards` in their inputs, rather than relying on AnnData's default automatic sharding;
   - expect shard blocks for `"storage"`;
   - add unsharded inputs, which keep chunk blocks.
+
+  The fixture `regional_store` and the helpers `_dense_store` and `_input_matrix` take a `shards`
+  argument, `None` by default. Two of the seven were renamed, as their names said "keeps stored chunks":
+  `test_lazy_matrix_storage_setting_keeps_stored_layout_of_storage_backed_dense_inputs_only` and
+  `test_storage_setting_keeps_stored_layout_of_existing_dense_matrices_only`.
+
 - [ ] Rework the tests the plan breaks besides those seven. The review found them by applying the dense
       step to the code temporarily and running the read and regional-writer test modules:
-  - [`test_auto_dense_chunks_read_row_bands_aligned_with_stored_chunks`](../../src/harpy/_tests/test_table/test_io/test_read.py),
-    the case `((7, 3), 30, 28)`. AnnData auto-shards that input to (21, 9), so the shard rule gives
-    21-row blocks instead of 28. Pass explicit `shards`, or none, and expect accordingly.
+  - Done in part 1:
+    [`test_auto_dense_chunks_read_row_bands_aligned_with_stored_layout`](../../src/harpy/_tests/test_table/test_io/test_read.py),
+    renamed from `..._stored_chunks`, the case `((7, 3), 30, 28)`. AnnData auto-shards that input to
+    (21, 9), so the shard rule gives 21-row blocks instead of 28. Its input now has explicit `shards`,
+    and sharded cases were added.
   - [`test_automatic_sharding_applies_to_sparse_matrices_only`](../../src/harpy/_tests/test_storage/test_anndata.py),
     both cases. It asserts that dense matrices have no shards, and they now have Harpy's shards. Its
     name and docstring change with it.
   - [`test_misaligned_dask_inputs_write_each_stored_chunk_once`](../../src/harpy/_tests/test_storage/test_anndata.py):
     it counts writes per chunk object, and a shard is one object. Count per shard, and lower
     `_STORED_SHARD_BYTES` so that the array spans several shards.
-  - [`test_dense_chunks_default_to_whole_rows_and_storage_keeps_disk_chunks`](../../src/harpy/_tests/test_table/test_io/test_read.py)
-    passes only because AnnData's automatic shards happen to equal its (1, 2) chunks. Give its input
-    explicit `shards`, like the seven.
+  - Done in part 1:
+    [`test_dense_chunks_default_to_whole_rows_and_storage_keeps_disk_layout`](../../src/harpy/_tests/test_table/test_io/test_read.py),
+    renamed from `..._keeps_disk_chunks`, passed only because AnnData's automatic shards happened to
+    equal its (1, 2) chunks. Its input now has explicit `shards`, with an unsharded and a sharded case.
 
   The write modules (`test_write`, `test_updates`, `test_write_table_updates`, `test_add_table_updates`,
   `test_lazy_reads`, `test_write_raw`) passed with the dense step applied: 297 tests.
 
-- [ ] String arrays, sharded and unsharded.
-- [ ] `"auto"` on a sharded array:
+- [x] String arrays, sharded and unsharded. Done in part 1, 2026-12-13.
+- [x] `"auto"` on a sharded array (done in part 1, 2026-12-13, in the new test
+      `test_dense_lazy_chunks_round_auto_to_whole_shards_when_one_fits` and in the sharded cases of
+      `test_auto_dense_chunks_read_row_bands_aligned_with_stored_layout` and
+      `test_integer_dense_chunks_round_down_to_stored_row_chunks`):
   - a target below one shard rounds to inner chunks;
   - a target between whole numbers of shards rounds down to whole shards;
   - an integer request above one shard keeps inner-chunk rounding;
@@ -827,8 +839,8 @@ test, then pass without exercising more than one shard.
 - [ ] Default `"auto"` blocks equal the shards of a matrix written by Harpy.
 - [ ] `_block_length`: dense `"auto"` blocks of an in-memory value, and of a new regional entry, are
       whole shards of the destination layout, so the writer returns them unchanged; integers stay exact.
-- [ ] `_dense_lazy_chunks` with an array shorter than its capped shard and a target between the array's
-      rows and the shard's: one block for the whole array.
+- [x] `_dense_lazy_chunks` with an array shorter than its capped shard and a target between the array's
+      rows and the shard's: one block for the whole array. Done in part 1, 2026-12-13.
 - [ ] A backed Zarr array passed to the writer is read in blocks from `_dense_lazy_chunks`, not one
       inner chunk per block.
 - [ ] Dask's default `array.chunk-size` equals `_STORED_SHARD_BYTES`. Read the default from
@@ -850,7 +862,8 @@ rounded before, to whole chunks also above one shard, stay in this document and 
       dense matrices (the "without shards for now" paragraph), the regional writer (`"storage"`), and
       the lazy read contract.
 - [ ] The docstring of `_block_length`: the shard rule for values without a stored layout.
-- [ ] The docstring of `_dense_lazy_chunks` and the `dense_chunks` docstrings of `read_table`,
+- [ ] The docstring of `_dense_lazy_chunks` (done in part 1, except the row diagram) and the
+      `dense_chunks` docstrings of `read_table`,
       `add_table_components_by_region` and `write_table_components_by_region`: `"storage"` gives one
       block per shard, sized by whoever wrote the store; `"auto"` rounds to whole shards when at least
       one fits, otherwise to whole stored chunks; integers round to whole stored chunks. Add that an
