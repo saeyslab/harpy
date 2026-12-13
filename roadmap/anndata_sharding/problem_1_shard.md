@@ -1,12 +1,13 @@
-# Dense `"storage"` blocks are shards, and Harpy shards dense matrices (#270)
+# Dense `"storage"` blocks are shards, and Harpy shards its matrices (#270)
 
 Problem 1 of 2 found in the stable CI jobs of
 [PR #304](https://github.com/saeyslab/harpy/pull/304), run
 [48594687754](https://github.com/saeyslab/harpy/actions/runs/48594687754), 2026-12-10. Problem 2 is in
 [`problem_2_zarr2_issue.md`](problem_2_zarr2_issue.md). Started 2026-12-11.
 
-The fix also implements the dense half of [#270](https://github.com/saeyslab/harpy/issues/270), "Automatic
-sharding no longer groups the stored chunks of dense matrices".
+The fix also implements [#270](https://github.com/saeyslab/harpy/issues/270), "Automatic sharding no
+longer groups the stored chunks of dense matrices", in two steps: dense matrices first, implemented and
+unit-tested, then sparse matrices (see "Second step: sparse matrices").
 
 This is a working document. Update it when a decision is taken or a task is done, and delete it in the
 last commit of the PR that fixes the problem. Links to Harpy code are permalinks at 51e2e16 (main when
@@ -30,6 +31,10 @@ The plan has two parts:
 - **Writes.** Harpy writes its dense matrices with its own shards of `_STORED_SHARD_BYTES` (128 MiB),
   holding whole 4 MiB inner chunks. This replaces the temporary `shards=None`. Dask inputs are
   rechunked into write blocks of whole shards, so each shard is written once.
+
+These two parts are the first step. The second step, once the first is implemented and unit-tested,
+gives sparse matrices Harpy's own shards too, and writes Dask sparse matrices in whole shards (see
+"Second step: sparse matrices").
 
 ## Where CI fails
 
@@ -521,15 +526,23 @@ does; with an integer it does unless the integer is a multiple of a shard's rows
       always fit within shards, also at 96 or 100 MiB. But it adds a third rounding rule, gives tiny
       blocks when the number of chunks per shard has few divisors (wide rows: 3 MB rows give 44 chunks
       per shard), and makes the code harder to follow and maintain. Decided 2026-12-12.
-- [ ] The sparse half of #270, in a separate PR (proposed). Lazy sparse reads never use `"storage"`,
-      and the shards of lazily written sparse matrices depend on their first block (see the comments on
-      #270), which is a separate design question.
+- [x] The sparse half of #270 lands in this PR too, as a second step, after the dense step is
+      implemented and unit-tested. Its own decisions are in "Second step: sparse matrices". Decided
+      2026-12-12.
 
 ## Open
 
 None besides the decisions above. Add questions that come up during implementation here.
 
-## Tasks
+## Tasks: dense matrices (first step)
+
+### Environment
+
+- [x] Bump AnnData in `uv.lock` with `uv lock --upgrade-package anndata`. This gives AnnData 0.13.5 for
+      Python 3.12 and 0.14.0 for Python 3.13 and later, plus scverse-misc 0.1.10 for Python 3.13 and
+      later; nothing else changes. `.venv`, on Python 3.13, was synced with `uv sync --extra dev` and has
+      AnnData 0.14.0. The 10 tests that fail in the Python 3.13 stable CI job, of both problems, now fail
+      locally too, and the locked CI jobs fail them until both problems are fixed. Done 2026-12-13.
 
 ### Code, in [`src/harpy/_storage/_anndata.py`](../../src/harpy/_storage/_anndata.py)
 
@@ -601,9 +614,166 @@ rounded before, to whole chunks also above one shard, stay in this document and 
 
 ### Wrap-up
 
-- [ ] Run the focused tests. They pass locally without the fix, because `.venv` has AnnData 0.13.4,
-      while the read side of the fix applies to every version. The stable CI jobs, or an environment
-      with AnnData ≥ 0.13.5, confirm it against the new default.
-- [ ] Comment on #270: dense part done, sparse part remaining.
-- [ ] Both problems must be fixed before `uv.lock` moves to AnnData ≥ 0.13.5. Otherwise the locked jobs
-      fail too.
+- [ ] Run the focused tests. With AnnData 0.14.0 in `.venv`, the seven tests listed above fail locally
+      until the fix, so they confirm it locally. AnnData 0.13.5, which the Python 3.12 jobs use, is
+      covered by CI only.
+- [ ] Both problems must be fixed for the PR to pass: `uv.lock` moved to AnnData 0.13.5 and 0.14.0 at
+      the start of this PR (see "Environment"), so the locked CI jobs fail until then.
+- [ ] Once these tests pass, move on to the second step.
+
+## Second step: sparse matrices (the sparse half of #270)
+
+Start this step once the first step, for dense matrices, is implemented and its unit tests pass.
+
+### How sparse matrices are written today
+
+Harpy fixes the chunk length of a sparse matrix's `data`, `indices` and `indptr` arrays: 524,288
+entries, at most 4 MiB per chunk
+([`_choose_sparse_stored_chunks`](https://github.com/saeyslab/harpy/blob/51e2e16/src/harpy/_storage/_anndata.py#L735)).
+It passes no shards
+([L925](https://github.com/saeyslab/harpy/blob/51e2e16/src/harpy/_storage/_anndata.py#L925)), so
+AnnData's automatic sharding decides them, differently per input:
+
+- **In memory,** AnnData's `write_cs` creates each array at its full length, and Zarr infers the shards
+  from that length, with AnnData's target of 1 GB. A small matrix gets one shard per array.
+- **From Dask,** AnnData's
+  [`write_dask_sparse`](https://github.com/scverse/anndata/blob/0.14.0/src/anndata/_io/specs/methods.py#L1000)
+  writes the first block, whose length fixes the shards. It then computes the other blocks one at a time
+  and [appends](https://github.com/scverse/anndata/blob/0.14.0/src/anndata/_core/sparse_dataset.py#L503)
+  them. Each append resizes the three arrays and writes from where they ended. When that end falls
+  inside a shard, Zarr reads the shard back and rewrites it.
+
+The comments on #270 describe the same two effects: the first block decides the shards, and appends
+rewrite partial shards.
+
+### Measurements
+
+These were measured with [`scripts/sparse_shard_writes.py`](scripts/sparse_shard_writes.py) (Zarr
+3.4.1, Dask 2026.8.0, AnnData 0.13.4), using a scaled-down layout: chunks of 1,024 entries and shards of
+32 chunks, for a CSR matrix of 445,037 values, which is 13.6 shards of `data`. The counts are for
+`data`:
+
+| How it is written                                            | Shard length                   | Objects | Writes  | Read back | Bytes written   |
+| ------------------------------------------------------------ | ------------------------------ | ------- | ------- | --------- | --------------- |
+| Today, Dask blocks of 0.69 shards                            | 22,528, set by the first block | 20      | 39      | 18        | 2.73 MiB (+76%) |
+| Today, Dask blocks of 1.38 shards                            | 45,056, set by the first block | 10      | 19      | 8         | 2.73 MiB (+76%) |
+| Today, in memory                                             | 444,416: the whole array       | 2       | 2       | 0         | 1.55 MiB        |
+| Fixed shards, AnnData's append, blocks of 0.69 / 1.38 shards | 32,768                         | 14      | 33 / 23 | 13 / 9    | +68% / +31%     |
+| Fixed shards, whole-shard writer (prototype)                 | 32,768                         | 14      | 14      | 0         | 1.55 MiB        |
+| Fixed shards, in memory (AnnData)                            | 32,768                         | 14      | 14      | 0         | 1.55 MiB        |
+| Chunks only, no shards                                       | none                           | 435     | 454     | 19        | 1.57 MiB        |
+
+Today's layout therefore depends on how the matrix was supplied: the same matrix got shards of 22,528,
+45,056 or 444,416 entries. Dask writes also read back most shards and write them two or three times.
+Fixing the shard length makes the layout consistent, but does not remove the rewrites. Writing without
+shards avoids the rewrites, but gives 435 objects instead of 14, which is what #270 is about.
+
+### Plan
+
+1. **Harpy owns the sparse shard length,** as it owns the chunk length. `data`, `indices` and `indptr`
+   get shards of `_STORED_SHARD_BYTES // 8` = 16,777,216 entries, 32 chunks. Dividing by 8, the widest
+   itemsize, keeps every array's shards at most 128 MiB, as for the chunk length. Like the chunk length,
+   the shard length is fixed and not capped at the matrix size, so matrices in memory and from Dask get
+   the same layout. Sparse shards follow `auto_shard_zarr_v3` and are only written to Zarr v3 stores, as
+   for dense matrices.
+2. **In memory: AnnData's writer, with `shards` passed explicitly.** It writes each array whole, so
+   each shard once.
+3. **From Dask: a Harpy writer that writes only whole stored units:** the shard, or the chunk when the
+   store is unsharded, so there is one path for both. In `_write_element_with_layout`, a Dask sparse
+   matrix at a matrix path no longer goes to AnnData's `write_func`:
+
+   ```python
+   def _write_dask_sparse_in_units(parent, key, value, *, chunks, shards):
+       """Write a Dask CSR/CSC matrix so that each stored unit (shard, or chunk when unsharded) is written once."""
+       unit = (shards or chunks)[0]
+       # AnnData creates the group from an empty matrix with the full minor axis, so the attributes and
+       # dtypes are AnnData's own, including the minimal indices dtype when that setting is on.
+       write_elem(parent, key, _empty_like(value), dataset_kwargs={"chunks": chunks, "shards": shards})
+       # Then, for each block along the major axis, in order: compute it (slicing, as AnnData does, so
+       # that blocks split along the minor axis are joined), add its data, indices and indptr (offset by
+       # the values so far) to what is waiting, and write only whole units. Write the remainders at the
+       # end, then set attrs["shape"].
+   ```
+
+   `_empty_like` gives a matrix of the same format and dtype, with zero rows (CSR) or columns (CSC) and
+   `int64` `indptr` and `indices`, the dtypes AnnData's Dask writer converts them to.
+
+   Checked with a prototype, the one in the script, with Zarr 3.4.1 and AnnData 0.13.4 and 0.14.0:
+   - each shard is written once, and none is read back;
+   - AnnData's `read_elem` returns the original values;
+   - with `write_csr_csc_indices_with_min_possible_dtype` on, `indices` is `uint16` for 300 columns,
+     as AnnData itself would write it.
+
+4. **Reads are unchanged.** Sparse read blocks cannot line up with shards, because the number of values
+   per row varies. `_sparse_block_length` already accepts that blocks cut through stored chunks, and
+   that holds for shards too.
+
+### Trade-offs
+
+- **Memory:** besides the block being written, up to one unit of `data` and one of `indices` waits to
+  be written: at most 128 MiB each, the size of the dense write floor.
+- **Speed:** blocks are computed one after another, as in AnnData's writer today. Writing is no slower
+  than today, and no faster.
+- **Encoding:** Harpy writes the values of Dask sparse matrices itself, but AnnData still writes the
+  encoding: the group, its attributes and the dtypes come from AnnData's own writer. Only the attribute
+  `shape` is set at the end, as AnnData's `append` does.
+- **Small matrices** get one mostly empty shard per array: for 500 values, 4,417 bytes on disk instead
+  of 2,869, for the shard indexes.
+- **A possible simplification:** `_prepare_anndata_value` copies every sparse Dask block
+  ([L1015](https://github.com/saeyslab/harpy/blob/51e2e16/src/harpy/_storage/_anndata.py#L1015)) only
+  because AnnData's Dask writer changes the first block's arrays in place. Harpy's writer does not, so
+  the copy can probably go.
+
+### Decisions
+
+- [x] Harpy writes Dask sparse matrices itself, writing only whole shards. Decided 2026-12-12.
+- [x] The same writer handles unsharded stores, with the chunk as its unit, so there is one path.
+      Decided 2026-12-12.
+- [x] The writer follows AnnData's dtypes, including the setting
+      `write_csr_csc_indices_with_min_possible_dtype`, by letting AnnData create the group. Decided
+      2026-12-12.
+
+### Tasks: sparse matrices
+
+#### Code, in [`src/harpy/_storage/_anndata.py`](../../src/harpy/_storage/_anndata.py)
+
+- [ ] Add `_choose_sparse_stored_shards`, the fixed shard length, next to `_choose_sparse_stored_chunks`.
+- [ ] Add `_write_dask_sparse_in_units`.
+- [ ] In `_write_element_with_layout`, pass shards for sparse matrices in memory (Zarr v3 parents, with
+      `auto_shard_zarr_v3` set), and write Dask sparse matrices with `_write_dask_sparse_in_units`,
+      sharded or not.
+- [ ] Check whether `_prepare_anndata_value` still needs `_copy_sparse_block`, and remove it if not.
+
+#### Tests
+
+- [ ] Matrices in memory and from Dask, CSR and CSC, get the same chunks and shards whatever their first
+      block, extending `test_sparse_matrices_get_the_fixed_chunk_length_whatever_their_first_block`.
+- [ ] Each shard is written once and none is read back, for blocks smaller and larger than a shard
+      (counting store).
+- [ ] Values, attributes and dtypes equal those of an AnnData-written reference, with
+      `write_csr_csc_indices_with_min_possible_dtype` off and on.
+- [ ] Zarr v2, and `auto_shard_zarr_v3=False`: no shards, and each chunk written once.
+- [ ] Edge cases: no values at all, a first block without values, a single block, and blocks split
+      along the minor axis.
+- [ ] Inputs stay unchanged (the writer contract), also after `_copy_sparse_block` is removed.
+
+#### Documentation
+
+The same rule as for the first step applies: the final documentation describes only the behaviour
+after the change.
+
+- [ ] The comment block at `_STORED_CHUNK_BYTES` and the docstring of `_choose_sparse_stored_chunks`:
+      the shard length, and why the lengths are fixed. The current reason, that AnnData calls the write
+      callback a second time with the first block, no longer applies once Harpy writes Dask sparse
+      matrices itself.
+- [ ] The sparse paragraphs of the docstrings of `_write_element_with_layout` and
+      `_write_anndata_element`.
+- [ ] The docstring of `_sparse_block_length`: blocks cut through shards as through chunks, and each
+      shard a block touches costs one index read.
+- [ ] [`docs/development/storage.md`](../../docs/development/storage.md): the stored layout of sparse
+      matrices, and the public writer docstrings that state it.
+
+#### Wrap-up
+
+- [ ] Run the focused tests.
+- [ ] Reference #270 in the PR as closed by it.
