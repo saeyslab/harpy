@@ -71,9 +71,9 @@ def test_percentile_docstring_example():
     # Pass 0: all values, by their top digit.
     (counts,) = dask.compute(_count(array, 0, None, exclude_zeros=True))
     assert {digit: int(count) for digit, count in enumerate(counts) if count} == {0x0001: 3, 0x0004: 4, 0x0009: 2}
-    # Pass 1: the values with top digit 0x0004, by their bottom digit.
-    (counts,) = dask.compute(_count(array, 1, np.array([0x0004], dtype=np.uint64), exclude_zeros=True))
-    assert {digit: int(count) for digit, count in enumerate(counts) if count} == {
+    # Pass 1: the values with top digit 0x0004, by their bottom digit; sparse counts, for the one bucket (slot 0).
+    ((digits, counts),) = dask.compute(_count(array, 1, np.array([0x0004], dtype=np.uint64), exclude_zeros=True))
+    assert {int(digit): int(count) for digit, count in zip(digits, counts, strict=True)} == {
         0x0001: 1,
         0x0002: 1,
         0x0005: 1,
@@ -92,6 +92,24 @@ def test_percentile_equals_numpy_for_every_dtype(dtype):
     found = _percentile([da.from_array(values, chunks=(16, 20))], _Q)
 
     np.testing.assert_array_equal(found[0], np.percentile(_kept(values), _Q))
+
+
+@pytest.mark.parametrize("dtype", ["uint16", "float32", "float64"])
+def test_percentile_equals_numpy_on_many_values(dtype):
+    # 200,000 values, negative and positive for floats, with zeros and NaN, in irregular chunks; 601 percentiles:
+    # every quarter percent, and 200 drawn at random.
+    rng = np.random.default_rng(1)
+    if np.dtype(dtype).kind == "f":
+        values = (rng.gamma(2.0, 400.0, size=(400, 500)) * rng.choice([-1, 1], size=(400, 500))).astype(dtype)
+        values[rng.random(values.shape) < 0.01] = np.nan
+    else:
+        values = rng.integers(0, 60_000, size=(400, 500), endpoint=True).astype(dtype)
+    values[rng.random(values.shape) < 0.05] = 0
+    q = np.concatenate([np.linspace(0, 100, 401), rng.uniform(0, 100, 200)])
+
+    found = _percentile([da.from_array(values, chunks=((150, 250), (128, 128, 128, 116)))], q)
+
+    np.testing.assert_array_equal(found[0], np.percentile(_kept(values), q))
 
 
 @pytest.mark.parametrize("dtype", ["int64", "uint64"])

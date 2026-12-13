@@ -205,17 +205,22 @@ def _percentile(
         computed = dask.compute(*(counts for _, _, counts in jobs))
         for (index, prefixes, _), counts in zip(jobs, computed, strict=True):
             digit_bits = _digit_bits(arrays[index].dtype)
-            counts = np.asarray(counts).reshape(-1, 1 << digit_bits)
-            if pass_index == 0:
+            if prefixes is None:
+                # The first pass: dense counts, one per top digit.
+                counts = np.asarray(counts)
                 counts_of_values[index] = int(counts.sum())
                 ranks = {rank for pair in _ranks_needed(q, counts_of_values[index]) for rank in pair}
-                statistics[index] = {rank: (0, rank) for rank in ranks}
+                statistics[index] = {
+                    rank: _narrow(0, rank, np.arange(len(counts)), counts, digit_bits) for rank in ranks
+                }
+                continue
+            # A later pass: sparse counts, the sorted indexes slot * 2**digit_bits + digit, with their counts.
+            indexes, counts = counts
             for rank, (prefix, rank_in_bucket) in statistics[index].items():
-                slot = 0 if prefixes is None else int(np.searchsorted(prefixes, np.uint64(prefix)))
-                cumulative = np.cumsum(counts[slot])
-                digit = int(np.searchsorted(cumulative, rank_in_bucket, side="right"))
-                before = int(cumulative[digit - 1]) if digit else 0
-                statistics[index][rank] = ((prefix << digit_bits) | digit, rank_in_bucket - before)
+                slot = int(np.searchsorted(prefixes, np.uint64(prefix)))
+                start, stop = np.searchsorted(indexes, [slot << digit_bits, (slot + 1) << digit_bits])
+                digits = indexes[start:stop] - (slot << digit_bits)
+                statistics[index][rank] = _narrow(prefix, rank_in_bucket, digits, counts[start:stop], digit_bits)
 
     for index, array in enumerate(arrays):
         n = counts_of_values[index]
@@ -266,6 +271,17 @@ def _interpolation_points(quantile: float, n: int) -> tuple[int, int, float]:
         return n - 1, n - 1, virtual + 1
     previous = math.floor(virtual)
     return previous, previous + 1, virtual - previous
+
+
+def _narrow(prefix: int, rank: int, digits: np.ndarray, counts: np.ndarray, digit_bits: int) -> tuple[int, int]:
+    """Find the digit that holds ``rank`` within a bucket; return the longer prefix and the rank inside it.
+
+    ``digits`` are the digits that occur in the bucket, in increasing order, and ``counts`` their counts.
+    """
+    cumulative = np.cumsum(counts)
+    position = int(np.searchsorted(cumulative, rank, side="right"))
+    before = int(cumulative[position - 1]) if position else 0
+    return (prefix << digit_bits) | int(digits[position]), rank - before
 
 
 def _ranks_needed(q: np.ndarray, n: int) -> list[tuple[int, int]]:
@@ -324,33 +340,35 @@ def _from_key(key: int, dtype: np.dtype) -> np.generic:
 
 
 def _count(array: da.Array, pass_index: int, prefixes: np.ndarray | None, *, exclude_zeros: bool):
-    """The counts of one pass over ``array``, as a delayed NumPy array.
+    """The counts of one pass over ``array``, delayed.
 
     Each block is counted on its own, and the counts are summed in a tree, so that no block is raveled,
-    rechunked or compressed. In the first pass, ``prefixes`` is ``None`` and all kept values are counted by
-    their top digit. In a later pass, the kept values whose higher digits equal one of the ``prefixes``
-    are counted by their next digit, one row of counters per prefix.
+    rechunked or compressed.
+
+    - In the first pass, ``prefixes`` is ``None``: all kept values are counted by their top digit, in a
+      dense array with one counter per digit.
+    - In a later pass, only the kept values whose higher digits equal one of the ``prefixes`` are counted,
+      by their next digit. These counts are sparse, a pair of arrays: the sorted indexes
+      ``slot * 2**digit_bits + digit`` that occur, with ``slot`` the position of the prefix in ``prefixes``,
+      and their counts. Dense counts would take a row of counters per prefix, two per percentile, while
+      the values left in the buckets are few.
     """
     digit_bits = _digit_bits(array.dtype)
     shift = 8 * array.dtype.itemsize - digit_bits * (pass_index + 1)
-    length = (1 if prefixes is None else len(prefixes)) << digit_bits
     blocks = array.to_delayed(optimize_graph=False).ravel().tolist()
     if not blocks:
-        return np.zeros(length, dtype=np.int64)
+        empty = np.zeros(0, dtype=np.int64)
+        return np.zeros(1 << digit_bits, dtype=np.int64) if prefixes is None else (empty, empty)
     parts = [
         dask.delayed(_count_block, pure=True)(
-            block,
-            exclude_zeros=exclude_zeros,
-            digit_bits=digit_bits,
-            shift=shift,
-            prefixes=prefixes,
-            length=length,
+            block, exclude_zeros=exclude_zeros, digit_bits=digit_bits, shift=shift, prefixes=prefixes
         )
         for block in blocks
     ]
+    merge = _sum_counts if prefixes is None else _merge_sparse_counts
     while len(parts) > 1:
         parts = [
-            dask.delayed(_sum_counts, pure=True)(*parts[start : start + _SPLIT_EVERY])
+            dask.delayed(merge, pure=True)(*parts[start : start + _SPLIT_EVERY])
             for start in range(0, len(parts), _SPLIT_EVERY)
         ]
     return parts[0]
@@ -363,8 +381,7 @@ def _count_block(
     digit_bits: int,
     shift: int,
     prefixes: np.ndarray | None,
-    length: int,
-) -> np.ndarray:
+) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
     values = np.asarray(block).ravel()
     keep = ~np.isnan(values) if values.dtype.kind == "f" else None
     if exclude_zeros:
@@ -372,14 +389,26 @@ def _count_block(
     if keep is not None:
         values = values[keep]
     keys = _keys(values)
-    digits = ((keys >> shift) & ((1 << digit_bits) - 1)).astype(np.intp)
+    digits = ((keys >> shift) & ((1 << digit_bits) - 1)).astype(np.int64)
     if prefixes is None:
-        return np.bincount(digits, minlength=length)
+        return np.bincount(digits, minlength=1 << digit_bits)
     high = (keys >> (shift + digit_bits)).astype(np.uint64)
     slots = np.minimum(np.searchsorted(prefixes, high), len(prefixes) - 1)
     match = prefixes[slots] == high
-    return np.bincount((slots[match] << digit_bits) + digits[match], minlength=length)
+    return np.unique((slots[match].astype(np.int64) << digit_bits) + digits[match], return_counts=True)
 
 
 def _sum_counts(*counts: np.ndarray) -> np.ndarray:
     return np.sum(counts, axis=0)
+
+
+def _merge_sparse_counts(*counts: tuple[np.ndarray, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+    """Sum sparse counts: sorted indexes, each with its count."""
+    indexes = np.concatenate([index for index, _ in counts])
+    totals = np.concatenate([total for _, total in counts]).astype(np.int64)
+    if not indexes.size:
+        return indexes.astype(np.int64), totals
+    order = np.argsort(indexes, kind="stable")
+    indexes, totals = indexes[order], totals[order]
+    starts = np.flatnonzero(np.concatenate(([True], indexes[1:] != indexes[:-1])))
+    return indexes[starts], np.add.reduceat(totals, starts)
