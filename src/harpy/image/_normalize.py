@@ -156,28 +156,3 @@ def _normalize(arr: da.Array, p_min: float, p_max: float, eps: float = 1e-20, dt
     arr = (arr - mi) / (ma - mi + eps)
 
     return da.clip(arr, 0, 1)
-
-
-def _nonzero_nonnan_percentile(
-    array: da.Array, q: float, internal_method: str = "tdigest", dtype=np.float32
-) -> da.Array:
-    """Computes the percentile of a dask array excluding all zeros and nans."""
-    array = array.ravel()
-    non_zero_non_nan_mask = (array != 0) & (~da.isnan(array))
-
-    array = da.compress(non_zero_non_nan_mask, array)
-
-    result = da.percentile(array, q=q, internal_method=internal_method).astype(dtype)
-    # Dask returns a 0-D array for scalar q in newer versions and a length-1
-    # array in older versions; support both without indexing errors.
-    if result.ndim == 0:
-        return result
-    return result[0]
-
-
-def _nonzero_nonnan_percentile_axis_0(arr: da.Array, q: float, internal_method: str = "tdigest", dtype=np.float32):
-    results_percentile = []
-    for i in range(arr.shape[0]):
-        arr_percentile = _nonzero_nonnan_percentile(arr[i], q=q, internal_method=internal_method, dtype=dtype)
-        results_percentile.append(arr_percentile)
-    return da.stack(results_percentile, axis=0)

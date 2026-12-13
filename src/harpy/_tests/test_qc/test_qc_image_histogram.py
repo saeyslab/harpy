@@ -4,6 +4,7 @@ import dask.array as da
 import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
+import pytest
 from spatialdata import SpatialData
 from spatialdata.models import Image2DModel
 
@@ -120,10 +121,66 @@ def test_image_histogram_percentile_guides_are_independent_of_other_percentiles(
 
     p80_with_p100 = axes[0].lines[0].get_xdata()[0]
     p80_with_p95 = axes[1].lines[0].get_xdata()[0]
-    expected_p80 = da.percentile(image.ravel(), q=80, internal_method="tdigest").compute()
+    # q as a list: numpy then computes in float64, as the guide lines; a scalar q on float32 values gives float32.
+    expected_p80 = np.percentile(image.compute().ravel(), [80])[0]
 
-    np.testing.assert_allclose(p80_with_p100, expected_p80)
-    np.testing.assert_allclose(p80_with_p95, expected_p80)
+    assert p80_with_p100 == expected_p80
+    assert p80_with_p95 == expected_p80
+
+
+def _image_sdata(values: np.ndarray) -> SpatialData:
+    return SpatialData(
+        images={"image": Image2DModel.parse(values, dims=("c", "y", "x"), c_coords=["marker"], chunks=(1, 8, 8))}
+    )
+
+
+def _guide_lines(ax) -> list[float]:
+    return [line.get_xdata()[0] for line in ax.lines]
+
+
+def test_image_histogram_guide_lines_follow_exclude_zeros_and_always_skip_nan():
+    matplotlib.use("Agg")
+    rng = np.random.default_rng(0)
+    values = rng.lognormal(mean=3, sigma=1, size=(1, 20, 20)).astype(np.float32)
+    values[0, :5] = 0
+    values[0, 5:7] = np.nan
+    sdata = _image_sdata(values)
+    without_nan = values[~np.isnan(values)]
+
+    fig, axes = plt.subplots(1, 2, figsize=(8, 4))
+    for ax, exclude_zeros in zip(axes, (False, True), strict=True):
+        image_histogram(
+            sdata,
+            image_name="image",
+            channel="marker",
+            bins=10,
+            ax=ax,
+            percentile_lines=[10, 50],
+            exclude_zeros=exclude_zeros,
+            exclude_nan=False,
+        )
+
+    assert _guide_lines(axes[0]) == list(np.percentile(without_nan, [10, 50]))
+    assert _guide_lines(axes[1]) == list(np.percentile(without_nan[without_nan != 0], [10, 50]))
+    plt.close(fig)
+
+
+def test_image_histogram_draws_no_guide_lines_for_a_channel_without_values():
+    matplotlib.use("Agg")
+    sdata = _image_sdata(np.zeros((1, 16, 16), dtype=np.float32))
+
+    fig, ax = plt.subplots()
+    image_histogram(sdata, image_name="image", channel="marker", bins=10, range=(0, 1), ax=ax, percentile_lines=[50])
+
+    assert len(ax.lines) == 0
+    plt.close(fig)
+
+
+def test_image_histogram_no_longer_takes_percentile_internal_method():
+    sdata = _image_sdata(np.ones((1, 8, 8), dtype=np.float32))
+
+    with pytest.raises(TypeError, match="percentile_internal_method"):
+        image_histogram(sdata, image_name="image", channel="marker", bins=10, percentile_internal_method="tdigest")
 
 
 def test_image_histogram_multiple_channels(sdata_blobs, tmp_path):
