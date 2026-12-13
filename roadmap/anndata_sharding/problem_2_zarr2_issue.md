@@ -157,18 +157,26 @@ The error needs all of the following:
 
 ## Tasks
 
-- [ ] Fix the reference write in `_write_layout_test_tables` in
+- [x] Fix the reference write in `_write_layout_test_tables` in
       [`src/harpy/_tests/test_storage/test_anndata.py`](../../src/harpy/_tests/test_storage/test_anndata.py):
-      write the Zarr v2 reference under `ad.settings.override(auto_shard_zarr_v3=False)`.
-- [ ] In `_write_element_with_layout` in
+      write the Zarr v2 reference under `ad.settings.override(auto_shard_zarr_v3=False)`. Done
+      2026-12-13: the override is `auto_shard_zarr_v3=zarr_format == 3 and ad.settings.auto_shard_zarr_v3`,
+      off for Zarr v2 and unchanged for Zarr v3.
+- [x] In `_write_element_with_layout` in
       [`src/harpy/_storage/_anndata.py`](../../src/harpy/_storage/_anndata.py), for Zarr v2 parents, give
       dense Dask arrays without `chunks` or `shards` the `chunks` of their Dask blocks and `shards=None`.
-- [ ] Two new tests, each writing into a Zarr v2 store: a Dask array in `uns`, and a backed `zarr.Array`
-      outside the matrix paths. Both keep their values, and their chunks equal the Dask blocks.
+      Done 2026-12-13.
+- [x] Two new tests, each writing into a Zarr v2 store: a Dask array in `uns`, and a backed `zarr.Array`
+      outside the matrix paths. Both keep their values, and their chunks equal the Dask blocks. Done
+      2026-12-13, as the two cases of
+      `test_dense_dask_arrays_outside_matrix_paths_are_written_to_zarr_v2_in_dask_blocks`.
 - [ ] Option B, if decided: open an issue on scverse/anndata with a minimal reproduction, a Zarr v2
       group and `write_elem` of a Dask array with regular blocks.
-- [ ] Run the three tests listed above. `uv.lock` was bumped to AnnData 0.14.0 for Python 3.13 at the
+- [x] Run the three tests listed above. `uv.lock` was bumped to AnnData 0.14.0 for Python 3.13 at the
       start of this PR (see "Environment" in [`problem_1_shard.md`](problem_1_shard.md)), and `.venv`
-      has it. The tests therefore fail locally until the fix, so they confirm it locally.
+      has it. The tests therefore fail locally until the fix, so they confirm it locally. Done
+      2026-12-13: they pass with AnnData 0.14.0, the first one renamed to
+      `test_writer_stores_dense_matrices_in_row_only_chunks_and_shards` by problem 1, and so do the two
+      new tests.
 - [ ] Both problems must be fixed for the PR to pass: since the bump, the locked Python 3.13 CI job fails
       these tests too.
