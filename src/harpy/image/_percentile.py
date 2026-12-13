@@ -214,7 +214,13 @@ def _percentile(
                     rank: _narrow(0, rank, np.arange(len(counts)), counts, digit_bits) for rank in ranks
                 }
                 continue
-            # A later pass: sparse counts, the sorted indexes slot * 2**digit_bits + digit, with their counts.
+            # A later pass, only for types wider than 16 bits. Each rank needed now lies in a bucket: the values
+            # whose higher digits equal its prefix. The pass counted all buckets of this array together, by their
+            # next digit, under one index, slot * 2**digit_bits + digit, where slot is the position of the
+            # bucket's prefix in prefixes. The counts are sparse, the sorted indexes that occur with their counts,
+            # as the buckets hold few values while dense counts would take 2**digit_bits counters per bucket.
+            # For each rank: take the entries of its own bucket, a contiguous range since the indexes are sorted,
+            # turn them back into digits, and narrow the rank down to the digit that holds it.
             indexes, counts = counts
             for rank, (prefix, rank_in_bucket) in statistics[index].items():
                 slot = int(np.searchsorted(prefixes, np.uint64(prefix)))
