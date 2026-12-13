@@ -14,6 +14,10 @@ last commit of the PR that fixes the problem. Links to Harpy code are permalinks
 this was written). Links in the tasks are relative paths without line numbers, because the code moves
 while it changes.
 
+An independent review on 2026-12-13 checked the claims, the design and the task lists against the
+code, AnnData's sources and experiments. Its findings are incorporated: corrections in place, new tasks
+and tests, and decisions dated 2026-12-13.
+
 ## Summary
 
 Since AnnData 0.13.5, `read_elem_lazy(elem, chunks=None)` builds Dask blocks of the **shard** shape for
@@ -88,8 +92,10 @@ if chunks is None:
 Up to 0.13.4, `chunks=None` meant `elem.chunks`, which is the inner chunk shape of a sharded array. The
 change came with [scverse/anndata#2680](https://github.com/scverse/anndata/pull/2680), "bring back
 auto-sharding for dask" (merged 2026-10-09). That PR was backported to 0.13.x in
-[#2701](https://github.com/scverse/anndata/pull/2701) and released in 0.13.5. Dask's own `da.from_zarr`
-already defaulted to shards in 2026.8.
+[#2701](https://github.com/scverse/anndata/pull/2701) and released in 0.13.5. Dask's `da.from_zarr`
+does not follow it: in 2026.8, without `chunks`, it still uses `z.chunks`, the inner chunks. An array with
+chunks of (3, 4) and shards of (6, 4) gives 3-row blocks from `da.from_zarr`, and 6-row blocks from
+`read_elem_lazy(chunks=None)` under AnnData 0.14.0.
 
 Harpy relies on the old default in three places:
 
@@ -109,7 +115,7 @@ Harpy relies on the old default in three places:
 
 - **It keeps the original intent.** `"storage"` was added in #264 as "pass `chunks=None`, so AnnData
   keeps the stored layout": it opts out of Harpy's row-only blocks and returns the store's native
-  layout. AnnData and Dask now both read that native layout by shard.
+  layout. AnnData now reads that native layout by shard. (Dask's `da.from_zarr` does not; see Cause.)
 - **A shard is the unit Zarr writes and stores as one object.** The inner chunk is only the smallest
   unit that Zarr reads and decompresses. A lazy block that is one shard can be written back into the
   same layout without rechunking. This matters for the regional writer, whose output keeps the blocks
@@ -215,9 +221,12 @@ two write blocks. The last column gives the blocks of the shard rule where they 
   smaller than a shard. At 32 or 64 MiB, whole fractions of a shard, the writer only merges them, up
   to the accepted floor of one shard per write block (see Trade-offs). At 96 or 100 MiB, it also cuts
   them (see "Alignment comes from the rule, not from the default").
-- **Stores written by other tools are rarely affected.** Their shards are mostly larger than
-  `array.chunk-size` (see Trade-offs), so the rule does not apply. Writing such a store with Harpy
-  changes its layout and rechunks in any case.
+- **Large arrays in stores written by other tools are rarely affected; small ones are.** The shards
+  of large arrays are mostly larger than `array.chunk-size` (see Trade-offs), so the rule does not
+  apply. Small arrays get small automatic shards, and then it does. For example, a 30-row array that
+  AnnData wrote with chunks of (7, 3) gets shards of (21, 9), so a 30-row target gives 21-row blocks
+  instead of 28 (`test_auto_dense_chunks_read_row_bands_aligned_with_stored_chunks`, see Tasks).
+  Writing such a store with Harpy changes its layout and rechunks in any case.
 
 The `sharded` case in `test_dense_lazy_chunks_cover_other_dimensions_empty_columns_strings_and_shards`
 gives the same blocks under both rules: a target of 7 rows, with chunks of 3 rows and shards of 6 rows,
@@ -242,17 +251,98 @@ def _stored_blocks(element: zarr.Array) -> tuple[int, ...]:
   if dense_chunks == "auto":
       ...  # bytes_per_row, and the early return for arrays without columns, as today
       requested_rows = _chunk_size_target() // bytes_per_row
-      if element.shards is not None and requested_rows >= element.shards[0]:
+      # A shard Harpy capped at the array can be longer than the array (1,048 rows for 1,000).
+      if element.shards is not None and requested_rows >= min(element.shards[0], n_rows):
           unit_rows = int(element.shards[0])
   else:
       requested_rows = dense_chunks  # integers: whole inner chunks
   rows = max(requested_rows // unit_rows, 1) * unit_rows
   ```
 
+  The comparison uses `min(element.shards[0], n_rows)`. Without it, an array shorter than its capped
+  shard, with a target between its rows and the shard's rows, would be split into whole chunks instead
+  of being read as one block.
+
 - `_decode_anndata_element` passes `_stored_blocks(element)` for string arrays instead of `None`.
-- `_block_length` is unchanged: values in memory have no stored layout, so `"storage"` behaves like
-  `"auto"` there
-  ([L643](https://github.com/saeyslab/harpy/blob/51e2e16/src/harpy/_storage/_anndata.py#L643)).
+- `_block_length` applies the same shard rule
+  ([`_block_length`](https://github.com/saeyslab/harpy/blob/51e2e16/src/harpy/_storage/_anndata.py#L577)).
+  It sizes the blocks of values without a stored layout: dense values in memory that the regional writer
+  wraps in Dask, and new regional entries
+  ([`_write_by_region.py#L389`](https://github.com/saeyslab/harpy/blob/51e2e16/src/harpy/table/io/_write_by_region.py#L389),
+  [`#L393`](https://github.com/saeyslab/harpy/blob/51e2e16/src/harpy/table/io/_write_by_region.py#L393)).
+  Today, for `"auto"` and `"storage"`, it returns the rows that fit in `array.chunk-size`, unrounded:
+  16,777 rows for 8,000-byte rows. Harpy's shards for those rows are 16,768 rows, so the writer would
+  split every block, and each write block would take pieces of two computed blocks. Instead,
+  `_block_length` rounds those rows the way `_dense_lazy_chunks` does, against the layout the value will
+  be written in: down to whole shards when at least one fits, otherwise down to whole chunks. That
+  layout follows from the destination's shape and dtype (`_choose_dense_stored_chunks` and
+  `_choose_dense_stored_shards`). For a new entry, the shape has the table's rows. Blocks of whole
+  shards are also whole chunks, so they fit unsharded destinations too. Integers stay exact, as today.
+
+  Two clarifications:
+
+  - **Which values this concerns.** Only dense values without a stored layout that are still split
+    into Dask blocks: in-memory values the regional writer wraps through `_lazy_matrix`, and new
+    regional entries. An in-memory matrix that is written as it is, such as a NumPy array passed to
+    `write_table`, is not split into blocks; Zarr writes whole shards from it directly. Matrices already
+    in a store go through `_dense_lazy_chunks`.
+  - **Each size keeps its role.** `_block_length` does not replace the 4 MiB chunk with the shard. Three
+    sizes are involved:
+
+    | Size                  | What it is                                               | Value                                   | Role in `_block_length`                                                                                                                          |
+    | --------------------- | -------------------------------------------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+    | `array.chunk-size`    | Dask's setting for how much memory one block should hold | 128 MiB by default; users can change it | The target: how many rows a block aims for (16,777 for 8,000-byte rows). Unchanged.                                                              |
+    | `_STORED_SHARD_BYTES` | Harpy's shard size on disk                               | 128 MiB, fixed                          | What the rows are rounded down to when the target holds at least one shard (16,768 rows)                                                         |
+    | `_STORED_CHUNK_BYTES` | Harpy's stored chunk size on disk                        | 4 MiB, fixed                            | What the rows are rounded down to below one shard; also the building block of the shard (32 chunks, 32 × 524 = 16,768 rows) and the unit on disk |
+
+    The first two are both 128 MiB but are different things: Dask's setting, which users can change,
+    and Harpy's fixed constant. They are equal only because the shard size was chosen to match Dask's
+    default.
+
+    `_STORED_CHUNK_BYTES` matters well beyond `_block_length` below one shard. After the change it has
+    four roles:
+
+    1. **On disk, for every matrix Harpy writes, always.** It sets the inner chunks: row-only 4 MiB
+       chunks for dense matrices (`_choose_dense_stored_chunks`), and the chunk length of `data`,
+       `indices` and `indptr` for sparse ones (`_choose_sparse_stored_chunks`). The chunk is the unit
+       Zarr compresses and decompresses, so reading a few rows costs one 4 MiB chunk, not a 128 MiB
+       shard. That is the main reason to keep it small.
+    2. **It shapes the shard.** A shard is a whole number of chunks: dense shards are
+       `_STORED_SHARD_BYTES // chunk bytes` chunks, sparse shards the chunk length ×
+       `_STORED_SHARD_BYTES // _STORED_CHUNK_BYTES`. That is why a shard has 16,768 rows, not 16,777.
+    3. **The unit for rounding when no shard applies:** `"auto"` below one shard, on reads and in
+       `_block_length`; integer `dense_chunks` on reads, at any size; and stores without shards (Zarr
+       v2, `auto_shard_zarr_v3=False`, or matrices Harpy wrote before this change), where `"auto"` and
+       integers round to whole chunks and `"storage"` gives one block per chunk.
+    4. **The writer's unit when the destination has no shards.** The writer aligns write blocks to
+       `(shards or chunks)[0]`, so for Zarr v2 or with sharding off, to the chunk.
+
+    On reads, Harpy rounds to the array's own stored chunk, `element.chunks[0]`, not to the constant.
+    That is 4 MiB only for matrices Harpy wrote; a store written by another tool has its own chunk size.
+    The constant itself is used when writing, and in `_block_length`, which computes the destination
+    layout from Harpy's constants. The shard does not replace the chunk; it adds a larger unit on top of
+    it, for writes, for files, and for `"auto"` blocks from one shard up.
+
+    Today `_block_length` rounds to nothing; 4 MiB only comes in when the writer aligns. After the
+    change, it rounds against the destination layout. For 8,000-byte rows:
+
+    | `array.chunk-size`     | Rows that fit | Today  | After                                |
+    | ---------------------- | ------------- | ------ | ------------------------------------ |
+    | 128 MiB (default)      | 16,777        | 16,777 | 16,768: one shard                    |
+    | 200 MiB                | 26,214        | 26,214 | 16,768: one shard                    |
+    | 64 MiB                 | 8,388         | 8,388  | 8,384: 16 whole chunks, half a shard |
+    | integer `dense_chunks` | the integer   | exact  | exact, unchanged                     |
+
+    The 9 rows between 16,777 and 16,768 come from rounding each chunk down to whole rows. 8,000 bytes
+    do not divide 4 MiB, so each 524-row chunk leaves 2,304 bytes unused, 73,728 bytes over 32 chunks:
+    9.2 rows. Today's writer, which aligns to whole chunks, splits the 16,777-row blocks in the same way.
+    The misalignment is not new; the rounding removes it for any row size.
+
+- `_prepare_anndata_value` gives backed Zarr arrays explicit blocks
+  ([L1014](https://github.com/saeyslab/harpy/blob/51e2e16/src/harpy/_storage/_anndata.py#L1014)).
+  It wraps them in `da.from_zarr(value)`, which gives blocks of one inner chunk (see Cause), so the
+  writer has to merge 32 or more read tasks into each shard. Numeric arrays get
+  `_dense_lazy_chunks(value, dense_chunks="auto")`, and other arrays `_stored_blocks(value)`.
 
 Checked with Zarr 3.4.1: `.shards` is `None` for Zarr v2 arrays and for unsharded Zarr v3 arrays.
 
@@ -278,6 +368,7 @@ this replaces `shards=None`
 ([L919](https://github.com/saeyslab/harpy/blob/51e2e16/src/harpy/_storage/_anndata.py#L919)):
 
 ```python
+# Needs `import anndata as ad` in _anndata.py, for ad.settings.
 chunks = _choose_dense_stored_chunks(value.shape, value.dtype.itemsize)
 shards = (
     _choose_dense_stored_shards(chunks, value.shape, value.dtype.itemsize)
@@ -295,8 +386,9 @@ dataset_kwargs = {**dataset_kwargs, "chunks": chunks, "shards": shards}
   already works for any number of rows. Given the shard rows, each shard lies in exactly one write block
   and is written once. This solves the first point under "Related limits" in #270. Its parameter and
   docstring should name the unit generically: the shard, or the chunk when unsharded.
-- Because `chunks` is passed explicitly, AnnData's own automatic sharding of Dask arrays is skipped on
-  every AnnData version. Problem 2 is not involved: it only occurs when neither `chunks` nor `shards` is
+- Because the `shards` key is always passed, `None` when unsharded, AnnData's own automatic sharding is
+  skipped on every AnnData version. Passing only `chunks` would not be enough: AnnData 0.13.5 still adds
+  automatic shards then. Problem 2 is not involved: it only occurs when neither `chunks` nor `shards` is
   given.
 - Checked with Zarr 3.4.1: Zarr accepts a shard longer than the array, and reads and writes it
   correctly.
@@ -376,13 +468,14 @@ flowchart TD
     mode -- "'storage'" --> stored["One block per shard,<br/>or per chunk if not sharded"]
     shards --> lazy["read_elem_lazy(element, chunks=(rows, -1)):<br/>Dask blocks of that many rows, all columns.<br/>Nothing is read from disk yet"]
     chunks --> lazy
-    stored --> lazy
+    stored --> lazy_stored["read_elem_lazy(element, chunks=stored shape):<br/>one block per shard or chunk, which may split<br/>columns in stores written by other tools"]
+    lazy_stored --> written
     lazy --> written{"Written back<br/>by Harpy?"}
     written -- no --> compute(["Each task reads and<br/>computes one block"])
     written -- yes --> whole{"_rechunk_to_write_blocks:<br/>blocks of whole shards?"}
     whole -- yes --> as_is["Written as they are"]
     whole -- "no: smaller, and a whole<br/>fraction of a shard" --> merge["Merged up to one shard"]
-    whole -- "no: otherwise" --> split["Split and merged into whole shards:<br/>a write block takes pieces<br/>of two read blocks"]
+    whole -- "no: otherwise" --> split["Split and merged into whole shards:<br/>a write block takes pieces<br/>of two or more read blocks"]
     as_is --> disk[("On disk: 4 MiB chunks in 128 MiB shards,<br/>from Harpy's constants, whatever the read")]
     merge --> disk
     split --> disk
@@ -413,15 +506,15 @@ wrote, read and written back: float32 with 2,000 columns, so 8,000 bytes per row
 (4 MiB) and shards of 16,768 rows (128 MiB). For `"auto"`, the requested rows are Dask's
 `array.chunk-size` divided by the bytes per row; for an integer, they are the integer itself.
 
-| Read with                                            | Requested rows          | Read blocks                                  | What the writer does                            |
-| ---------------------------------------------------- | ----------------------- | -------------------------------------------- | ----------------------------------------------- |
-| `"auto"`, `array.chunk-size` = 128 MiB (the default) | 16,777                  | 16,768 rows: one whole shard                 | nothing: they are already whole shards          |
-| `"auto"`, `array.chunk-size` = 200 MiB               | 26,214 (1.56 shards)    | 16,768 rows: rounded down to one whole shard | nothing                                         |
-| `"auto"`, `array.chunk-size` = 64 MiB                | 8,388 (below one shard) | 8,384 rows: rounded down to 16 whole chunks  | merges two blocks into one shard                |
-| `"storage"`                                          | none                    | 16,768 rows: one shard                       | nothing                                         |
-| `dense_chunks=33_536`                                | 33,536 (two shards)     | 33,536 rows: 64 whole chunks, as requested   | nothing                                         |
-| `dense_chunks=30_000`                                | 30,000 (1.79 shards)    | 29,868 rows: rounded down to 57 whole chunks | splits and merges them into blocks of one shard |
-| `dense_chunks=5_000`                                 | 5,000                   | 4,716 rows: rounded down to 9 whole chunks   | merges blocks up to one shard                   |
+| Read with                                            | Requested rows          | Read blocks                                  | What the writer does                                                                                                                   |
+| ---------------------------------------------------- | ----------------------- | -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `"auto"`, `array.chunk-size` = 128 MiB (the default) | 16,777                  | 16,768 rows: one whole shard                 | nothing: they are already whole shards                                                                                                 |
+| `"auto"`, `array.chunk-size` = 200 MiB               | 26,214 (1.56 shards)    | 16,768 rows: rounded down to one whole shard | nothing                                                                                                                                |
+| `"auto"`, `array.chunk-size` = 64 MiB                | 8,388 (below one shard) | 8,384 rows: rounded down to 16 whole chunks  | merges two blocks into one shard                                                                                                       |
+| `"storage"`                                          | none                    | 16,768 rows: one shard                       | nothing                                                                                                                                |
+| `dense_chunks=33_536`                                | 33,536 (two shards)     | 33,536 rows: 64 whole chunks, as requested   | nothing                                                                                                                                |
+| `dense_chunks=30_000`                                | 30,000 (1.79 shards)    | 29,868 rows: rounded down to 57 whole chunks | splits and merges them into blocks of one shard                                                                                        |
+| `dense_chunks=5_000`                                 | 5,000                   | 4,716 rows: rounded down to 9 whole chunks   | splits and merges them into blocks of one shard: up to 5 read blocks per write block, because 9 chunks do not divide the 32 of a shard |
 
 The two `"auto"` rows that need no rechunk get there differently. At 128 MiB, Dask's default, the
 target is exactly one shard, because the shard size was chosen to match it. At 200 MiB, the shard rule shrinks the block to one shard, 128 MiB, smaller than
@@ -434,7 +527,11 @@ The other cases follow the same rules:
 
 - Dask arrays that the caller supplies keep their own blocks, and the writer rechunks them to whole
   shards in the same way.
-- Values in memory are not rechunked; Zarr writes whole shards from them directly.
+- Values in memory that are written as they are, are not rechunked; Zarr writes whole shards from them
+  directly. Values in memory that the regional writer wraps in Dask, and new regional entries, get
+  blocks from `_block_length`, which applies the same shard rule (see Reads).
+- Backed Zarr arrays that `_prepare_anndata_value` wraps in Dask get blocks from `_dense_lazy_chunks`
+  (see Reads), not from `da.from_zarr`'s default of one inner chunk per block.
 - Zarr v2 stores, or `auto_shard_zarr_v3=False`, have no shards. The writer then aligns to whole 4 MiB
   chunks, as it does today.
 - A store written by another tool is rewritten in Harpy's layout, so the writer aligns to Harpy's
@@ -442,7 +539,9 @@ The other cases follow the same rules:
 
 What ends up on disk is the same in every case: whole shards. The `"auto"` shard rule and the integer
 rule only decide whether the writer has to rechunk on the way. With `"auto"` above one shard it never
-does; with an integer it does unless the integer is a multiple of a shard's rows.
+does, for reads of Harpy's matrices and for the values `_block_length` sizes alike; with an integer it
+does unless the integer is a multiple of a shard's rows. Caller-supplied Dask arrays keep their blocks,
+so whether they need a rechunk depends on the caller.
 
 ## Trade-offs
 
@@ -479,7 +578,7 @@ does; with an integer it does unless the integer is a multiple of a shard's rows
   | 1.56 shards                   | yes             | 26, ten shards twice | 10               | 2.55 MiB (+33%)      | 0                       |
   | 1.56 shards                   | no              | 26                   | 1 to 2           | about 2 MiB          | 624 to 848 of 4,096     |
   | 0.97 shard, every shard split | yes             | 32                   | 16               | about 2.5 MiB (+30%) | 0                       |
-  | 0.97 shard, every shard split | no              | 32                   | 3                | about 2 MiB          | 1,016 to 1,080 of 4,096 |
+  | 0.97 shard, every shard split | no              | 32                   | 2 to 3           | about 2 MiB          | 1,016 to 1,080 of 4,096 |
 
   The ranges come from several runs; the rows lost without a lock vary between runs and machines.
 
@@ -529,10 +628,21 @@ does; with an integer it does unless the integer is a multiple of a shard's rows
 - [x] The sparse half of #270 lands in this PR too, as a second step, after the dense step is
       implemented and unit-tested. Its own decisions are in "Second step: sparse matrices". Decided
       2026-12-12.
+- [x] `_block_length` applies the shard rule to dense values without a stored layout: in-memory values
+      the regional writer wraps in Dask, and new regional entries. It rounds against the layout the
+      value will be written in; integers stay exact (see Reads). Decided 2026-12-13.
+- [x] Arrays of a single chunk are sharded too, with one chunk per shard. The shard index costs a few
+      hundred bytes, and one rule is easier to follow than an exception. Decided 2026-12-13.
 
 ## Open
 
-None besides the decisions above. Add questions that come up during implementation here.
+- Decide problem 2 (option A, keep Zarr v2 writes, or option C, drop them; see
+  [`problem_2_zarr2_issue.md`](problem_2_zarr2_issue.md)) before writing this plan's Zarr v2 tests.
+  With C, the Zarr v2 branches and tests of this plan go away.
+- Measure the peak memory of an in-memory dense write with 128 MiB shards. Zarr may hold several shard
+  buffers at once under its async concurrency; this was not measured.
+
+Add questions that come up during implementation here.
 
 ## Tasks: dense matrices (first step)
 
@@ -548,19 +658,46 @@ None besides the decisions above. Add questions that come up during implementati
 
 - [ ] Add `_stored_blocks`, and use it in `_dense_lazy_chunks` for `"storage"` and in
       `_decode_anndata_element` for string arrays.
-- [ ] In `_dense_lazy_chunks`, round `"auto"` to whole shards when its target holds at least one shard.
+- [ ] In `_dense_lazy_chunks`, round `"auto"` to whole shards when its target holds at least one shard,
+      comparing with `min(element.shards[0], n_rows)`.
 - [ ] Add `_STORED_SHARD_BYTES` and `_choose_dense_stored_shards`.
-- [ ] In `_write_element_with_layout`, pass shards for Zarr v3 parents when `auto_shard_zarr_v3` is set,
-      and rechunk Dask inputs to whole shards.
+- [ ] In `_block_length`, round dense `"auto"` and `"storage"` rows to whole shards of the destination
+      layout when at least one fits, otherwise to whole chunks; integers stay exact.
+- [ ] In `_prepare_anndata_value`, give backed Zarr arrays explicit blocks: `_dense_lazy_chunks(value,
+dense_chunks="auto")` for numeric arrays, `_stored_blocks(value)` for the others.
+- [ ] Add `import anndata as ad`. In `_write_element_with_layout`, pass shards for Zarr v3 parents when
+      `ad.settings.auto_shard_zarr_v3` is set, and rechunk Dask inputs to whole shards.
 - [ ] Rename the parameter of `_rechunk_to_write_blocks`, and update its docstring and the docstrings
       of `_write_element_with_layout` and `_write_anndata_element`.
 
 ### Tests
 
+Tests that lower `_STORED_CHUNK_BYTES` must lower `_STORED_SHARD_BYTES` as well. Otherwise every small
+test array is a single shard capped at its rows: tests of several shards, such as the counting-store
+test, then pass without exercising more than one shard.
+
 - [ ] Rework the seven failing tests:
   - pass explicit `shards` in their inputs, rather than relying on AnnData's default automatic sharding;
   - expect shard blocks for `"storage"`;
   - add unsharded inputs, which keep chunk blocks.
+- [ ] Rework the tests the plan breaks besides those seven. The review found them by applying the dense
+      step to the code temporarily and running the read and regional-writer test modules:
+  - [`test_auto_dense_chunks_read_row_bands_aligned_with_stored_chunks`](../../src/harpy/_tests/test_table/test_io/test_read.py),
+    the case `((7, 3), 30, 28)`. AnnData auto-shards that input to (21, 9), so the shard rule gives
+    21-row blocks instead of 28. Pass explicit `shards`, or none, and expect accordingly.
+  - [`test_automatic_sharding_applies_to_sparse_matrices_only`](../../src/harpy/_tests/test_storage/test_anndata.py),
+    both cases. It asserts that dense matrices have no shards, and they now have Harpy's shards. Its
+    name and docstring change with it.
+  - [`test_misaligned_dask_inputs_write_each_stored_chunk_once`](../../src/harpy/_tests/test_storage/test_anndata.py):
+    it counts writes per chunk object, and a shard is one object. Count per shard, and lower
+    `_STORED_SHARD_BYTES` so that the array spans several shards.
+  - [`test_dense_chunks_default_to_whole_rows_and_storage_keeps_disk_chunks`](../../src/harpy/_tests/test_table/test_io/test_read.py)
+    passes only because AnnData's automatic shards happen to equal its (1, 2) chunks. Give its input
+    explicit `shards`, like the seven.
+
+  The write modules (`test_write`, `test_updates`, `test_write_table_updates`, `test_add_table_updates`,
+  `test_lazy_reads`, `test_write_raw`) passed with the dense step applied: 297 tests.
+
 - [ ] String arrays, sharded and unsharded.
 - [ ] `"auto"` on a sharded array:
   - a target below one shard rounds to inner chunks;
@@ -575,10 +712,17 @@ None besides the decisions above. Add questions that come up during implementati
       large arrays, small arrays, a row larger than the shard target, and empty axes.
 - [ ] Writer:
   - shards on Zarr v3;
-  - no shards on Zarr v2, or with `auto_shard_zarr_v3=False`;
+  - no shards on Zarr v2, or with `auto_shard_zarr_v3=False` (the Zarr v2 cases depend on the decision
+    on problem 2, see Open);
   - values unchanged, in the `test_writer_stores_dense_matrices_in_row_only_chunks` family.
 - [ ] Write blocks of whole shards, and each shard written once, extending the counting-store test.
 - [ ] Default `"auto"` blocks equal the shards of a matrix written by Harpy.
+- [ ] `_block_length`: dense `"auto"` blocks of an in-memory value, and of a new regional entry, are
+      whole shards of the destination layout, so the writer returns them unchanged; integers stay exact.
+- [ ] `_dense_lazy_chunks` with an array shorter than its capped shard and a target between the array's
+      rows and the shard's: one block for the whole array.
+- [ ] A backed Zarr array passed to the writer is read in blocks from `_dense_lazy_chunks`, not one
+      inner chunk per block.
 - [ ] Dask's default `array.chunk-size` equals `_STORED_SHARD_BYTES`. Read the default from
       `dask.config.defaults`, not from the current configuration, which tests and users change. The
       assertion message names both values and what to revisit: the comment at `_STORED_SHARD_BYTES`.
@@ -593,9 +737,11 @@ rounded before, to whole chunks also above one shard, stay in this document and 
       block), with `_STORED_SHARD_BYTES` next to it. It says why 128 MiB, that equality with Dask's
       default `array.chunk-size` is a convenience that the shard rule does not depend on, and that a
       test checks it.
-- [ ] [`docs/development/storage.md`](../../docs/development/storage.md): the stored layout of dense
-      matrices (the "without shards for now" paragraph), the regional writer (`"storage"`), and the lazy
-      read contract.
+- [ ] [`docs/development/storage.md`](../../docs/development/storage.md): the glossary at its start
+      (add "shard", and update "write block", which today speaks of stored chunks), the stored layout of
+      dense matrices (the "without shards for now" paragraph), the regional writer (`"storage"`), and
+      the lazy read contract.
+- [ ] The docstring of `_block_length`: the shard rule for values without a stored layout.
 - [ ] The docstring of `_dense_lazy_chunks` and the `dense_chunks` docstrings of `read_table`,
       `add_table_components_by_region` and `write_table_components_by_region`: `"storage"` gives one
       block per shard, sized by whoever wrote the store; `"auto"` rounds to whole shards when at least
@@ -614,8 +760,8 @@ rounded before, to whole chunks also above one shard, stay in this document and 
 
 ### Wrap-up
 
-- [ ] Run the focused tests. With AnnData 0.14.0 in `.venv`, the seven tests listed above fail locally
-      until the fix, so they confirm it locally. AnnData 0.13.5, which the Python 3.12 jobs use, is
+- [ ] Run the focused tests: the seven, the reworked ones and the new ones. With AnnData 0.14.0 in
+      `.venv`, the seven tests listed above fail locally until the fix, so they confirm it locally. AnnData 0.13.5, which the Python 3.12 jobs use, is
       covered by CI only.
 - [ ] Both problems must be fixed for the PR to pass: `uv.lock` moved to AnnData 0.13.5 and 0.14.0 at
       the start of this PR (see "Environment"), so the locked CI jobs fail until then.
@@ -653,15 +799,15 @@ These were measured with [`scripts/sparse_shard_writes.py`](scripts/sparse_shard
 32 chunks, for a CSR matrix of 445,037 values, which is 13.6 shards of `data`. The counts are for
 `data`:
 
-| How it is written                                            | Shard length                   | Objects | Writes  | Read back | Bytes written   |
-| ------------------------------------------------------------ | ------------------------------ | ------- | ------- | --------- | --------------- |
-| Today, Dask blocks of 0.69 shards                            | 22,528, set by the first block | 20      | 39      | 18        | 2.73 MiB (+76%) |
-| Today, Dask blocks of 1.38 shards                            | 45,056, set by the first block | 10      | 19      | 8         | 2.73 MiB (+76%) |
-| Today, in memory                                             | 444,416: the whole array       | 2       | 2       | 0         | 1.55 MiB        |
-| Fixed shards, AnnData's append, blocks of 0.69 / 1.38 shards | 32,768                         | 14      | 33 / 23 | 13 / 9    | +68% / +31%     |
-| Fixed shards, whole-shard writer (prototype)                 | 32,768                         | 14      | 14      | 0         | 1.55 MiB        |
-| Fixed shards, in memory (AnnData)                            | 32,768                         | 14      | 14      | 0         | 1.55 MiB        |
-| Chunks only, no shards                                       | none                           | 435     | 454     | 19        | 1.57 MiB        |
+| How it is written                                            | Shard length                                                   | Objects | Writes  | Read back | Bytes written   |
+| ------------------------------------------------------------ | -------------------------------------------------------------- | ------- | ------- | --------- | --------------- |
+| Today, Dask blocks of 0.69 shards                            | 22,528, set by the first block                                 | 20      | 39      | 18        | 2.73 MiB (+76%) |
+| Today, Dask blocks of 1.38 shards                            | 45,056, set by the first block                                 | 10      | 19      | 8         | 2.73 MiB (+76%) |
+| Today, in memory                                             | 444,416, set by the full length: just under its 445,037 values | 2       | 2       | 0         | 1.55 MiB        |
+| Fixed shards, AnnData's append, blocks of 0.69 / 1.38 shards | 32,768                                                         | 14      | 33 / 23 | 13 / 9    | +68% / +31%     |
+| Fixed shards, whole-shard writer (prototype)                 | 32,768                                                         | 14      | 14      | 0         | 1.55 MiB        |
+| Fixed shards, in memory (AnnData)                            | 32,768                                                         | 14      | 14      | 0         | 1.55 MiB        |
+| Chunks only, no shards                                       | none                                                           | 435     | 454     | 19        | 1.57 MiB        |
 
 Today's layout therefore depends on how the matrix was supplied: the same matrix got shards of 22,528,
 45,056 or 444,416 entries. Dask writes also read back most shards and write them two or three times.
@@ -671,11 +817,15 @@ shards avoids the rewrites, but gives 435 objects instead of 14, which is what #
 ### Plan
 
 1. **Harpy owns the sparse shard length,** as it owns the chunk length. `data`, `indices` and `indptr`
-   get shards of `_STORED_SHARD_BYTES // 8` = 16,777,216 entries, 32 chunks. Dividing by 8, the widest
-   itemsize, keeps every array's shards at most 128 MiB, as for the chunk length. Like the chunk length,
-   the shard length is fixed and not capped at the matrix size, so matrices in memory and from Dask get
-   the same layout. Sparse shards follow `auto_shard_zarr_v3` and are only written to Zarr v3 stores, as
-   for dense matrices.
+   get shards of k chunks, with k = `max(_STORED_SHARD_BYTES // _STORED_CHUNK_BYTES, 1)`: the chunk
+   length (524,288 entries) × 32 = 16,777,216 entries, at most 128 MiB per array for 8-byte types. This is
+   the "k chunks" #270 proposes. It must be a multiple of the chunk length, which Zarr requires of shards.
+   `_STORED_SHARD_BYTES // 8` would only be one with the real constants: tests that lower
+   `_STORED_CHUNK_BYTES` to 96 or 100 bytes get chunks of 12 entries, and Zarr 3.4.1 then raises
+   `ValueError: Chunk edge length 16777216 ... is not divisible by the shard's inner chunk size 12`.
+   Like the chunk length, the shard length is fixed and not capped at the matrix size, so matrices in
+   memory and from Dask get the same layout. Sparse shards follow `auto_shard_zarr_v3` and are only
+   written to Zarr v3 stores, as for dense matrices.
 2. **In memory: AnnData's writer, with `shards` passed explicitly.** It writes each array whole, so
    each shard once.
 3. **From Dask: a Harpy writer that writes only whole stored units:** the shard, or the chunk when the
@@ -683,12 +833,13 @@ shards avoids the rewrites, but gives 435 objects instead of 14, which is what #
    matrix at a matrix path no longer goes to AnnData's `write_func`:
 
    ```python
-   def _write_dask_sparse_in_units(parent, key, value, *, chunks, shards):
+   def _write_dask_sparse_in_units(parent, key, value, *, dataset_kwargs, chunks, shards):
        """Write a Dask CSR/CSC matrix so that each stored unit (shard, or chunk when unsharded) is written once."""
        unit = (shards or chunks)[0]
        # AnnData creates the group from an empty matrix with the full minor axis, so the attributes and
-       # dtypes are AnnData's own, including the minimal indices dtype when that setting is on.
-       write_elem(parent, key, _empty_like(value), dataset_kwargs={"chunks": chunks, "shards": shards})
+       # dtypes are AnnData's own, including the minimal indices dtype when that setting is on. The
+       # incoming dataset_kwargs (e.g. a compressor) are kept, not replaced.
+       write_elem(parent, key, _empty_like(value), dataset_kwargs={**dataset_kwargs, "chunks": chunks, "shards": shards})
        # Then, for each block along the major axis, in order: compute it (slicing, as AnnData does, so
        # that blocks split along the minor axis are joined), add its data, indices and indptr (offset by
        # the values so far) to what is waiting, and write only whole units. Write the remainders at the
@@ -704,14 +855,23 @@ shards avoids the rewrites, but gives 435 objects instead of 14, which is what #
    - with `write_csr_csc_indices_with_min_possible_dtype` on, `indices` is `uint16` for 300 columns,
      as AnnData itself would write it.
 
+   The review checked a version of the prototype inside a `write_dispatched` callback, with AnnData
+   0.14.0. Values, group attributes and dtypes equalled AnnData's reference for CSR, CSC, blocks split
+   along the minor axis, no values, zero rows, float32, and the minimal-indices-dtype setting off and on
+   (`uint8` indices). Writing the matrix itself instead of calling `write_func` loses nothing: around
+   the callback, AnnData's outer writer only adds `_add_to_column_order` and `_warn_unindexed_child`,
+   which do nothing for these elements.
+
 4. **Reads are unchanged.** Sparse read blocks cannot line up with shards, because the number of values
    per row varies. `_sparse_block_length` already accepts that blocks cut through stored chunks, and
    that holds for shards too.
 
 ### Trade-offs
 
-- **Memory:** besides the block being written, up to one unit of `data` and one of `indices` waits to
-  be written: at most 128 MiB each, the size of the dense write floor.
+- **Memory:** the peak is roughly twice the block being written plus about three units. What waits to
+  be written is less than one unit each of `data`, `indices` and `indptr`, at most 128 MiB each. On top
+  of that come temporary copies: joining the waiting values with a new block, and the `int64` casts,
+  copy the block's arrays.
 - **Speed:** blocks are computed one after another, as in AnnData's writer today. Writing is no slower
   than today, and no faster.
 - **Encoding:** Harpy writes the values of Dask sparse matrices itself, but AnnData still writes the
@@ -719,10 +879,12 @@ shards avoids the rewrites, but gives 435 objects instead of 14, which is what #
   `shape` is set at the end, as AnnData's `append` does.
 - **Small matrices** get one mostly empty shard per array: for 500 values, 4,417 bytes on disk instead
   of 2,869, for the shard indexes.
-- **A possible simplification:** `_prepare_anndata_value` copies every sparse Dask block
-  ([L1015](https://github.com/saeyslab/harpy/blob/51e2e16/src/harpy/_storage/_anndata.py#L1015)) only
-  because AnnData's Dask writer changes the first block's arrays in place. Harpy's writer does not, so
-  the copy can probably go.
+- **The block copy stays:** `_prepare_anndata_value` copies every sparse Dask block
+  ([L1015](https://github.com/saeyslab/harpy/blob/51e2e16/src/harpy/_storage/_anndata.py#L1015))
+  because AnnData's Dask writer changes the first block's arrays in place. Harpy's writer does not, but
+  Dask sparse values outside the matrix paths, for example in `uns`, still go through AnnData's writer,
+  and `deepcopy(uns)` does not copy Dask blocks. So the copy must stay for those values. Keeping it for
+  all values is simplest; skipping it for matrix paths only saves a copy per block.
 
 ### Decisions
 
@@ -737,12 +899,13 @@ shards avoids the rewrites, but gives 435 objects instead of 14, which is what #
 
 #### Code, in [`src/harpy/_storage/_anndata.py`](../../src/harpy/_storage/_anndata.py)
 
-- [ ] Add `_choose_sparse_stored_shards`, the fixed shard length, next to `_choose_sparse_stored_chunks`.
-- [ ] Add `_write_dask_sparse_in_units`.
+- [ ] Add `_choose_sparse_stored_shards` next to `_choose_sparse_stored_chunks`: the chunk length × `max(_STORED_SHARD_BYTES // _STORED_CHUNK_BYTES, 1)`.
+- [ ] Add `_write_dask_sparse_in_units`, merging the incoming `dataset_kwargs`.
 - [ ] In `_write_element_with_layout`, pass shards for sparse matrices in memory (Zarr v3 parents, with
       `auto_shard_zarr_v3` set), and write Dask sparse matrices with `_write_dask_sparse_in_units`,
       sharded or not.
-- [ ] Check whether `_prepare_anndata_value` still needs `_copy_sparse_block`, and remove it if not.
+- [ ] Keep `_copy_sparse_block` in `_prepare_anndata_value`, at least for Dask sparse values outside the
+      matrix paths, which still go through AnnData's writer.
 
 #### Tests
 
@@ -753,9 +916,13 @@ shards avoids the rewrites, but gives 435 objects instead of 14, which is what #
 - [ ] Values, attributes and dtypes equal those of an AnnData-written reference, with
       `write_csr_csc_indices_with_min_possible_dtype` off and on.
 - [ ] Zarr v2, and `auto_shard_zarr_v3=False`: no shards, and each chunk written once.
-- [ ] Edge cases: no values at all, a first block without values, a single block, and blocks split
-      along the minor axis.
-- [ ] Inputs stay unchanged (the writer contract), also after `_copy_sparse_block` is removed.
+- [ ] Edge cases: no values at all, zero rows (CSR) or columns (CSC), a first block without values, a
+      single block, and blocks split along the minor axis.
+- [ ] Incoming `dataset_kwargs`, such as a compressor, reach the arrays.
+- [ ] Inputs stay unchanged (the writer contract), including a Dask sparse matrix in `uns`, which still
+      goes through AnnData's writer.
+- [ ] As for the dense step, tests that lower `_STORED_CHUNK_BYTES` lower `_STORED_SHARD_BYTES` too, so
+      that matrices span several shards.
 
 #### Documentation
 
@@ -772,6 +939,10 @@ after the change.
       shard a block touches costs one index read.
 - [ ] [`docs/development/storage.md`](../../docs/development/storage.md): the stored layout of sparse
       matrices, and the public writer docstrings that state it.
+- [ ] The comment before writing `X` in
+      [`src/harpy/table/_aggregation_writer.py`](../../src/harpy/table/_aggregation_writer.py), which says
+      that AnnData's sparse writer computes and appends one row chunk at a time. After this step, Harpy's
+      writer streams the blocks and writes whole shards.
 
 #### Wrap-up
 
