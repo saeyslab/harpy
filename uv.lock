@@ -3430,22 +3430,24 @@ wheels = [
 
 [[package]]
 name = "mudata"
-version = "0.4.1"
+version = "0.4.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anndata", version = "0.13.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
     { name = "anndata", version = "0.14.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
     { name = "h5py" },
+    { name = "legacy-api-wrap" },
     { name = "numpy" },
+    { name = "packaging" },
     { name = "pandas" },
     { name = "scipy" },
     { name = "scverse-misc", version = "0.1.7", source = { registry = "https://pypi.org/simple" }, extra = ["settings"], marker = "python_full_version < '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
     { name = "scverse-misc", version = "0.1.10", source = { registry = "https://pypi.org/simple" }, extra = ["settings"], marker = "python_full_version >= '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
     { name = "session-info2" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/d7/c7/2fcfe0908f94844e03a232b90a4fc44249642e787e3bf34d0fdf0a5e498f/mudata-0.4.1.tar.gz", hash = "sha256:41dba7f83b7caf66e070292c4a7429aecdc841c6e7931558175d6c2528ce7f3c", size = 472993, upload-time = "2026-08-17T11:40:30.453Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/52/f5/051ee3e2d234336b44a4324f88df25c56e8112722e0c3e1f9dacaa585783/mudata-0.4.2.tar.gz", hash = "sha256:4ad1d6f358425fb746ee701f8fd7d24febda4f672cc81304913159339980ded5", size = 56320, upload-time = "2026-12-04T18:42:37.854Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ec/d0/13860e6c8a06bb3fccc87e38966ed8ae98535aa44613b5fba0329ead0327/mudata-0.4.1-py3-none-any.whl", hash = "sha256:adcaeecec06aec0d7576f5f18ea474b530d661759d775dbed67fcb91fb3c4c41", size = 43919, upload-time = "2026-08-17T11:40:28.672Z" },
+    { url = "https://files.pythonhosted.org/packages/8f/78/84ae36d012e38bddf2de9406866debc1da616bf3acdfaa64ea30ec879b32/mudata-0.4.2-py3-none-any.whl", hash = "sha256:d28fa86fc1e9cad4a87fc700702a5ffd71f66388e5bc115e9eda10709e5e267b", size = 51131, upload-time = "2026-12-04T18:42:36.82Z" },
 ]
 
 [[package]]
