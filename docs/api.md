@@ -125,6 +125,7 @@ Operations on image and labels elements.
     im.tiling_correction
     im.enhance_contrast
     im.normalize
+    im.percentile
     im.min_max_filtering
     im.gaussian_filtering
     im.transcript_density
