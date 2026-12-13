@@ -636,9 +636,9 @@ so whether they need a rechunk depends on the caller.
 
 ## Open
 
-- Decide problem 2 (option A, keep Zarr v2 writes, or option C, drop them; see
-  [`problem_2_zarr2_issue.md`](problem_2_zarr2_issue.md)) before writing this plan's Zarr v2 tests.
-  With C, the Zarr v2 branches and tests of this plan go away.
+- ~~Decide problem 2 before writing this plan's Zarr v2 tests.~~ Resolved 2026-12-13: option A, Harpy
+  keeps writing Zarr v2 stores (see [`problem_2_zarr2_issue.md`](problem_2_zarr2_issue.md)). This
+  plan's Zarr v2 branches and tests stay.
 - Measure the peak memory of an in-memory dense write with 128 MiB shards. Zarr may hold several shard
   buffers at once under its async concurrency; this was not measured.
 
@@ -712,8 +712,8 @@ test, then pass without exercising more than one shard.
       large arrays, small arrays, a row larger than the shard target, and empty axes.
 - [ ] Writer:
   - shards on Zarr v3;
-  - no shards on Zarr v2, or with `auto_shard_zarr_v3=False` (the Zarr v2 cases depend on the decision
-    on problem 2, see Open);
+  - no shards on Zarr v2, or with `auto_shard_zarr_v3=False` (Harpy keeps writing Zarr v2, option A
+    of problem 2);
   - values unchanged, in the `test_writer_stores_dense_matrices_in_row_only_chunks` family.
 - [ ] Write blocks of whole shards, and each shard written once, extending the counting-store test.
 - [ ] Default `"auto"` blocks equal the shards of a matrix written by Harpy.
