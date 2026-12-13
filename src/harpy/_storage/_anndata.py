@@ -15,6 +15,7 @@ from numbers import Integral
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
+import anndata as ad
 import dask
 import dask.array as da
 import numpy as np
@@ -66,13 +67,23 @@ _DenseChunks = Literal["auto", "storage"] | int
 # keeps the cost of a partial read the same whatever the table size. Zarr grows
 # its chunks mainly to limit the number of files for very large arrays; for
 # tables up to tens of GiB both give similar file counts, and sharding is the
-# better answer beyond that. For now it applies to sparse matrices only: dense
-# matrices are written without shards (https://github.com/saeyslab/harpy/issues/270).
+# better answer beyond that: dense matrices are grouped into shards of
+# _STORED_SHARD_BYTES, and sparse matrices into AnnData's automatic shards.
 #
 # The docstrings of the public table writers (write_table and the functions
 # that refer to it) and docs/development/storage.md state this value as 4 MiB;
 # update them if it changes.
 _STORED_CHUNK_BYTES = 4 * 1024 * 1024
+# _STORED_SHARD_BYTES sets the shards of the dense matrices Harpy writes to Zarr
+# v3 stores while AnnData's auto_shard_zarr_v3 setting is on, its default: as
+# many whole stored chunks as fit in this many bytes. A shard is the unit Zarr
+# writes and stores as one object, so it bounds both the memory of a write block
+# and the number of files. Like _STORED_CHUNK_BYTES, it is fixed, so that the
+# layout does not depend on the Dask settings of whoever wrote the store. It
+# equals Dask's default array.chunk-size, so that default "auto" blocks are
+# exactly one shard; that is a convenience the rounding does not depend on, and
+# a test checks that the two still agree.
+_STORED_SHARD_BYTES = 128 * 1024 * 1024
 
 
 # AnnData >= 0.13 keeps X in memory as layers[None], while on disk and in component paths it is X.
@@ -801,6 +812,53 @@ def _choose_dense_stored_chunks(shape: tuple[int, ...], itemsize: int) -> tuple[
     return (max(rows_per_chunk, 1), *(max(size, 1) for size in other_axes))
 
 
+def _choose_dense_stored_shards(chunks: tuple[int, ...], shape: tuple[int, ...], itemsize: int) -> tuple[int, ...]:
+    """Choose the shard shape for a dense array about to be written, from its stored chunks.
+
+    The result is passed to Zarr as ``shards`` when the array is created. A
+    shard groups whole stored (inner) chunks into one object on disk; Zarr
+    requires its shape to be a whole number of chunks along every axis.
+
+    The shard shape is derived from the chunk shape:
+
+    - along the first axis, as many whole chunks as fit in
+      ``_STORED_SHARD_BYTES``, at least one, but no more than the array's
+      rows need;
+    - along all other axes, the chunk's size, so that a shard spans them
+      whole, as the chunks do.
+
+    For example, a float32 array with 2,000 columns, so 8,000 bytes per row:
+
+    - given: stored (inner) chunks of 524 rows × 2,000 columns, 4,192,000
+      bytes, about 4 MiB (from ``_choose_dense_stored_chunks``);
+    - derived: ``_STORED_SHARD_BYTES`` (128 MiB, 134,217,728 bytes) holds
+      134,217,728 // 4,192,000 = 32 chunks, so a shard is 32 × 524 = 16,768
+      rows × 2,000 columns, about 128 MiB;
+    - derived, for an array of only 1,500 rows: its rows need
+      ⌈1,500 / 524⌉ = 3 chunks, so its shard is capped at 3 × 524 = 1,572
+      rows × 2,000 columns.
+
+    The cap at the rows the array needs keeps the declared shard shape
+    matching the array; Zarr stores only the chunks that exist, so it barely
+    changes the file. Zarr accepts a shard longer than the array, as when the
+    rows need a last, partial chunk.
+
+    Parameters
+    ----------
+    chunks
+        The stored chunk shape, from ``_choose_dense_stored_chunks``.
+    shape, itemsize
+        The array's shape and the itemsize of its dtype.
+    """
+    chunk_rows = chunks[0]
+    chunk_bytes = itemsize * chunk_rows * prod(shape[1:])
+    # Rows without values: one chunk per shard, as for the chunks themselves.
+    chunks_per_shard = max(_STORED_SHARD_BYTES // chunk_bytes, 1) if chunk_bytes else 1
+    # Not more chunks than the array's rows need, rounded up to a whole chunk.
+    chunks_per_shard = min(chunks_per_shard, max(-(-shape[0] // chunk_rows), 1))
+    return (chunks_per_shard * chunk_rows, *chunks[1:])
+
+
 def _choose_sparse_stored_chunks() -> tuple[int]:
     """Choose the stored chunk shape for the arrays of a sparse matrix about to be written.
 
@@ -823,41 +881,41 @@ def _choose_sparse_stored_chunks() -> tuple[int]:
     return (max(_STORED_CHUNK_BYTES // 8, 1),)
 
 
-def _rechunk_to_write_blocks(value: da.Array, *, chosen_chunk_rows: int) -> da.Array:
-    """Rechunk a dense Dask array into write blocks, so that each stored chunk is written once.
+def _rechunk_to_write_blocks(value: da.Array, *, unit_rows: int) -> da.Array:
+    """Rechunk a dense Dask array into write blocks, so that each write unit is written once.
 
     Terms used below, as in ``docs/development/storage.md``:
 
-    - *stored chunks*: the chunks of the Zarr array about to be written, of
-      ``chosen_chunk_rows`` rows each;
+    - *write units*: what Zarr writes as one object in the array about to be
+      written: its shards, or its stored chunks when it has no shards, of
+      ``unit_rows`` rows each;
     - *input blocks*: the blocks of ``value``, whose layout comes from the caller;
     - *write blocks*: the blocks returned here, each written to Zarr in one step.
 
     AnnData writes Dask arrays with ``dask.array.store``, which holds one lock
     for the whole array and writes one write block at a time. Zarr writes
-    whole stored chunks: a write block that covers only part of a stored chunk
-    makes Zarr read, merge and rewrite that chunk, once for every write block
-    that shares it. Each write block returned here spans all axes after the
-    first and a whole number of stored chunks, so each stored chunk lies in
-    exactly one write block and is written once, without being read back.
+    whole units: a write block that covers only part of a unit makes Zarr
+    read, merge and rewrite that unit, once for every write block that shares
+    it. Each write block returned here spans all axes after the first and a
+    whole number of units, so each unit lies in exactly one write block and is
+    written once, without being read back.
 
-    The number of stored chunks per write block is the largest input block's
-    bytes divided by a stored chunk's bytes, rounded down and at least one.
-    Only the boundaries move: write blocks keep about the memory of the input
-    blocks, and Zarr compresses the stored chunks of a write block in
-    parallel.
+    The number of units per write block is the largest input block's bytes
+    divided by a unit's bytes, rounded down and at least one. Only the
+    boundaries move: write blocks keep about the memory of the input blocks,
+    but hold at least one unit. Zarr compresses the stored chunks of a write
+    block in parallel.
 
     Parameters
     ----------
     value
         The dense Dask array about to be written; its blocks are the input
         blocks.
-    chosen_chunk_rows
-        Rows per stored chunk, along the first axis, of the Zarr array about
-        to be created. ``_choose_dense_stored_chunks`` computes it from
-        ``_STORED_CHUNK_BYTES``: as many whole rows as fit in that many bytes;
-        its docstring gives the exact rule. It is not read from disk: the
-        array does not exist yet.
+    unit_rows
+        Rows per write unit, along the first axis, of the Zarr array about to
+        be created: its shard rows (``_choose_dense_stored_shards``), or its
+        stored chunk rows (``_choose_dense_stored_chunks``) when it has no
+        shards. It is not read from disk: the array does not exist yet.
 
     Returns
     -------
@@ -869,12 +927,12 @@ def _rechunk_to_write_blocks(value: da.Array, *, chosen_chunk_rows: int) -> da.A
         # No values are written, so there is nothing to align.
         return value
     bytes_per_row = value.dtype.itemsize * prod(value.shape[1:])
-    stored_chunk_bytes = chosen_chunk_rows * bytes_per_row
+    unit_bytes = unit_rows * bytes_per_row
     largest_input_block_bytes = value.dtype.itemsize * prod(max(sizes) for sizes in value.chunks)
-    # Stored chunks per write block: as many as fit in the largest input block, at least one.
-    stored_chunks_per_write_block = max(largest_input_block_bytes // stored_chunk_bytes, 1)
+    # Units per write block: as many as fit in the largest input block, at least one.
+    units_per_write_block = max(largest_input_block_bytes // unit_bytes, 1)
     # Never more rows than the array has.
-    rows_per_write_block = min(stored_chunks_per_write_block * chosen_chunk_rows, value.shape[0])
+    rows_per_write_block = min(units_per_write_block * unit_rows, value.shape[0])
     # Dask's rechunk returns the array itself when its chunks already match,
     # so an input already in these write blocks is not rechunked.
     return value.rechunk({0: rows_per_write_block, **dict.fromkeys(range(1, value.ndim), -1)})
@@ -898,23 +956,40 @@ def _write_element_with_layout(
     not identify matrices, because numeric ``obs`` columns and arrays in
     ``uns`` are also encoded as ``array``, and so are lists in ``uns``.
 
-    For a dense matrix, it takes three steps:
+    For a dense matrix, it takes four steps:
 
     1. ``_choose_dense_stored_chunks`` chooses the stored chunk shape from
        ``_STORED_CHUNK_BYTES``: whole rows along the first axis, all other axes
        whole;
-    2. for a Dask value, ``_rechunk_to_write_blocks`` rechunks it into write
-       blocks of whole stored chunks, using the chosen rows per stored chunk;
-    3. the chosen shape goes to Zarr as ``chunks`` in ``dataset_kwargs``, with
-       ``shards=None`` for now (https://github.com/saeyslab/harpy/issues/270),
-       and ``write_func`` writes the value.
+    2. in a Zarr v3 store, while AnnData's ``auto_shard_zarr_v3`` setting is
+       on (its default), ``_choose_dense_stored_shards`` chooses the shard
+       shape from ``_STORED_SHARD_BYTES``: whole stored chunks. Otherwise the
+       matrix gets no shards;
+    3. for a Dask value, ``_rechunk_to_write_blocks`` rechunks it into write
+       blocks of whole write units: shards, or stored chunks without shards.
+       A NumPy value with shards is written one shard at a time:
+       ``write_func`` writes an empty slice, which creates the array and its
+       encoding but no values, and Harpy then writes the values, one shard at
+       a time. Written whole, it would make Zarr encode up to its
+       ``async.concurrency`` shards at once;
+    4. the chosen shapes go to Zarr as ``chunks`` and ``shards`` (``None``
+       without shards) in ``dataset_kwargs``, and ``write_func`` writes the
+       value. Passing ``shards`` also keeps AnnData's own automatic sharding
+       out.
+
+    In a Zarr v2 store, a dense Dask array outside the matrix paths, written
+    without ``chunks`` or ``shards``, gets one Zarr chunk per Dask block and
+    ``shards=None``. AnnData 0.14, which dropped Zarr v2 writing, would give it
+    shards, which Zarr v2 cannot store.
 
     For a sparse matrix, ``_choose_sparse_stored_chunks`` chooses one chunk
     length for its ``data``, ``indices`` and ``indptr`` arrays, which goes to
-    Zarr as ``chunks`` in the same way. There is nothing to rechunk: AnnData
-    writes a Dask sparse matrix by appending one block at a time. For such a
-    matrix, AnnData calls this callback a second time with its first computed
-    block, which gets the same chunk length.
+    Zarr as ``chunks`` in the same way. Harpy passes no ``shards`` for sparse
+    matrices, so AnnData's automatic sharding applies around these chunks.
+    There is nothing to rechunk: AnnData writes a Dask sparse matrix by
+    appending one block at a time. For such a matrix, AnnData calls this
+    callback a second time with its first computed block, which gets the same
+    chunk length.
 
     Parameters
     ----------
@@ -931,7 +1006,8 @@ def _write_element_with_layout(
         The encoding AnnData will use, such as ``array`` or ``csr_matrix``.
     dataset_kwargs
         Zarr options for creating the arrays; dense and sparse matrices get
-        ``chunks``, and dense matrices also ``shards=None``.
+        ``chunks``, and dense matrices also ``shards`` (``None`` without
+        shards).
     root, logical_path
         The Zarr path where ``_write_anndata_element`` writes its value, and
         that value's logical path. The element's logical path is
@@ -939,40 +1015,72 @@ def _write_element_with_layout(
 
     Examples
     --------
-    With ``_STORED_CHUNK_BYTES`` lowered to 96 bytes for readability, a 12 × 4
-    float64 matrix (32-byte rows) gets stored chunks of 96 // 32 = 3 rows with
-    all 4 columns, ``chunks=(3, 4)``. Zarr writes whole stored chunks, so the
-    write blocks must not split them.
+    Zarr writes whole write units: the shards of a matrix that has them, its
+    stored (inner) chunks otherwise (a Zarr v2 store, or
+    ``auto_shard_zarr_v3=False``). A write block that covers only part of a
+    unit makes Zarr read that unit back, merge in the new values and write it
+    again, once for every write block that shares it. The rechunk therefore
+    makes every write block a whole number of write units, while keeping
+    about the size of the input blocks.
 
-    Input blocks smaller than a stored chunk, 2 rows × 2 columns (32 bytes),
-    become write blocks of one stored chunk, ``value.rechunk({0: 3, 1: -1})``::
+    The examples lower the constants for readability. With
+    ``_STORED_CHUNK_BYTES`` at 96 bytes, a 12 × 4 float64 matrix (32-byte
+    rows) gets stored (inner) chunks of 96 // 32 = 3 rows with all 4 columns,
+    ``chunks=(3, 4)``.
 
-        row             0  1  2  3  4  5  6  7  8  9 10 11
-        stored chunks  [---0---][---1---][---2---][---3---]   all 4 columns
-        input blocks   [----][----][----][----][----][----]   each in 2 column halves
-        write blocks   [---0---][---1---][---2---][---3---]   all 4 columns
+    1. Without shards, the write unit is the stored (inner) chunk. Input
+       blocks smaller than one, 2 rows × 2 columns (32 bytes), become write
+       blocks of one stored (inner) chunk, ``value.rechunk({0: 3, 1: -1})``::
 
-    Without the rechunk, stored chunk 1 (rows 3–5) would be written four
-    times, by the input blocks of rows 2–3 and 4–5 in both column halves, each
-    time read back and merged first.
+           row                    0  1  2  3  4  5  6  7  8  9 10 11
+           stored (inner) chunks [---0---][---1---][---2---][---3---]   all 4 columns
+           input blocks          [----][----][----][----][----][----]   each in 2 column halves
+           write blocks          [---0---][---1---][---2---][---3---]   all 4 columns
 
-    Input blocks larger than a stored chunk, 7 rows × 4 columns (224 bytes),
-    hold two whole stored chunks (224 // 96 = 2), so they become write blocks
-    of 6 rows, ``value.rechunk({0: 6, 1: -1})``::
+       Without the rechunk, stored (inner) chunk 1 (rows 3–5) would be
+       written four times, by the input blocks of rows 2–3 and 4–5 in both
+       column halves, each time read back and merged first.
 
-        row             0  1  2  3  4  5  6  7  8  9 10 11
-        stored chunks  [---0---][---1---][---2---][---3---]   all 4 columns
-        input blocks   [---------0---------][------1------]   all 4 columns
-        write blocks   [-------0--------][-------1--------]   all 4 columns
+    2. Without shards, input blocks larger than a stored (inner) chunk,
+       7 rows × 4 columns (224 bytes), hold two whole ones (224 // 96 = 2),
+       so they become write blocks of 6 rows, ``value.rechunk({0: 6, 1: -1})``::
 
-    Without the rechunk, the boundary at row 7 would split stored chunk 2
-    (rows 6–8) between both input blocks, row 6 in the first and rows 7–8 in
-    the second, so it would be written twice: once with row 6, then read
-    back, merged with rows 7–8 and written again. The rechunk moves the
-    boundary down to row 6; the write blocks keep about the size of the input
-    blocks.
-    Input blocks of 6 rows already are write blocks and are written as they
-    are. ``_rechunk_to_write_blocks`` documents the rule.
+           row                    0  1  2  3  4  5  6  7  8  9 10 11
+           stored (inner) chunks [---0---][---1---][---2---][---3---]   all 4 columns
+           input blocks          [---------0---------][------1------]   all 4 columns
+           write blocks          [-------0--------][-------1--------]   all 4 columns
+
+       Without the rechunk, the boundary at row 7 would split stored (inner)
+       chunk 2 (rows 6–8) between both input blocks, so it would be written
+       twice: once with row 6, then read back, merged with rows 7–8 and
+       written again. The rechunk moves the boundary down to row 6; the write
+       blocks keep about the size of the input blocks. Input blocks of 6 rows
+       already are write blocks and are written as they are.
+
+    3. With shards, the write unit is the shard, so aligning with the stored
+       (inner) chunks is not enough. With ``_STORED_SHARD_BYTES`` lowered to
+       192 bytes, the same matrix gets shards of 2 stored (inner) chunks,
+       ``shards=(6, 4)``. Input blocks of one stored (inner) chunk (3 rows)
+       already align with the stored (inner) chunks, but still become write
+       blocks of one shard, ``value.rechunk({0: 6, 1: -1})``::
+
+           row                    0  1  2  3  4  5  6  7  8  9 10 11
+           shards                [-------0--------][-------1--------]   2 stored (inner) chunks each
+           stored (inner) chunks [---0---][---1---][---2---][---3---]   all 4 columns
+           input blocks          [---0---][---1---][---2---][---3---]   one stored (inner) chunk each
+           write blocks          [-------0--------][-------1--------]   one shard each
+
+       Zarr compresses the stored (inner) chunks separately, but writes a
+       shard as one object. Without the rechunk, writing input block 1 would
+       make Zarr read shard 0 back, which already holds chunk 0, add chunk 1,
+       and write the whole shard again. Each shard would be written once per
+       input block it holds, and read back before every write but the first.
+       With Harpy's 32 stored (inner) chunks per shard and input blocks of
+       one, that is 32 writes per shard and about 16 times the bytes. With
+       the rechunk, each shard is written once and nothing is read back; the
+       price is that a write block holds at least one shard.
+
+    ``_rechunk_to_write_blocks`` documents the rule.
     """
     relative = PurePosixPath(f"{parent.name.rstrip('/')}/{key}").relative_to(root).parts
     is_matrix = _is_matrix_path(logical_path + relative)
@@ -980,21 +1088,59 @@ def _write_element_with_layout(
     is_sparse_matrix = is_matrix and iospec.encoding_type in {"csr_matrix", "csc_matrix"}
     if is_dense_matrix and getattr(value, "ndim", 0) > 0:
         chunks = _choose_dense_stored_chunks(value.shape, value.dtype.itemsize)
+        # Harpy's own shards in Zarr v3 stores while automatic sharding is on, AnnData's
+        # default; none otherwise. The shards key is always passed, also as None: that
+        # is what keeps AnnData's own automatic sharding out, on every AnnData version.
+        shards = (
+            _choose_dense_stored_shards(chunks, value.shape, value.dtype.itemsize)
+            if parent.metadata.zarr_format == 3 and ad.settings.auto_shard_zarr_v3
+            else None
+        )
+        dataset_kwargs = {**dataset_kwargs, "chunks": chunks, "shards": shards}
         if isinstance(value, da.Array):
-            value = _rechunk_to_write_blocks(value, chosen_chunk_rows=chunks[0])
-        # Temporarily without shards (https://github.com/saeyslab/harpy/issues/270): with
-        # AnnData >= 0.13, Zarr sizes automatic shards with one factor for all axes, which
-        # row-only chunks spanning every column cannot grow, so each shard held one chunk.
-        dataset_kwargs = {**dataset_kwargs, "chunks": chunks, "shards": None}
+            # Write blocks of whole shards, or of whole chunks without shards.
+            value = _rechunk_to_write_blocks(value, unit_rows=(shards or chunks)[0])
+        elif shards is not None and isinstance(value, np.ndarray):
+            # A NumPy array written whole would make Zarr encode up to its
+            # async.concurrency shards at once, each held uncompressed and compressed:
+            # about 1.7 GiB above the array for 128 MiB shards. Instead, write_func
+            # (AnnData's writer) writes an empty slice: it does everything but write
+            # the values, creating the array from dataset_kwargs and writing AnnData's
+            # encoding attributes. Harpy then resizes the array and writes the values
+            # itself, one whole shard per assignment; NumPy slices are views. Not
+            # through Dask: dask.array.from_array copies the array first.
+            write_func(parent, key, value[:0], dataset_kwargs=dataset_kwargs)
+            array = parent[key]
+            array.resize(value.shape)
+            for first in range(0, value.shape[0], shards[0]):
+                array[first : first + shards[0]] = value[first : first + shards[0]]
+            return
     elif is_sparse_matrix:
         # No cap at the matrix size, unlike dense arrays: for a Dask matrix,
         # AnnData calls this callback again with its first block as a SciPy
         # matrix, and a cap computed from that block would decide the chunks of
         # the whole matrix. The fixed length makes both calls agree.
         dataset_kwargs = {**dataset_kwargs, "chunks": _choose_sparse_stored_chunks()}
-    # Except for dense matrices, no shards are passed, so AnnData's automatic
-    # sharding (auto_shard_zarr_v3, on by default since AnnData 0.13) still
-    # applies and keeps these chunks as the inner chunks of its shards.
+    elif (
+        parent.metadata.zarr_format == 2
+        and isinstance(value, da.Array)
+        and not sparse.issparse(value._meta)
+        and "chunks" not in dataset_kwargs
+        and "shards" not in dataset_kwargs
+    ):
+        # A dense Dask array outside the matrix paths, in a Zarr v2 store. AnnData >= 0.14,
+        # which dropped Zarr v2 writing, gives such an array shards equal to its Dask blocks
+        # when neither chunks nor shards is given, and Zarr v2 cannot store shards. Write it
+        # as AnnData 0.13.5 did for Zarr v2: one Zarr chunk per Dask block, so that no two
+        # tasks write the same chunk.
+        dataset_kwargs = {
+            **dataset_kwargs,
+            "chunks": tuple(max(int(size), 1) for size in value.chunksize),
+            "shards": None,
+        }
+    # Other elements get no shards from Harpy: AnnData's automatic sharding
+    # (auto_shard_zarr_v3, on by default since AnnData 0.13) applies, and keeps
+    # Harpy's sparse chunks as the inner chunks of its shards.
     write_func(parent, key, value, dataset_kwargs=dataset_kwargs)
 
 
@@ -1022,17 +1168,12 @@ def _write_anndata_element(
     temporary name. It is required, so that no caller silently gets a layout
     meant for other arrays.
 
-    Dense arrays at matrix paths below it (``_is_matrix_path``) are stored
-    in row-only chunks of about ``_STORED_CHUNK_BYTES`` (``_choose_dense_stored_chunks``),
-    and Dask inputs are rechunked so that each stored chunk is written once
-    (``_rechunk_to_write_blocks``). Sparse matrices at matrix paths get one
-    fixed chunk length for their ``data``, ``indices`` and ``indptr`` arrays,
-    at most ``_STORED_CHUNK_BYTES`` per chunk and not capped at the matrix size
-    (``_choose_sparse_stored_chunks``). Other elements, such as ``obs``/``var``
-    columns, ``uns`` and string arrays, keep AnnData's defaults. Dense matrices
-    are stored without shards for now
-    (https://github.com/saeyslab/harpy/issues/270); everything else follows
-    AnnData's ``auto_shard_zarr_v3`` setting, on by default since AnnData 0.13.
+    Matrices, the arrays at matrix paths below ``logical_path``
+    (``_is_matrix_path``), get Harpy's stored layout: row-only chunks for
+    dense matrices, grouped into shards in Zarr v3 stores, and chunks of one
+    fixed length for sparse ones. Other elements keep AnnData's defaults.
+    ``_write_element_with_layout``, the callback that applies the layout,
+    documents the rules and the one exception for Zarr v2 stores.
     """
     parent, key = _resolve_anndata_parent(group, path, create_parents=create_parents)
     callback = partial(
