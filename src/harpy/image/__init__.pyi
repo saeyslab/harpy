@@ -4,6 +4,7 @@ from ._filters import gaussian_filtering, min_max_filtering
 from ._image import add_image, add_labels, get_dataarray
 from ._map import _precondition, map_image
 from ._normalize import normalize
+from ._percentile import percentile
 from ._rasterize import rasterize
 from ._tiling import tiling_correction
 from ._transcripts import transcript_density
@@ -42,6 +43,7 @@ __all__ = [
     "merge_labels_nuclei",
     "min_max_filtering",
     "normalize",
+    "percentile",
     "pixel_clustering_preprocess",
     "rasterize",
     "segment",

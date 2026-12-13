@@ -14,6 +14,7 @@ from xarray import DataArray, DataTree
 from harpy._spatial_bounds import SpatialBounds, _normalize_xy_spatial_bounds
 from harpy.image._manager import ImageElementManager, LabelsElementManager
 from harpy.transformations._transformations import _get_translation_values
+from harpy.utils.utils import _make_list
 
 
 def _substract_translation_crd(
@@ -226,6 +227,65 @@ def get_dataarray(sdata: SpatialData, element_name: str, scale: str | None = Non
         name = si[scale_key].__iter__().__next__()
         return si[scale_key][name]
     raise ValueError(f"Not implemented for element '{element_name}' of type {type(si)}.")
+
+
+def _resolve_channels(
+    image: DataArray,
+    channels: int | str | list[int] | list[str] | None,
+    *,
+    element_name: str | None = None,
+) -> tuple[list[str], list[int]]:
+    """Return the names and indices of the selected channels of an image, in the order given, without duplicates.
+
+    Channels are selected by name or by index; ``None`` selects all channels. ``element_name`` names the image
+    element in the errors; by default, the name of ``image``, which for a multiscale element is the name of its
+    pyramid level.
+    """
+    element_name = image.name if element_name is None else element_name
+    available_channels = list(image.c.data)
+    if channels is None:
+        indices = list(range(len(available_channels)))
+    else:
+        requested = _make_list(channels)
+        indices = []
+        seen: set[int] = set()
+        string_to_index = {str(name): index for index, name in enumerate(available_channels)}
+        for channel in requested:
+            if isinstance(channel, (int, np.integer)) and not isinstance(channel, bool):
+                if channel < 0 or channel >= len(available_channels):
+                    raise ValueError(
+                        f"Channel index '{channel}' is out of range for image element '{element_name}'. "
+                        f"Available indices are 0 through {len(available_channels) - 1}."
+                    )
+                index = int(channel)
+            else:
+                channel_key = str(channel)
+                if channel_key not in string_to_index:
+                    raise ValueError(
+                        f"Channel '{channel}' was not found in image element '{element_name}'. "
+                        f"Available channels are {[str(name) for name in available_channels]}."
+                    )
+                index = string_to_index[channel_key]
+
+            if index in seen:
+                continue
+            seen.add(index)
+            indices.append(index)
+
+    if not indices:
+        raise ValueError(
+            f"No channel of image element '{element_name}' is selected. Select at least one, by name or index, "
+            f"from {[str(name) for name in available_channels]}."
+        )
+
+    channel_names = [_format_channel_name(available_channels[index], index=index) for index in indices]
+    return channel_names, indices
+
+
+def _format_channel_name(channel_name: object, index: int) -> str:
+    if channel_name is None:
+        return f"channel_{index}"
+    return str(channel_name)
 
 
 def _get_spatial_element(sdata: SpatialData, element_name: str) -> DataArray:
