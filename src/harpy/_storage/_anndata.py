@@ -36,7 +36,8 @@ _SPATIALDATA_TABLE_FORMAT_VERSION = "0.2"
 _ReadMode = Literal["backed", "lazy", "eager"]
 _MATRIX_MAPPINGS = ("layers", "obsm", "varm", "obsp", "varp")
 # Lazy block sizes: "auto" derives them from Dask's array.chunk-size setting,
-# an integer sets them directly, and dense "storage" keeps the stored chunks.
+# an integer sets them directly, and dense "storage" gives one block per stored
+# shard, or per stored chunk when the array is not sharded.
 _SparseChunks = Literal["auto"] | int
 _DenseChunks = Literal["auto", "storage"] | int
 # Two sizes are easy to confuse here:
@@ -237,10 +238,12 @@ def _decode_anndata_element(
         ``_sparse_block_length``); an integer gives rows per CSR block or columns
         per CSC block directly.
     dense_chunks
-        Lazy dense blocks span all axes after the first. ``"auto"`` sizes rows
-        from ``array.chunk-size`` and an integer requests a number of rows; both
-        are aligned with the stored row chunks (see ``_dense_lazy_chunks``).
-        ``"storage"`` keeps the stored chunks, as do string arrays in any case.
+        ``"auto"`` sizes rows from ``array.chunk-size`` and an integer requests
+        a number of rows; both give blocks that span all axes after the first,
+        aligned with the stored layout (see ``_dense_lazy_chunks``).
+        ``"storage"`` gives one block per stored shard, or per stored chunk
+        when the array is not sharded; string arrays are read that way in any
+        case.
 
     Both settings are validated in every mode, but only used in lazy mode.
 
@@ -296,10 +299,15 @@ def _decode_anndata_element(
         length = _sparse_block_length(element, compressed_axis=compressed_axis, sparse_chunks=sparse_chunks)
         chunks = (length, -1) if compressed_axis == 0 else (-1, length)
         return _register_lazy_read(read_elem_lazy(element, chunks=chunks), element)
-    # String sizes cannot be derived from the dtype, so string arrays keep their
-    # stored chunks.
-    chunks = None if encoding == "string-array" else _dense_lazy_chunks(element, dense_chunks=dense_chunks)
-    # chunks=None makes AnnData keep the stored chunks.
+    # String sizes cannot be derived from the dtype, so string arrays are read in
+    # their stored layout: one block per shard, or per chunk when unsharded.
+    if encoding == "string-array":
+        chunks = _stored_blocks(element)
+    else:
+        chunks = _dense_lazy_chunks(element, dense_chunks=dense_chunks)
+    # The blocks are always passed explicitly, except for 0-d arrays: what
+    # AnnData does with chunks=None depends on its version (stored chunks up to
+    # 0.13.4, shards from 0.13.5).
     return _register_lazy_read(read_elem_lazy(element, chunks=chunks), element)
 
 
@@ -471,39 +479,100 @@ def _auto_sparse_block_length(
     return min(max(int(_chunk_size_target() // bytes_per_line), 1), max_length)
 
 
+def _stored_blocks(element: zarr.Array) -> tuple[int, ...]:
+    """Return the unit Zarr writes as one object: the shard, or the chunk when the array is not sharded.
+
+    ``element.shards`` is ``None`` for Zarr v2 arrays and for Zarr v3 arrays
+    without shards; ``element.chunks`` then gives the stored chunks.
+    """
+    return tuple(int(size) for size in (element.shards or element.chunks))
+
+
 def _dense_lazy_chunks(element: zarr.Array, *, dense_chunks: _DenseChunks) -> tuple[int, ...] | None:
-    """Return a row-only block layout (Dask chunks) for a dense array, or None to keep its stored chunks.
+    """Return the lazy block layout (Dask chunks) of a dense array, or None for a 0-d array.
 
-    Blocks span all axes after the first, because the lazy code paths of
-    :mod:`scanpy` (e.g. PCA and QC metrics) and the input check of
-    :mod:`rapids_singlecell` require a single block along the columns
-    (``X.numblocks[1] == 1``), while stored chunks, such as AnnData's defaults,
-    often split the columns.
+    At a glance::
 
-    Their number of rows is the largest multiple of the stored row chunk size
-    that does not exceed the requested rows, and at least one stored chunk, so
-    a lazy block never splits a stored chunk. Zarr decompresses stored chunks
-    whole, so splitting one would not save memory and would repeat the
-    decompression. ``element.chunks`` reports the inner chunks of sharded
-    arrays, which can be read individually.
+                    step 1: requested rows      step 2: rounded down to                 blocks span
+        "storage"   -                           -  (one block per stored shard,         the stored layout
+                                                   or per chunk without shards)         (may split columns)
+        "auto"      rows that fit in            whole shards if >= 1 shard fits,        all columns
+                    array.chunk-size            otherwise whole stored (inner) chunks
+                                                (>= 1 chunk; 4 MiB for Harpy's matrices)
+        integer     the integer                 whole stored (inner) chunks             all columns
+                                                (>= 1 chunk)
 
-    ``"auto"`` requests the rows that fit the memory target; an integer
-    requests that number of rows directly.
+        Step 1 sets the memory per task (the user's setting); step 2 aligns it with the
+        stored layout (the store's). A block holds more than the requested rows only
+        when one stored (inner) chunk does.
+
+    Why step 2 rounds to the stored layout:
+
+    - Whole stored (inner) chunks: Zarr decompresses a chunk whole, even to
+      read part of it. A block boundary inside a chunk would make two tasks
+      read and decompress that chunk; with chunks larger than Harpy's 4 MiB,
+      as other tools may write, that is costly.
+    - Whole shards: Zarr writes a shard whole. When a matrix is read lazily and
+      written back into Harpy's layout (the regional writer, or ``write_table``
+      on a lazily read table), blocks of whole shards are written as they are.
+      Blocks that end inside a shard must first be split and merged, and each
+      write block then holds pieces of two read blocks in memory.
+    - Never above the request: rounding only goes down, to the largest stored
+      unit that fits in the requested rows, so a block holds at most the
+      requested rows (for ``"auto"``, what fits in ``array.chunk-size``),
+      unless a single stored (inner) chunk is larger. This is why ``"auto"``
+      does not simply give whole shards: in stores written by other tools, a
+      shard can be far larger than ``array.chunk-size``.
+
+    ``"storage"`` gives one block per stored shard, or per stored chunk when
+    the array is not sharded (``_stored_blocks``): the unit Zarr writes as one
+    object. Its size is whatever the writer of the store chose, and in stores
+    written by other tools a shard may split the columns.
+
+    ``"auto"`` and an integer give blocks that span all axes after the first,
+    because the lazy code paths of :mod:`scanpy` (e.g. PCA and QC metrics) and
+    the input check of :mod:`rapids_singlecell` require a single block along
+    the columns (``X.numblocks[1] == 1``), while stored chunks, such as
+    AnnData's defaults, often split the columns. Their number of rows is
+    decided in two steps:
+
+    1. The requested rows: for ``"auto"``, the rows that fit in Dask's
+       ``array.chunk-size``; for an integer, the integer itself.
+    2. The rounding: the requested rows are rounded down to a whole number of
+       stored units, at least one, and cut at the array's rows. ``"auto"``
+       rounds to whole shards when the requested rows hold at least one
+       shard, and to whole stored chunks otherwise. An integer always rounds
+       to whole stored chunks, so the result stays within one chunk of the
+       request.
+
+    For example, with 8,000-byte rows, stored chunks of 524 rows and shards of
+    16,768 rows, ``"auto"`` with an ``array.chunk-size`` of 200 MiB requests
+    26,214 rows and rounds them down to one shard: 16,768 rows.
+
+    ``element.chunks`` reports the inner chunks of a sharded array, which Zarr
+    reads individually through the shard's index.
     """
     # The caller has validated dense_chunks: "auto", "storage" or a positive int.
-    if dense_chunks == "storage" or element.ndim == 0:
+    if element.ndim == 0:
         return None
+    if dense_chunks == "storage":
+        return _stored_blocks(element)
     n_rows = int(element.shape[0])
-    stored_rows = int(element.chunks[0])
+    unit_rows = int(element.chunks[0])
     if dense_chunks == "auto":
         bytes_per_row = element.dtype.itemsize * prod(element.shape[1:])
         if bytes_per_row == 0:
             # Without columns, the whole array is metadata-sized: read one block.
             return (max(n_rows, 1), *(-1,) * (element.ndim - 1))
         requested_rows = _chunk_size_target() // bytes_per_row
+        # Compare with the array's rows too: a shard capped at the array can be
+        # longer than the array, and a target that holds the whole array should
+        # give one block, not whole chunks.
+        if element.shards is not None and requested_rows >= min(int(element.shards[0]), n_rows):
+            unit_rows = int(element.shards[0])
     else:
         requested_rows = dense_chunks
-    rows = max(requested_rows // stored_rows, 1) * stored_rows
+    rows = max(requested_rows // unit_rows, 1) * unit_rows
     return (min(rows, max(n_rows, 1)), *(-1,) * (element.ndim - 1))
 
 

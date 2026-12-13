@@ -153,17 +153,23 @@ def test_decoder_rejects_unknown_chunk_settings(tmp_path, mode, options, error, 
 
 
 def test_dense_lazy_chunks_cover_other_dimensions_empty_columns_strings_and_shards(tmp_path):
-    """Row-only "auto" chunks for arrays that are not 2-D, without columns, of strings, or sharded.
+    """Row-only "auto" chunks for arrays that are not 2-D, without columns, or sharded; strings in their stored layout.
 
-    The target fits five rows of the 3-D array: two stored chunks of two rows. The
-    sharded array aligns with its inner chunks of three rows, not its shards.
+    The target fits five rows of the 3-D array: two stored chunks of two rows.
+    String arrays get one block per shard, or per chunk without shards. The
+    sharded array: seven rows fit, which hold one shard of six rows, so its
+    blocks are whole shards. test_dense_lazy_chunks_round_auto_to_whole_shards_when_one_fits
+    covers targets where whole shards and whole chunks give different blocks.
+    The shards are always passed explicitly, so that the layout does not
+    depend on AnnData's automatic sharding.
     """
     group = zarr.open_group(str(tmp_path / "elements.zarr"), mode="w", zarr_format=3)
     arrays = {
-        "cube": (np.arange(60, dtype=np.float64).reshape(10, 3, 2), {"chunks": (2, 1, 1)}),
-        "vector": (np.arange(10, dtype=np.float64), {"chunks": (3,)}),
-        "empty": (np.zeros((10, 0)), {}),
-        "strings": (np.array([["a", "bb"]] * 10), {"chunks": (2, 1)}),
+        "cube": (np.arange(60, dtype=np.float64).reshape(10, 3, 2), {"chunks": (2, 1, 1), "shards": None}),
+        "vector": (np.arange(10, dtype=np.float64), {"chunks": (3,), "shards": None}),
+        "empty": (np.zeros((10, 0)), {"shards": None}),
+        "strings": (np.array([["a", "bb"]] * 10), {"chunks": (2, 1), "shards": None}),
+        "sharded_strings": (np.array([["a", "bb"]] * 10), {"chunks": (2, 1), "shards": (4, 2)}),
         "sharded": (np.arange(48, dtype=np.float64).reshape(12, 4), {"chunks": (3, 4), "shards": (6, 4)}),
     }
     for name, (values, dataset_kwargs) in arrays.items():
@@ -178,10 +184,45 @@ def test_dense_lazy_chunks_cover_other_dimensions_empty_columns_strings_and_shar
     assert lazy["vector"].chunks == ((10,),)
     assert lazy["empty"].chunks == ((10,), (0,))
     assert lazy["strings"].chunks == ((2,) * 5, (1, 1))
-    # 240 bytes fit seven 32-byte rows: two inner chunks of three rows.
+    assert lazy["sharded_strings"].chunks == ((4, 4, 2), (2,))
+    # 240 bytes fit seven 32-byte rows, which hold one shard of six rows: whole shards.
     assert lazy["sharded"].chunks == ((6, 6), (4,))
     for name, (values, _) in arrays.items():
         np.testing.assert_array_equal(lazy[name].compute(), values)
+
+
+@pytest.mark.parametrize(
+    "rows, shards, dense_chunks, target_rows, expected_rows",
+    [
+        # Below one shard of six rows: whole stored chunks of three rows.
+        (24, (6, 4), "auto", 5, 3),
+        # Eleven rows hold a shard: whole shards of six rows, not three whole chunks of nine rows.
+        (24, (6, 4), "auto", 11, 6),
+        (24, (6, 4), "auto", 13, 12),
+        # An integer keeps rounding down to whole chunks, also above one shard.
+        (24, (6, 4), 11, None, 9),
+        # A shard longer than the array (27 rows for 25): a target between the
+        # array's rows and the shard's gives one block, not whole chunks (24 rows).
+        (25, (27, 4), "auto", 26, 25),
+    ],
+)
+def test_dense_lazy_chunks_round_auto_to_whole_shards_when_one_fits(
+    tmp_path, rows, shards, dense_chunks, target_rows, expected_rows
+):
+    """``"auto"`` rounds down to whole shards when its target holds one, otherwise to whole chunks.
+
+    An integer rounds down to whole stored chunks of three rows whatever the shards.
+    """
+    group = zarr.open_group(str(tmp_path / "elements.zarr"), mode="w", zarr_format=3)
+    values = np.arange(rows * 4, dtype=np.float64).reshape(rows, 4)
+    write_elem(group, "matrix", values, dataset_kwargs={"chunks": (3, 4), "shards": shards})
+    bytes_per_row = values.dtype.itemsize * values.shape[1]
+    # The target only matters for "auto".
+    with dask.config.set({"array.chunk-size": (target_rows or 1) * bytes_per_row}):
+        lazy = anndata_storage._decode_anndata_element(group["matrix"], mode="lazy", dense_chunks=dense_chunks)
+    full, rest = divmod(rows, expected_rows)
+    assert lazy.chunks == ((expected_rows,) * full + ((rest,) if rest else ()), (4,))
+    np.testing.assert_array_equal(lazy.compute(), values)
 
 
 @pytest.mark.parametrize(
