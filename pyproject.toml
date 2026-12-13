@@ -57,7 +57,6 @@ dependencies = [
     "ome_zarr>=0.14.0",
     "pyrootutils",
     "universal_pathlib",
-    "crick",
     "lazy-loader>=0.4",
     "spatialdata_io>=0.7.0",
     "spatialdata-plot",
