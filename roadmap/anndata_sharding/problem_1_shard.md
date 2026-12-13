@@ -449,6 +449,66 @@ The setting plays no part with an integer `dense_chunks`, whose requested rows a
 when the lazy array is built, so changing it afterwards does not affect arrays already built. Most
 users never set it, so `"auto"` normally works from Dask's default of 128 MiB: one shard per block.
 
+##### The contract at a glance
+
+The same table is at the top of the docstring of `_dense_lazy_chunks`:
+
+```text
+              step 1: requested rows      step 2: rounded down to                 blocks span
+  "storage"   -                           -  (one block per stored shard,         the stored layout
+                                             or per chunk without shards)         (may split columns)
+  "auto"      rows that fit in            whole shards if >= 1 shard fits,        all columns
+              array.chunk-size            otherwise whole stored (inner) chunks
+                                          (>= 1 chunk; 4 MiB for Harpy's matrices)
+  integer     the integer                 whole stored (inner) chunks             all columns
+                                          (>= 1 chunk)
+
+  Step 1 sets the memory per task (the user's setting); step 2 aligns it with the
+  stored layout (the store's). A block holds more than the requested rows only
+  when one stored (inner) chunk does.
+```
+
+`"auto"` does not go straight to the shards, because that is what `"storage"` does, and the shards
+are a poor answer to how much memory one Dask task should hold. Whoever wrote the store chose them: one
+128 MiB shard for a matrix Harpy wrote, 722 MiB shards that split the columns for a matrix AnnData wrote
+from memory, no shards at all (4 MiB chunks) in a Zarr v2 store. With blocks equal to shards, the memory
+per task would depend on who wrote the file, and `array.chunk-size` would have no effect. For Harpy's
+own matrices at the default setting, the target lands exactly on the shards, because the shard size was
+chosen to match Dask's default.
+
+##### Stores with large shards
+
+A target below one shard rounds to whole inner chunks, so the blocks stay near the target and cut
+through the shards. In the AnnData-written store above (200,000 × 2,000 float32, shards of 96,875 rows
+made of 31 inner chunks of 3,125 rows), `"auto"` at 128 MiB requests 16,777 rows and rounds them down to
+5 chunks: 15,625 rows, 119 MiB, all columns. That is about 6.2 blocks per shard, drawn to scale at 2
+characters per chunk:
+
+```text
+shards   |                           shard 0                           |  shard 1
+chunks   | | | | | | | | | | | | | | | | | | | | | | | | | | | | | | | | | | | | |
+"auto"   | block 0 | block 1 | block 2 | block 3 | block 4 | block 5 | block 6 |
+```
+
+Reading costs little extra: Zarr reads only each block's inner chunks through the shard index, and no
+chunk is decompressed twice. Writing back does not depend on the source's shards: Harpy writes its own
+layout, with 128 MiB shards, and regroups the blocks into those.
+
+Checked with `_dense_lazy_chunks` on the same store:
+
+| Setting           | Blocks                                                             |
+| ----------------- | ------------------------------------------------------------------ |
+| `"auto"`, 128 MiB | 15,625 rows: 5 chunks, all columns                                 |
+| `"auto"`, 1 GiB   | 96,875 rows: one whole shard, since the target now holds one       |
+| integer 30,000    | 28,125 rows: 9 chunks                                              |
+| `"storage"`       | 96,875 × 1,953: one 722 MiB block per shard, splitting the columns |
+
+The one case where a block exceeds the target is a stored chunk larger than the target: a block never
+splits a chunk, so it holds at least one. With 191 MiB chunks, `"auto"` gives one chunk of 25,000 rows
+per block.
+
+##### The flowchart and the row diagram
+
 The flowchart shows how the block size of a lazy read is decided, and what the writer does with the
 blocks. `array.chunk-size` enters only on the `"auto"` branch, and only as a memory target; the layout
 on disk comes from Harpy's constants alone. For a Zarr v2 store, or with `auto_shard_zarr_v3=False`,
@@ -560,6 +620,48 @@ so whether they need a rechunk depends on the caller.
   gives four times as many files, though, and four store requests per default `"auto"` block instead
   of one. With the shard rule, both sizes give `"auto"` blocks of whole shards at the default.
 
+  A larger layout, with inner chunks equal to `array.chunk-size` (128 MiB) and shards of five times
+  that (640 MiB), was considered and rejected (see Decisions). It ties together three sizes that each
+  bound a different cost:
+
+  | Size        | Bounds                                                                                       | Plan               | Rejected alternative |
+  | ----------- | -------------------------------------------------------------------------------------------- | ------------------ | -------------------- |
+  | Inner chunk | the cost of a partial read (Zarr decompresses whole chunks), and the smallest possible block | 4 MiB              | 128 MiB              |
+  | Shard       | the number of files, and the memory of a write block (Zarr writes whole shards)              | 128 MiB            | 640 MiB              |
+  | Block       | the memory of one Dask task, chosen when reading                                             | `array.chunk-size` | `array.chunk-size`   |
+
+  What it would cost:
+
+  1. **Five times more write memory.** Every write block must hold whole shards: at least 640 MiB per
+     block and thread, plus Zarr's buffer for the shard. When Harpy reads its own matrix in 128 MiB
+     blocks and writes it back, the writer must merge five read blocks into each write block. The only
+     alternative is rewriting partial shards, which reads shards back and writes them twice (see the
+     shard-writes table above).
+  2. **Partial reads 32 times as costly.** Reading a few rows decompresses a whole chunk: 128 MiB
+     instead of 4 MiB, for example when selecting a region or sample, or indexing a backed table.
+  3. **No memory control below 128 MiB.** A block never splits a chunk, so `"auto"` could not make
+     blocks smaller than 128 MiB, even with a lower `array.chunk-size` on a laptop or a GPU. With 4 MiB
+     chunks, blocks can go down to 4 MiB.
+  4. **640 MiB blocks for readers that read by shard:** AnnData's lazy reader and Harpy's `"storage"`.
+     With 128 MiB shards they get blocks of the default size.
+  5. **"Equal to `array.chunk-size`" cannot be literal.** The stored layout must not depend on the
+     Dask settings of whoever wrote the store (#270, and the comment at `_STORED_CHUNK_BYTES`), so it
+     would be a fixed 128 MiB, and a user with another setting would read misaligned blocks.
+
+  What it would gain is five times fewer files:
+
+  | Matrix  | 4 MiB chunks, no shards | 128 MiB shards (plan) | 640 MiB shards |
+  | ------- | ----------------------- | --------------------- | -------------- |
+  | 10 GiB  | 2,560                   | 80                    | 16             |
+  | 100 GiB | 25,600                  | 800                   | 160            |
+  | 1 TiB   | 262,144                 | 8,192                 | 1,639          |
+
+  The 128 MiB shards already remove most of the file-count problem that shards are for, 32 times fewer
+  files than unsharded. The step from 800 to 160 files for a 100 GiB matrix rarely matters, while the
+  extra write memory matters on every write. The balance could tip for tables of a TiB or more, or on
+  object stores with a high cost per object. Even then, a larger shard on the same 4 MiB chunks,
+  accepting the higher write memory, is the better option, rather than larger chunks.
+
 - **Dask blocks that split shards are rechunked into whole shards before writing.** A shard is one
   object on disk: its compressed inner chunks plus an index of where each one sits. Zarr can read part
   of a shard, but cannot write part of one in place. To change some inner chunks of a shard that
@@ -625,6 +727,12 @@ so whether they need a rechunk depends on the caller.
       always fit within shards, also at 96 or 100 MiB. But it adds a third rounding rule, gives tiny
       blocks when the number of chunks per shard has few divisors (wide rows: 3 MB rows give 44 chunks
       per shard), and makes the code harder to follow and maintain. Decided 2026-12-12.
+- [x] Rejected: inner chunks equal to `array.chunk-size` (128 MiB) in shards of five times that
+      (640 MiB). It would give five times fewer files, but needs five times more write memory, makes
+      partial reads 32 times as costly, takes away memory control below 128 MiB, and would tie the
+      stored layout to a Dask setting. The plan keeps 4 MiB chunks in 128 MiB shards. If tables of a TiB
+      or more become a use case, the shard size, one constant, can be raised on the same 4 MiB chunks
+      (see Trade-offs). Decided 2026-12-13.
 - [x] The sparse half of #270 lands in this PR too, as a second step, after the dense step is
       implemented and unit-tested. Its own decisions are in "Second step: sparse matrices". Decided
       2026-12-12.
@@ -749,10 +857,12 @@ rounded before, to whole chunks also above one shard, stay in this document and 
       integer that is a multiple of a shard's rows avoids a rechunk when the blocks are written back.
       Also check `read_zarr`, which refers to them, and the public writer docstrings that state the
       4 MiB layout.
-- [ ] Move the two diagrams of "How `"auto"` uses Dask's `array.chunk-size`" out of this document,
+- [ ] Move the schematics of "How `"auto"` uses Dask's `array.chunk-size`" out of this document,
       which is deleted at the end of the PR:
-  - the flowchart into `docs/development/storage.md`, in the lazy read contract ("Lazy reads choose a
-    block layout"), with the note on Zarr v2 stores;
+  - the contract table, the large-shard diagram with its explanation, and the flowchart into
+    `docs/development/storage.md`, in the lazy read contract ("Lazy reads choose a block layout"), with
+    the note on Zarr v2 stores. The contract table is already at the top of the docstring of
+    `_dense_lazy_chunks` (done in part 1);
   - the row diagram, comparing `"auto"` at 200 MiB with `dense_chunks=30_000`, into the docstring of
     `_dense_lazy_chunks`, in the style of the examples in the docstring of `_write_element_with_layout`.
 
