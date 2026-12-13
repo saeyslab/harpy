@@ -723,6 +723,11 @@ def _block_length(
         ``_auto_sparse_block_length`` does for stored matrices. ``"storage"``
         has no stored chunks to keep, so it behaves like ``"auto"``.
 
+        Dense rows are then rounded down as ``_dense_lazy_chunks`` rounds
+        them, but against the layout Harpy's writer will choose for
+        ``blocked_axis_length`` rows, so that, from one shard up, the writer
+        writes the blocks as they are.
+
     Returns
     -------
     A positive number of rows or columns, or ``"auto"`` for a lazy sparse
@@ -736,11 +741,21 @@ def _block_length(
     if matrix_format == "dense":
         if dense_chunks not in {"auto", "storage"}:
             return dense_chunks
-        bytes_per_row = np.dtype(value.dtype).itemsize * prod(value.shape[1:])
+        itemsize = np.dtype(value.dtype).itemsize
+        bytes_per_row = itemsize * prod(value.shape[1:])
         if bytes_per_row == 0:
             # Without columns, the whole matrix is metadata-sized: one block.
             return max(blocked_axis_length, 1)
-        return min(max(_chunk_size_target() // bytes_per_row, 1), max(blocked_axis_length, 1))
+        requested_rows = _chunk_size_target() // bytes_per_row
+        # The layout the matrix will be written in, as Harpy's writer chooses it.
+        shape = (blocked_axis_length, *value.shape[1:])
+        chunks = _choose_dense_stored_chunks(shape, itemsize)
+        shards = _choose_dense_stored_shards(chunks, shape, itemsize)
+        # As in _dense_lazy_chunks: compare with the matrix's rows too, since a shard
+        # capped at the matrix can be longer than the matrix.
+        unit_rows = shards[0] if requested_rows >= min(shards[0], blocked_axis_length) else chunks[0]
+        rows = max(requested_rows // unit_rows, 1) * unit_rows
+        return min(rows, max(blocked_axis_length, 1))
     if sparse_chunks != "auto":
         return sparse_chunks
     if isinstance(value, da.Array):
@@ -1221,7 +1236,18 @@ def _prepare_anndata_value(value: object) -> object:
     if isinstance(value, (CSRDataset, CSCDataset)):
         value = _decode_anndata_element(value.group, mode="lazy")
     elif isinstance(value, zarr.Array):
-        value = da.from_zarr(value)
+        # Blocks as lazy reads give them, not da.from_zarr's default of one stored
+        # (inner) chunk per block, which would make the writer merge 32 or more read
+        # tasks into each shard: "auto" blocks, and one block per stored shard (or
+        # chunk) for string arrays, whose sizes the dtype does not give. Outside the
+        # matrix paths, such as in uns, these blocks also become the stored layout:
+        # AnnData shards a Dask array by its blocks in Zarr v3, and Harpy's writer
+        # chunks it by them in Zarr v2.
+        if value.attrs.get("encoding-type") == "string-array":
+            chunks = _stored_blocks(value)
+        else:
+            chunks = _dense_lazy_chunks(value, dense_chunks="auto")
+        value = da.from_zarr(value, chunks=chunks)
     if isinstance(value, da.Array) and sparse.issparse(value._meta):
         # AnnData's sparse Dask writer assigns int64 indptr/indices arrays to the
         # first computed block. That block may be shared with caller-owned

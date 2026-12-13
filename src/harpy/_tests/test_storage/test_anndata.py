@@ -714,6 +714,45 @@ def test_dense_dask_arrays_outside_matrix_paths_are_written_to_zarr_v2_in_dask_b
     np.testing.assert_array_equal(written[...], values)
 
 
+@pytest.mark.parametrize(
+    "dtype, shards, expected",
+    [
+        # Numeric: "auto" blocks spanning all columns, 9 rows rounded down to one shard of 6.
+        (np.float64, (6, 2), ((6,) * 4, (4,))),
+        # Numeric without shards: 9 rows are three whole stored chunks of 3 rows.
+        (np.float64, None, ((9, 9, 6), (4,))),
+        # Strings: one block per stored shard, which splits the columns as the shards do.
+        (str, (12, 2), ((12, 12), (2, 2))),
+    ],
+)
+def test_backed_arrays_are_wrapped_in_dask_in_the_blocks_lazy_reads_give(tmp_path, dtype, shards, expected):
+    """A backed ``zarr.Array`` reaches the writer in lazy read blocks, not one stored (inner) chunk per block.
+
+    ``da.from_zarr``'s default of one stored chunk per block would make the
+    writer merge many read tasks into each shard. As in lazy reads, string
+    arrays (AnnData's ``string-array`` encoding), whose sizes the dtype does
+    not give, get one block per stored shard (``_stored_blocks``); other
+    arrays get ``"auto"`` blocks (``_dense_lazy_chunks``), here for a target
+    of 9 rows of 4 float64 columns (288 bytes). The stored chunks are 3 rows ×
+    2 columns.
+    """
+    group = zarr.open_group(str(tmp_path / "source.zarr"), mode="w", zarr_format=3)
+    write_elem(
+        group,
+        "values",
+        np.arange(96).reshape(24, 4).astype(dtype),
+        dataset_kwargs={"chunks": (3, 2), "shards": shards},
+    )
+    source = group["values"]
+    assert source.attrs["encoding-type"] == ("string-array" if dtype is str else "array")
+
+    with dask.config.set({"array.chunk-size": 9 * 4 * 8}):
+        prepared = anndata_storage._prepare_anndata_value(source)
+
+    assert prepared.chunks == expected
+    np.testing.assert_array_equal(prepared.compute(), source[...])
+
+
 @pytest.mark.parametrize("lazy", [False, True])
 def test_sparse_stored_chunks_have_the_fixed_length_of_the_real_constant(tmp_path, lazy):
     """With the real constant, every array of a sparse matrix is written in chunks of 524,288 entries.
