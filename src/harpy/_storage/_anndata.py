@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping, Sequence
 from copy import deepcopy
 from functools import partial
+from itertools import accumulate
 from math import prod
 from numbers import Integral
 from pathlib import Path, PurePosixPath
@@ -25,6 +26,7 @@ from anndata.abc import CSCDataset, CSRDataset
 from anndata.compat import CupyArray, CupyCSCMatrix, CupyCSRMatrix
 from anndata.experimental import read_elem_lazy, write_dispatched
 from anndata.io import read_elem, sparse_dataset, write_elem
+from dask.system import CPU_COUNT
 from dask.utils import parse_bytes
 from scipy import sparse
 from spatialdata.models import TableModel
@@ -421,6 +423,18 @@ def _lazy_read_source(value: object) -> Path | None:
 def _chunk_size_target() -> int:
     """Return Dask's ``array.chunk-size`` setting in bytes, the target of ``"auto"`` blocks."""
     return parse_bytes(dask.config.get("array.chunk-size"))
+
+
+def _blocks_per_compute() -> int:
+    """Return how many blocks of a Dask sparse matrix ``_write_sparse_in_units`` computes at once.
+
+    The number of threads of Dask's local scheduler: its ``num_workers``
+    setting, or else the CPU count, as the threaded scheduler chooses them.
+    Computing that many blocks per ``dask.compute`` call keeps about one block
+    per thread in memory, as ``dask.array.store`` does for dense matrices. With
+    a distributed scheduler, it is the client's count, an approximation.
+    """
+    return max(int(dask.config.get("num_workers", None) or CPU_COUNT), 1)
 
 
 def _sparse_block_length(element: zarr.Group, *, compressed_axis: int, sparse_chunks: _SparseChunks) -> int:
@@ -1053,17 +1067,19 @@ def _write_sparse_in_units(
     input: ``int64`` for a Dask matrix, which AnnData's Dask writer converts
     them to, and the matrix's own for an in-memory one, which AnnData keeps.
 
-    Harpy then writes the values. A Dask matrix is computed one block along
-    its compressed axis at a time, rows for CSR and columns for CSC, sliced as
-    AnnData slices it, so that blocks split along the other axis are joined.
-    An in-memory matrix is one block. Each array collects the values its
-    blocks add, writes every whole unit, one unit per assignment, and keeps
-    the rest in memory for the next block; the last rest is written at the
-    end.
-    ``indptr`` is offset by the entries written before. Each unit is written
-    once and none is read back: the empty matrix holds only the first entry of
-    ``indptr``, a 0, which equals the fill value, so Zarr does not store it by
-    default (``write_empty_chunks``).
+    Harpy then writes the values. A Dask matrix is split into blocks along its
+    compressed axis, rows for CSR and columns for CSC, sliced as AnnData slices
+    it, so that blocks split along the other axis are joined. A batch of
+    blocks is computed with one ``dask.compute`` call (``_blocks_per_compute``),
+    so that they are computed in parallel and work they share upstream runs
+    once, and the blocks are then taken in order. An in-memory matrix is one
+    block. Each array collects the values its blocks add, writes every whole
+    unit, one unit per assignment, and keeps the rest in memory for the next
+    block; the last rest is written at the end. ``indptr`` is offset by the
+    entries written before. Each unit is written once and none is read back:
+    the empty matrix holds only the first entry of ``indptr``, a 0, which
+    equals the fill value, so Zarr does not store it by default
+    (``write_empty_chunks``).
 
     GPU (CuPy) matrices are copied to the host first, since Zarr writes from
     host memory, as AnnData's own GPU writer does: an in-memory one whole,
@@ -1094,40 +1110,56 @@ def _write_sparse_in_units(
     arrays = {name: group[name] for name in ("data", "indices", "indptr")}
     unit = (shards or chunks)[0]
     written = dict.fromkeys(arrays, 0)
-    # Values not yet written, less than one unit per array after each block. indptr
-    # starts with the entry AnnData's empty matrix wrote, so it is not read back.
+    # Values not yet written, as the pieces the blocks added and their total length:
+    # less than one unit per array after each block. indptr starts with the entry
+    # AnnData's empty matrix wrote, so it is not read back.
     waiting = {"data": [], "indices": [], "indptr": [np.zeros(1, dtype=arrays["indptr"].dtype)]}
+    waiting_length = {"data": 0, "indices": 0, "indptr": 1}
 
     def write_whole_units(name: str, values: np.ndarray, *, last: bool = False) -> None:
         """Add a block's values to what waits for array ``name``, and write its whole units.
 
-        Each unit is written once, in one assignment that starts at a unit
-        boundary; the rest, less than one unit, waits for the next block. With
-        ``last``, the rest is written too, as the array's last, partial unit.
+        The waiting pieces are joined only once they hold a whole unit, so a
+        value is copied at most once while it waits. Each unit is written once,
+        in one assignment that starts at a unit boundary; the rest, less than
+        one unit, waits for the next block. With ``last``, the rest is written
+        too, as the array's last, partial unit.
         """
         waiting[name].append(values)
-        flat = waiting[name][0] if len(waiting[name]) == 1 else np.concatenate(waiting[name])
-        n_write = len(flat) if last else len(flat) // unit * unit
+        waiting_length[name] += len(values)
+        if waiting_length[name] < unit and not last:
+            # Not a whole unit yet: keep the pieces as they are, without joining them.
+            return
+        # A whole unit or more, or the last call: join the pieces, once.
+        joined = waiting[name][0] if len(waiting[name]) == 1 else np.concatenate(waiting[name])
+        n_write = len(joined) if last else len(joined) // unit * unit
         if n_write:
             array, start = arrays[name], written[name]
             array.resize((start + n_write,))
             # One unit per assignment, so that Zarr encodes one unit at a time.
             for first in range(0, n_write, unit):
                 stop = min(first + unit, n_write)
-                array[start + first : start + stop] = flat[first:stop]
+                array[start + first : start + stop] = joined[first:stop]
             written[name] += n_write
-        # A copy, so that the block the rest comes from can be freed.
-        waiting[name] = [flat[n_write:].copy()] if n_write < len(flat) else []
+        # A copy, so that the joined array the rest comes from can be freed.
+        rest = joined[n_write:].copy()
+        waiting[name], waiting_length[name] = ([rest] if len(rest) else []), len(rest)
 
     if isinstance(value, da.Array):
+        bounds = list(accumulate(value.chunks[axis], initial=0))
+        n_blocks, per_compute = len(bounds) - 1, _blocks_per_compute()
 
         def computed_blocks() -> Iterator[sparse.spmatrix]:
-            start = 0
-            for size in value.chunks[axis]:
-                lines = slice(start, start + size)
-                block = value[(lines, slice(None)) if axis == 0 else (slice(None), lines)].compute()
-                yield block.get() if isinstance(block, _GPU_SPARSE_TYPES) else block
-                start += size
+            # A batch of blocks per dask.compute call, so that they are computed in
+            # parallel and work they share upstream runs once; the buffer still takes
+            # them in order.
+            for first in range(0, n_blocks, per_compute):
+                batch = []
+                for index in range(first, min(first + per_compute, n_blocks)):
+                    lines = slice(bounds[index], bounds[index + 1])
+                    batch.append(value[(lines, slice(None)) if axis == 0 else (slice(None), lines)])
+                for block in dask.compute(*batch):
+                    yield block.get() if isinstance(block, _GPU_SPARSE_TYPES) else block
 
         blocks = computed_blocks()
     else:
@@ -1137,8 +1169,9 @@ def _write_sparse_in_units(
         block = block.asformat(matrix_format)
         write_whole_units("data", block.data)
         write_whole_units("indices", block.indices)
+        # A block's indptr counts from 0, so offset it by the entries of the blocks before,
+        # as AnnData's append does; [1:] drops its leading 0, the previous block's end.
         write_whole_units("indptr", block.indptr[1:].astype(arrays["indptr"].dtype, copy=False) + entries)
-        # As AnnData's append: offset by the entries written so far.
         entries += len(block.indices)
     for name, array in arrays.items():
         write_whole_units(name, np.empty(0, dtype=array.dtype), last=True)
