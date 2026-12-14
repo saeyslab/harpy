@@ -282,12 +282,12 @@ def cosmx(
     and the transcript-provided targets and classes are retained.
 
     AtoMx measures transcript coordinates from pixel corners, from 0 up to and
-    including the FOV's width and height, while Harpy centers each pixel on its
-    integer coordinates, as when it counts transcripts in cells. The reader
-    converts the coordinates, so that each transcript lies on the pixel on which
-    AtoMx assigns it to a cell; a transcript on a FOV's far edge lies on the
-    FOV's last pixel. A coordinate beyond the FOV's width or height, or below
-    0, raises.
+    including the FOV's width and height. Harpy and spatialdata use the same
+    convention: pixel ``j`` covers ``[j, j + 1)``, as when Harpy counts
+    transcripts in cells. The reader keeps the coordinates, flips them with
+    their FOV, and places each transcript on the pixel on which AtoMx assigns it
+    to a cell; a transcript on a FOV's far edge lies on the FOV's last pixel. A
+    coordinate beyond the FOV's width or height, or below 0, raises.
 
     FOV selection is permissive for known FOVs. For each sample, the reader
     intersects requested and positioned FOVs (FOVs with a morphology TIFF,

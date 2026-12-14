@@ -392,14 +392,14 @@ def aggregate_points(
         partial_counts: list[DaskDataFrame] = []
         for pair_ordinal, pair in enumerate(pairs):
             points = sdata.points[pair.points_name]
-            # Lazily map every point to the nonzero label of the pixel that contains it.
-            # The result contains one (feature, instance) row per assigned
-            # point. The source class column is validated against the panel
-            # before assignment and is not carried through it: the panel's
-            # class axes later select the columns of X and of each
-            # non-expression class matrix. Coordinates, outside points and background assignments
-            # are omitted; aggregation into compact (instance, feature, count)
-            # rows happens below.
+            # Lazily map every point to the nonzero label of the pixel that
+            # contains it. The result contains one (feature, instance) row per
+            # assigned point. The source class column is validated against the
+            # panel before assignment and is not carried through it: the
+            # panel's class axes later select the columns of X and of each
+            # non-expression class matrix. Coordinates, outside points and
+            # background assignments are omitted; aggregation into compact
+            # (instance, feature, count) rows happens below.
             assigned_points = _assign_points_to_labels(
                 se=_get_spatial_element(sdata, element_name=pair.labels_name),
                 ddf=points,

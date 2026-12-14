@@ -985,8 +985,8 @@ def test_assign_points_to_labels_routes_once_across_irregular_chunks():
             pd.DataFrame(
                 {
                     "point_id": np.arange(10),
-                    # Pixel j covers [j, j + 1): (0.5, 0.5) lies in pixel (0, 0), and (2.5, 2.5) in pixel (2, 2),
-                    # in the second chunk along y.
+                    # Pixel j covers [j, j + 1): (0.5, 0.5) lies in pixel (0, 0), and
+                    # (2.5, 2.5) in pixel (2, 2), in the second chunk along y.
                     "x": [0, 3, 5, 7, -1, 1, 0.5, 2.5, 4, 6],
                     "y": [0, 0, 2, 0, 0, 1, 0.5, 2.5, 4, 4],
                     "feature": pd.Series(["A", "B", "C", "A", "B", "C", "A", "B", "C", "A"], dtype=categories),
@@ -1062,7 +1062,8 @@ def test_classify_points_by_label_block_uses_half_open_irregular_grid():
         [15, 24],
         [16, 21],
     ]
-    # Point 1 lies at (x=2.5, y=1.5) in labels coordinates, in pixel (y=1, x=2): pixel j covers [j, j + 1).
+    # Pixel j covers [j, j + 1), so point 1, at (x=2.5, y=1.5) in labels coordinates,
+    # lies in pixel (y=1, x=2).
     assert result[["labels_x", "labels_y"]].to_numpy().tolist() == [[0, 0], [2, 1], [3, 0], [5, 4], [6, 1]]
     assert result["block_id"].to_list() == [0, 0, 1, 5, 2]
     assert result["block_id"].dtype == np.dtype(np.int64)
@@ -1927,7 +1928,8 @@ def test_bin_counts_assigns_points_to_the_pixel_that_contains_them():
     )
     adata.obsm[_SPATIAL] = xy
     sdata = SpatialData(tables={"spots": TableModel.parse(adata)})
-    # 400 squares, so that the labels are not uint8, which bin_counts rejects for an unrelated reason.
+    # 400 squares, so that the labels are not uint8, which bin_counts rejects for an
+    # unrelated reason.
     sdata = hp.im.add_grid_labels(
         sdata,
         shape=(200, 200),

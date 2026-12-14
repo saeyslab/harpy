@@ -257,9 +257,7 @@ def stratamap(
       id k + 1;
     - shapes ``<dataset_id>_square_<NNN>um`` (squares of N µm) and labels
       ``<dataset_id>_square_<NNN>um_labels`` (one pixel of N µm per bin). Only bins with spots are
-      in the table, shapes and labels. Do not bin spots onto these labels with
-      ``hp.tb.bin_counts``: it assigns positions to the nearest pixel centre, which shifts the
-      bins by half a pixel (see https://github.com/saeyslab/harpy/issues/301).
+      in the table, shapes and labels.
 
     If `clusters`, for the table ``cell`` and each table ``square_<NNN>um``:
 

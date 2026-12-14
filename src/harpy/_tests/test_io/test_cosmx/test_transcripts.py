@@ -74,15 +74,17 @@ def test_add_transcript_points_splits_mosaics_and_roundtrips(
     assert "CellId" not in points_1.columns
     assert "fov" not in points_1.columns
 
-    # AtoMx pixel corners become pixel centers, x - 0.5, and x is flipped, as 8 - 1 - (x - 0.5).
+    # AtoMx pixel corners are kept, and x is flipped, as 8 - x, less the epsilon that keeps
+    # whole numbers in the mirrored pixel.
+    epsilon = _transcripts._TIE_EPSILON
     values_1 = points_1.compute().reset_index(drop=True)
-    np.testing.assert_allclose(sorted(values_1["x"]), [4.0, 6.5, 15.5], atol=1e-5)
-    np.testing.assert_allclose(sorted(values_1["y"]), [0.5, 1.5, 4.0], atol=1e-5)
+    np.testing.assert_allclose(sorted(values_1["x"]), np.array([4.5, 7.0, 16.0]) - epsilon)
+    np.testing.assert_allclose(sorted(values_1["y"]), [1.0, 2.0, 4.5])
     assert values_1["source_compartment"].isna().sum() == 1
     assert sorted(values_1["quality"]) == [0.5, 0.5, 1.5]
 
     values_2 = points_2.compute()
-    np.testing.assert_allclose(values_2[["x", "y"]], [[0.5, 5.5]], atol=1e-5)
+    np.testing.assert_allclose(values_2[["x", "y"]], [[1.0 - epsilon, 6.0]])
     _assert_transformations(sdata, "transcripts_mosaic_1", mosaic=1)
     _assert_transformations(sdata, "transcripts_mosaic_2", mosaic=2)
 
@@ -153,8 +155,8 @@ def test_transcript_coordinates_follow_raster_orientation(
         path=Path("transcripts.csv"),
     )
 
-    # The pixel on which the transcript lies, as labels lookups round to it.
-    assert (np.rint(result.loc[0, "x"]), np.rint(result.loc[0, "y"])) == expected
+    # The pixel that contains the transcript: pixel j covers [j, j + 1), as in labels lookups.
+    assert (np.floor(result.loc[0, "x"]), np.floor(result.loc[0, "y"])) == expected
 
 
 @pytest.mark.parametrize(
@@ -199,7 +201,7 @@ def test_transcript_coordinates_must_be_inside_fov_bounds(x: float, y: float) ->
         (6.0, 8.0),
     ],
 )
-def test_transcript_coordinates_round_to_the_atomx_pixel(x: float, y: float, flip_x: bool, flip_y: bool) -> None:
+def test_transcript_coordinates_lie_on_the_atomx_pixel(x: float, y: float, flip_x: bool, flip_y: bool) -> None:
     frame = _transcript_partition(x=x, y=y)
 
     # An odd and a large origin: the conversion must survive the float64 spacing at mosaic coordinates.
@@ -213,8 +215,8 @@ def test_transcript_coordinates_round_to_the_atomx_pixel(x: float, y: float, fli
         path=Path("transcripts.csv"),
     )
 
-    assert np.rint(result.loc[0, "x"]) == 13 + _atomx_pixel(x, 6, flip=flip_x)
-    assert np.rint(result.loc[0, "y"]) == 100_001 + _atomx_pixel(y, 8, flip=flip_y)
+    assert np.floor(result.loc[0, "x"]) == 13 + _atomx_pixel(x, 6, flip=flip_x)
+    assert np.floor(result.loc[0, "y"]) == 100_001 + _atomx_pixel(y, 8, flip=flip_y)
 
 
 @pytest.mark.parametrize("flip_y", [False, True])
