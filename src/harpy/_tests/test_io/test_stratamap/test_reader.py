@@ -130,6 +130,23 @@ def test_harpy_validates_the_metadata(sdata):
         assert hp.get_element_coordinate_system(sdata, name) == D, name
 
 
+def test_harpy_metadata_gives_the_pixel_size_of_every_element(sdata):
+    # microns_per_unit of D times the scale of each element's transformation to D, without the µm
+    # coordinate system.
+    expected = {
+        f"{D}_full_image": FULL_PIXEL_SIZE,
+        f"{D}_spot_labels": FULL_PIXEL_SIZE,
+        f"{D}_1um_image": 1.0,
+        f"{D}_tissue_mask": 1.0,
+        f"{D}_cell_labels": 1.0,
+        f"{D}_nucleus_labels": 1.0,
+        **{f"{D}_{bin_table_name(bin_size)}_labels": float(bin_size) for bin_size in BIN_SIZES},
+    }
+    assert set(expected) == {*sdata.images, *sdata.labels}
+    for name, size in expected.items():
+        assert hp.get_element_microns_per_pixel(sdata, name) == pytest.approx({"y": size, "x": size}), name
+
+
 @pytest.mark.parametrize(
     "name, attr, pixel_size",
     [("full_image", "full_image", FULL_PIXEL_SIZE), ("1um_image", "image_1um", 1.0)],

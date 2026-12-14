@@ -215,9 +215,12 @@ def stratamap(
 
     ``coordinate_systems`` holds one record, for the pixel coordinate system ``<dataset_id>``, as
     an element may be transformed to at most one coordinate system with a record. It holds the
-    facts of the sample: ``microns_per_unit`` is the pixel size, the micrometers per unit of
-    ``<dataset_id>``, and ``ome_annotations`` holds the map annotations of the OME-XML, such as
-    ``RegisteringData``, which places the image on the slide.
+    facts of the sample: ``microns_per_unit`` is the micrometers per unit of ``<dataset_id>``, the
+    pixel size of the full-resolution image, and ``ome_annotations`` holds the map annotations of
+    the OME-XML, such as ``RegisteringData``, which places the image on the slide. The pixel size
+    of any element is ``microns_per_unit`` times the scale of its transformation to
+    ``<dataset_id>``, as returned by :func:`harpy.get_element_microns_per_pixel`: 1 µm for the
+    1 µm image, the tissue mask and the cell and nucleus labels.
 
     :func:`harpy.get_coordinate_system_metadata` returns the record as a table, and
     :func:`harpy.get_element_coordinate_system` returns ``<dataset_id>`` for every element.

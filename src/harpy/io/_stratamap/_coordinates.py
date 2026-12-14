@@ -28,6 +28,8 @@ from spatialdata.transformations import (
     Translation,
 )
 
+from harpy.metadata._registry import _MICRONS_PER_UNIT_KEY, _SAMPLE_ID_KEY
+
 _MICRON_COORDINATE_SYSTEM = "{dataset_id}_micron"
 
 
@@ -115,7 +117,7 @@ class CoordinateSystems:
         most one coordinate system with Harpy metadata, so only the pixel coordinate system has
         it, as in `harpy.io.cosmx`.
         """
-        return {"sample_id": self.dataset_id, "microns_per_unit": self.pixel_size}
+        return {_SAMPLE_ID_KEY: self.dataset_id, _MICRONS_PER_UNIT_KEY: self.pixel_size}
 
 
 def _scale_translate(scale: tuple[float, float], translation: tuple[float, float]) -> BaseTransformation:

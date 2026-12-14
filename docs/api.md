@@ -24,7 +24,8 @@ Import Harpy as::
 ## Metadata
 
 Read the metadata that readers record for the coordinate systems they write, find the coordinate
-system with Harpy metadata of an element, and validate that metadata against its rules.
+system with Harpy metadata of an element and its pixel size, and validate that metadata against its
+rules.
 
 ```{eval-rst}
 
@@ -35,6 +36,7 @@ system with Harpy metadata of an element, and validate that metadata against its
 
     get_coordinate_system_metadata
     get_element_coordinate_system
+    get_element_microns_per_pixel
     validate_coordinate_system_metadata
 ```
 
