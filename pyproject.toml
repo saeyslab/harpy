@@ -141,13 +141,10 @@ docs = [
     "sphinx-copybutton",
     "sphinxcontrib-mermaid",
 ]
-benchmark =[
-    "asv",
-]
 dev = [
     "pre-commit",
     "twine>=4.0.2",
-    "harpy-analysis[extra,test,docs,benchmark]",
+    "harpy-analysis[extra,test,docs]",
 ]
 
 [project.urls]
