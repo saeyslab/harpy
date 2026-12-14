@@ -516,6 +516,8 @@ def test_end_to_end_csr_write_lazy_read_and_scanpy_pca(make_table_io_store, monk
     # Writes store each array of a sparse matrix in chunks of _STORED_CHUNK_BYTES
     # // 8 entries (_choose_sparse_stored_chunks): 256 bytes give 32 entries.
     monkeypatch.setattr(anndata_storage, "_STORED_CHUNK_BYTES", 256)
+    # Shards of four chunks: sparse shards are not capped at the matrix size.
+    monkeypatch.setattr(anndata_storage, "_STORED_SHARD_BYTES", 4 * 256)
     path = make_table_io_store()
     rng = np.random.default_rng(0)
     values = rng.normal(size=(40, 30)) * (rng.random((40, 30)) < 0.3)

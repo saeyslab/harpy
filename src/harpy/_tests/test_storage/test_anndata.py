@@ -350,13 +350,16 @@ def test_rechunk_to_write_blocks_leaves_arrays_without_values_unchanged():
         assert anndata_storage._rechunk_to_write_blocks(values, unit_rows=1) is values
 
 
-def _write_layout_test_tables(tmp_path, monkeypatch, zarr_format, *, stored_chunk_bytes, stored_shard_bytes=None):
+def _write_layout_test_tables(tmp_path, monkeypatch, zarr_format, *, stored_chunk_bytes, stored_shard_bytes):
     """Write one table through Harpy's writer and once through a plain write_elem.
 
     ``stored_chunk_bytes`` replaces ``_STORED_CHUNK_BYTES`` for the test, and
-    ``stored_shard_bytes``, if given, ``_STORED_SHARD_BYTES``, so that each
-    layout test can choose constants that make its checks meaningful.
-    Returns Harpy's table group, the reference group and the dense matrix values.
+    ``stored_shard_bytes`` ``_STORED_SHARD_BYTES``, so that each layout test
+    can choose constants that make its checks meaningful. Both are lowered
+    together: sparse shards are not capped at the matrix size, so tiny chunks
+    in 128 MiB shards would give shards of millions of chunks, with indexes of
+    hundreds of MB. Returns Harpy's table group, the reference group and the
+    dense matrix values.
 
     In a Zarr v2 store, the reference is written with AnnData's automatic
     sharding off: AnnData >= 0.14 would give its Dask layer shards, which Zarr
@@ -364,8 +367,7 @@ def _write_layout_test_tables(tmp_path, monkeypatch, zarr_format, *, stored_chun
     compare with the reference.
     """
     monkeypatch.setattr(anndata_storage, "_STORED_CHUNK_BYTES", stored_chunk_bytes)
-    if stored_shard_bytes is not None:
-        monkeypatch.setattr(anndata_storage, "_STORED_SHARD_BYTES", stored_shard_bytes)
+    monkeypatch.setattr(anndata_storage, "_STORED_SHARD_BYTES", stored_shard_bytes)
     n_obs = 30
     values = np.arange(n_obs * 6, dtype=np.float64).reshape(n_obs, 6)
     obs = pd.DataFrame(
@@ -450,7 +452,9 @@ def test_writer_stores_in_memory_sparse_layer_in_fixed_length_chunks(tmp_path, m
     this small. Dask input, one-line first blocks and CSC matrices are tested
     in test_sparse_matrices_get_the_fixed_chunk_length_whatever_their_first_block.
     """
-    group, _, values = _write_layout_test_tables(tmp_path, monkeypatch, zarr_format, stored_chunk_bytes=100)
+    group, _, values = _write_layout_test_tables(
+        tmp_path, monkeypatch, zarr_format, stored_chunk_bytes=100, stored_shard_bytes=400
+    )
 
     for name in ("data", "indices", "indptr"):
         assert group[f"layers/sparse/{name}"].chunks == (12,), name
@@ -473,7 +477,9 @@ def test_writer_keeps_anndata_defaults_for_other_arrays(tmp_path, monkeypatch, z
     the sparse rule for the sparse matrix's arrays and the dense rule for the
     others.
     """
-    group, reference, _ = _write_layout_test_tables(tmp_path, monkeypatch, zarr_format, stored_chunk_bytes=8)
+    group, reference, _ = _write_layout_test_tables(
+        tmp_path, monkeypatch, zarr_format, stored_chunk_bytes=8, stored_shard_bytes=4 * 8
+    )
 
     sparse_arrays = ("uns/sparse/data", "uns/sparse/indices", "uns/sparse/indptr")
     for name in (
@@ -503,6 +509,8 @@ def test_writer_keeps_anndata_defaults_for_other_arrays(tmp_path, monkeypatch, z
 def test_writer_uses_the_logical_path_rather_than_the_staged_name(tmp_path, monkeypatch):
     """Components staged under temporary names are chunked by their logical path."""
     monkeypatch.setattr(anndata_storage, "_STORED_CHUNK_BYTES", 100)
+    # Shards of four chunks: sparse shards are not capped at the matrix size.
+    monkeypatch.setattr(anndata_storage, "_STORED_SHARD_BYTES", 4 * 100)
     group = zarr.open_group(str(tmp_path / "elements.zarr"), mode="w", zarr_format=3)
     values = np.ones((30, 6))
     components = {
@@ -853,6 +861,8 @@ def test_sparse_matrices_get_the_fixed_chunk_length_whatever_their_first_block(
     split.
     """
     monkeypatch.setattr(anndata_storage, "_STORED_CHUNK_BYTES", 512)
+    # Shards of four chunks: sparse shards are not capped at the matrix size.
+    monkeypatch.setattr(anndata_storage, "_STORED_SHARD_BYTES", 4 * 512)
     rng = np.random.default_rng(0)
     values = rng.random((40, 30)) * (rng.random((40, 30)) < 0.3)
     if kind == "dask_empty_first_block":
@@ -875,6 +885,8 @@ def test_sparse_matrices_get_the_fixed_chunk_length_whatever_their_first_block(
 def test_small_sparse_matrices_get_the_same_uncapped_chunk_length(tmp_path, monkeypatch, values):
     """A sparse matrix shorter than one chunk is not capped at its size: one padded chunk per array."""
     monkeypatch.setattr(anndata_storage, "_STORED_CHUNK_BYTES", 64)
+    # Shards of four chunks: sparse shards are not capped at the matrix size.
+    monkeypatch.setattr(anndata_storage, "_STORED_SHARD_BYTES", 4 * 64)
     group = zarr.open_group(str(tmp_path / "elements.zarr"), mode="w", zarr_format=3)
 
     _write_anndata_element(group, ("X",), sparse.csr_matrix(values), logical_path=("X",), create_parents=False)
