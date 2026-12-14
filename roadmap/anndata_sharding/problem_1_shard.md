@@ -870,7 +870,9 @@ test, then pass without exercising more than one shard.
     [`test_automatic_sharding_applies_to_sparse_matrices_only`](../../src/harpy/_tests/test_storage/test_anndata.py),
     both cases. It asserted that dense matrices have no shards, and they now have Harpy's shards.
     Renamed to `test_automatic_sharding_setting_gives_dense_matrices_harpys_shards`, with in-memory and
-    Dask inputs, and the setting on and off.
+    Dask inputs, and the setting on and off; renamed again in sparse part 3 to
+    `test_automatic_sharding_setting_gives_matrices_harpys_shards`, once sparse matrices got Harpy's
+    shards too.
   - Done in part 2:
     [`test_misaligned_dask_inputs_write_each_stored_chunk_once`](../../src/harpy/_tests/test_storage/test_anndata.py):
     it counted writes per chunk object, and a shard is one object. It now counts per shard, with
@@ -915,7 +917,7 @@ test, then pass without exercising more than one shard.
   - values unchanged, in the `test_writer_stores_dense_matrices_in_row_only_chunks` family.
 
   Covered by `test_writer_stores_dense_matrices_in_row_only_chunks_and_shards`, renamed from
-  `..._row_only_chunks`, and by `test_automatic_sharding_setting_gives_dense_matrices_harpys_shards`.
+  `..._row_only_chunks`, and by `test_automatic_sharding_setting_gives_matrices_harpys_shards`.
 
 - [x] Write blocks of whole shards, and each shard written once, extending the counting-store test.
       Done in part 2, 2026-12-13: `test_misaligned_dask_inputs_write_each_shard_or_chunk_once`.
@@ -1274,29 +1276,70 @@ shards avoids the rewrites, but gives 435 objects instead of 14, which is what #
 
 #### Tests
 
-- [ ] Matrices in memory and from Dask, CSR and CSC, get the same chunks and shards whatever their first
+- [x] Matrices in memory and from Dask, CSR and CSC, get the same chunks and shards whatever their first
       block, extending `test_sparse_matrices_get_the_fixed_chunk_length_whatever_their_first_block`.
-- [ ] Each shard is written once and none is read back, for blocks smaller and larger than a shard
-      (counting store).
-- [ ] An in-memory sparse matrix, CSR and CSC, is streamed in blocks like a Dask one: each shard written
+      Done in sparse part 3, 2026-12-14: it now checks the shards too, and is renamed to
+      `test_sparse_matrices_get_fixed_chunk_and_shard_lengths_whatever_their_first_block`. With it,
+      the tests whose text still described AnnData's sparse writer were updated:
+      `test_automatic_sharding_setting_gives_matrices_harpys_shards` (renamed from `..._dense_matrices_...`),
+      which now checks Harpy's sparse shard length, and a comment in
+      `test_end_to_end_csr_write_lazy_read_and_scanpy_pca`.
+- [x] Each shard is written once and none is read back, for blocks smaller and larger than a shard
+      (counting store). Done in sparse part 3, 2026-12-14:
+      `test_sparse_matrices_write_each_shard_or_chunk_once`, with Dask blocks of 4 lines (fewer values
+      than a shard) and of 25 lines (more than three shards), for CSR and CSC. It also checks that
+      `data` takes exactly as many stored objects as its values need. `_CountingStore` now also counts
+      Zarr v2 chunk keys, which have no `/c/`.
+- [x] An in-memory sparse matrix, CSR and CSC, is streamed in blocks like a Dask one: each shard written
       once and none read back, with the same values, attributes and dtypes as an AnnData-written
-      reference.
-- [ ] Values, attributes and dtypes equal those of an AnnData-written reference, with
+      reference. Done 2026-12-14, as the in-memory cases of the two tests above and below; it is
+      written as one block (see Decisions).
+- [x] Values, attributes and dtypes equal those of an AnnData-written reference, with
       `write_csr_csc_indices_with_min_possible_dtype` off and on, for in-memory matrices (their own
-      index dtypes, such as `int32`) and Dask matrices (`int64`) alike.
-- [ ] Zarr v2, and `auto_shard_zarr_v3=False`: no shards, and each chunk written once.
-- [ ] Edge cases: no values at all, zero rows (CSR) or columns (CSC), a first block without values, a
-      single block, and blocks split along the minor axis.
-- [ ] Incoming `dataset_kwargs`, such as a compressor, reach the arrays.
-- [ ] GPU matrices, with stand-ins for AnnData's CuPy types, since CuPy is not in `.venv`: an in-memory
+      index dtypes, such as `int32`) and Dask matrices (`int64`) alike. Done 2026-12-14:
+      `test_sparse_matrices_get_the_values_attributes_and_dtypes_anndata_writes`.
+- [x] Zarr v2, and `auto_shard_zarr_v3=False`: no shards, and each chunk written once. Done 2026-12-14,
+      as two cases of `test_sparse_matrices_write_each_shard_or_chunk_once`.
+- [x] Edge cases: no values at all, zero rows (CSR) or columns (CSC), a first block without values, a
+      single block, and blocks split along the minor axis. Done 2026-12-14:
+      `test_sparse_writer_edge_cases_keep_the_values_and_the_shape`.
+- [x] Incoming `dataset_kwargs`, such as a compressor, reach the arrays. Done 2026-12-14:
+      `test_incoming_dataset_kwargs_reach_the_sparse_arrays`, with a gzip compressor, from memory and
+      from Dask.
+- [x] GPU matrices, with stand-ins for AnnData's CuPy types, since CuPy is not in `.venv`: an in-memory
       CuPy sparse matrix gets Harpy's chunks and shards, and the values, attributes and dtypes of
       AnnData's writer; an in-memory CuPy dense matrix is written one shard at a time; an unsupported
-      sparse type raises the error.
-- [ ] Batched computation: blocks reach the buffer in order and each shard is written once, for a batch
+      sparse type raises the error. Done 2026-12-14: `test_gpu_sparse_matrices_are_written_like_in_memory_ones`,
+      `test_gpu_dense_matrices_are_copied_to_the_host_one_shard_at_a_time` (the host copies are
+      0, 6, 6, 6 and 4 rows) and `test_sparse_matrices_of_other_types_raise_with_their_path`, for an
+      in-memory value and a Dask array whose blocks are of another type. The two
+      GPU tests are skipped where CuPy is installed, since the stand-ins need AnnData's placeholder
+      types. Dask arrays with CuPy blocks are not covered.
+- [x] Batched computation: blocks reach the buffer in order and each shard is written once, for a batch
       size of one, one smaller than the number of blocks, and one larger; upstream work shared between
-      the blocks of a batch runs once.
-- [ ] Inputs stay unchanged (the writer contract), including a Dask sparse matrix in `uns`, which still
-      goes through AnnData's writer.
+      the blocks of a batch runs once. Done 2026-12-14:
+      `test_dask_sparse_blocks_are_computed_in_batches_and_written_in_order`, with 4 blocks over 6
+      counted base blocks: 8 generations for one block per call, 6 for batches of 2 and for one batch.
+- [x] Inputs stay unchanged (the writer contract), including a Dask sparse matrix in `uns`, which still
+      goes through AnnData's writer. Done 2026-12-14: `test_sparse_inputs_stay_unchanged`, with an
+      in-memory matrix and persisted Dask blocks in `layers` and in `uns`.
+- [x] Review whether the tests, written after the code, suffice (2026-12-14). Line and branch coverage
+      of the new code, from `test_anndata.py`, is complete. Five gaps that coverage does not show got
+      tests:
+  - in-memory edge cases, no values and no rows or columns: two more cases of
+    `test_sparse_writer_edge_cases_keep_the_values_and_the_shape`;
+  - lengths that are exact multiples of a unit, 96 values and 48 `indptr` entries:
+    `test_sparse_arrays_that_fill_whole_units_leave_no_rest`;
+  - SciPy's sparse arrays, `csr_array` and `csc_array`:
+    `test_scipy_sparse_arrays_are_written_like_sparse_matrices`;
+  - the rule of `_blocks_per_compute`:
+    `test_blocks_per_compute_is_the_number_of_threads_of_dasks_local_scheduler`;
+  - AnnData views: `test_sparse_matrices_of_anndata_views_are_written_like_sparse_matrices`.
+
+  Not covered by unit tests: Dask arrays with CuPy blocks (no GPU), and the buffer's memory
+  behaviour, which `scripts/sparse_block_batches.py` measures. The table writers' sparse paths are
+  covered end to end by the table io modules, in the wrap-up's broader run.
+
 - [x] As for the dense step, tests that lower `_STORED_CHUNK_BYTES` lower `_STORED_SHARD_BYTES` too, so
       that matrices span several shards. Done in sparse part 3, 2026-12-14, for every test that writes a
       sparse matrix with a lowered chunk size, to shards of four chunks: `_write_layout_test_tables`,
