@@ -1,6 +1,9 @@
+import importlib.util
 import warnings
 from collections import Counter
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 
 import anndata as ad
 import dask
@@ -11,7 +14,10 @@ import pytest
 import zarr
 from anndata import AnnData, Raw
 from anndata.abc import CSRDataset
+from anndata.compat import CupyArray, CupyCSCMatrix, CupyCSRMatrix
+from anndata.experimental import write_dispatched
 from anndata.io import read_elem, write_elem
+from dask.system import CPU_COUNT
 from dask.utils import parse_bytes
 from scipy import sparse
 from spatialdata import SpatialData
@@ -552,8 +558,13 @@ def test_writer_stores_dense_matrices_without_values(tmp_path, shape, expected, 
     np.testing.assert_array_equal(read_elem(group["X"]), values)
 
 
+def _is_chunk_key(key):
+    """Whether a store key names a stored chunk or shard: ``…/c/0`` in Zarr v3, ``…/0`` or ``…/0.0`` in Zarr v2."""
+    return "/c/" in key or key.rsplit("/", 1)[-1].replace(".", "").isdigit()
+
+
 class _CountingStore(LocalStore):
-    """Count writes and reads of stored chunks, not of metadata."""
+    """Count writes and reads of stored chunks or shards, not of metadata, in Zarr v2 and v3 stores."""
 
     def __init__(self, root):
         super().__init__(root)
@@ -561,13 +572,13 @@ class _CountingStore(LocalStore):
         self.reads = Counter()
 
     async def set(self, key, value):
-        if "/c/" in key:
+        if _is_chunk_key(key):
             self.writes[key] += 1
         return await super().set(key, value)
 
     async def get(self, key, prototype=None, byte_range=None):
         result = await super().get(key, prototype, byte_range)
-        if "/c/" in key and result is not None:
+        if _is_chunk_key(key) and result is not None:
             self.reads[key] += 1
         return result
 
@@ -893,6 +904,420 @@ def test_small_sparse_matrices_get_the_same_uncapped_chunk_length(tmp_path, monk
     for name in ("data", "indices", "indptr"):
         assert group[f"X/{name}"].chunks == (64 // 8,), name
     np.testing.assert_array_equal(read_elem(group["X"]).toarray(), values)
+
+
+def _lower_sparse_layout(monkeypatch):
+    """Sparse chunks of 96 // 8 = 12 entries, in shards of four chunks, 48 entries."""
+    monkeypatch.setattr(anndata_storage, "_STORED_CHUNK_BYTES", 96)
+    monkeypatch.setattr(anndata_storage, "_STORED_SHARD_BYTES", 4 * 96)
+
+
+def _sparse_test_matrix(matrix_format):
+    """A 60 × 60 float32 CSR or CSC matrix with 387 values, 9 shards of 48 entries, and int32 indices.
+
+    It is square, so that rows (CSR) and columns (CSC) hold about as many values:
+    blocks of 4 lines hold 18 to 36, fewer than a shard, and blocks of 25 lines
+    152 to 173, more than three shards, in both formats.
+    """
+    rng = np.random.default_rng(0)
+    values = (rng.random((60, 60)) * (rng.random((60, 60)) < 0.1)).astype(np.float32)
+    return getattr(sparse, f"{matrix_format}_matrix")(values)
+
+
+def _dask_sparse(matrix, lines, other=-1):
+    """A Dask array of ``matrix`` in blocks of ``lines`` rows (CSR) or columns (CSC), and ``other`` along the other axis."""
+    meta = type(matrix)((0, 0), dtype=matrix.dtype)
+    chunks = (lines, other) if matrix.format == "csr" else (other, lines)
+    return da.from_array(matrix, chunks=chunks, asarray=False, meta=meta)
+
+
+@pytest.mark.parametrize("matrix_format", ["csr", "csc"])
+@pytest.mark.parametrize(
+    "lines, zarr_format, auto_shard, unit",
+    [
+        # In memory: one block, written one shard at a time.
+        (None, 3, True, 48),
+        # Dask blocks smaller than a shard, and larger than three.
+        (4, 3, True, 48),
+        (25, 3, True, 48),
+        # Without shards, the stored chunk is the unit: Zarr v2, or automatic sharding off.
+        (4, 2, True, 12),
+        (4, 3, False, 12),
+    ],
+)
+def test_sparse_matrices_write_each_shard_or_chunk_once(
+    tmp_path, monkeypatch, matrix_format, lines, zarr_format, auto_shard, unit
+):
+    """Each shard of data, indices and indptr, or each chunk without shards, is written once and none is read back.
+
+    The blocks end inside shards, which AnnData's own writer would read back and
+    write again with the next block. Harpy holds back each array's values until
+    they fill a whole unit, so ``data`` takes as many stored objects as its 387
+    values need, each written once.
+    """
+    _lower_sparse_layout(monkeypatch)
+    matrix = _sparse_test_matrix(matrix_format)
+    value = matrix if lines is None else _dask_sparse(matrix, lines)
+    store = _CountingStore(tmp_path / "harpy.zarr")
+
+    with ad.settings.override(auto_shard_zarr_v3=auto_shard):
+        group = zarr.open_group(store=store, mode="w", zarr_format=zarr_format)
+        _write_anndata_element(group, ("X",), value, logical_path=("X",), create_parents=False)
+
+    assert set(store.writes.values()) == {1} and not store.reads
+    assert sum("/data/" in key for key in store.writes) == -(-matrix.nnz // unit)
+    written = zarr.open_group(str(tmp_path / "harpy.zarr"), mode="r")["X"]
+    for name in ("data", "indices", "indptr"):
+        assert written[name].chunks == (12,), name
+        assert written[name].shards == ((48,) if unit == 48 else None), name
+    assert (read_elem(written) != matrix).nnz == 0
+
+
+@pytest.mark.parametrize("min_indices_dtype", [False, True])
+@pytest.mark.parametrize("kind", ["memory", "dask"])
+@pytest.mark.parametrize("matrix_format", ["csr", "csc"])
+def test_sparse_matrices_get_the_values_attributes_and_dtypes_anndata_writes(
+    tmp_path, monkeypatch, matrix_format, kind, min_indices_dtype
+):
+    """Values, group attributes and dtypes equal those AnnData's own writer gives the same input.
+
+    AnnData creates the group from an empty matrix with the index dtypes AnnData
+    writes for that input: the matrix's own int32 from memory, int64 from Dask, or
+    with the minimal-indices setting the smallest that holds the 60 columns or rows,
+    uint8.
+    """
+    _lower_sparse_layout(monkeypatch)
+    matrix = _sparse_test_matrix(matrix_format)
+    value = matrix if kind == "memory" else _dask_sparse(matrix, 4)
+    group = zarr.open_group(str(tmp_path / "harpy.zarr"), mode="w", zarr_format=3)
+    reference = zarr.open_group(str(tmp_path / "reference.zarr"), mode="w", zarr_format=3)
+
+    with ad.settings.override(auto_shard_zarr_v3=True, write_csr_csc_indices_with_min_possible_dtype=min_indices_dtype):
+        _write_anndata_element(group, ("X",), value, logical_path=("X",), create_parents=False)
+        write_elem(reference, "X", value)
+
+    assert dict(group["X"].attrs) == dict(reference["X"].attrs)
+    for name in ("data", "indices", "indptr"):
+        assert group[f"X/{name}"].dtype == reference[f"X/{name}"].dtype, name
+    expected_indices = np.uint8 if min_indices_dtype else (np.int32 if kind == "memory" else np.int64)
+    assert group["X/indices"].dtype == expected_indices
+    assert (read_elem(group["X"]) != matrix).nnz == 0
+
+
+@pytest.mark.parametrize("matrix_format", ["csr", "csc"])
+@pytest.mark.parametrize(
+    "case, kind",
+    [
+        ("no_values", "memory"),
+        ("no_values", "dask"),
+        ("no_lines", "memory"),
+        ("no_lines", "dask"),
+        ("first_block_without_values", "dask"),
+        ("single_block", "dask"),
+        ("blocks_split_along_the_other_axis", "dask"),
+    ],
+)
+def test_sparse_writer_edge_cases_keep_the_values_and_the_shape(tmp_path, monkeypatch, matrix_format, case, kind):
+    """Edge cases of the sparse writer keep the values, the shape and Harpy's layout.
+
+    ``no_lines`` has no rows (CSR) or columns (CSC); ``first_block_without_values``
+    starts with a block of 4 empty lines; blocks split along the other axis are
+    joined, as AnnData joins them. The cases about blocks need Dask input; the
+    others are also written from memory, as one block.
+    """
+    _lower_sparse_layout(monkeypatch)
+    values = _sparse_test_matrix(matrix_format).toarray()
+    if case == "no_values":
+        values[:] = 0
+    elif case == "no_lines":
+        values = values[:0] if matrix_format == "csr" else values[:, :0]
+    elif case == "first_block_without_values":
+        if matrix_format == "csr":
+            values[:4] = 0
+        else:
+            values[:, :4] = 0
+    matrix = getattr(sparse, f"{matrix_format}_matrix")(values)
+    lines, other = {"single_block": (-1, -1), "blocks_split_along_the_other_axis": (4, 20)}.get(case, (4, -1))
+    value = matrix if kind == "memory" else _dask_sparse(matrix, lines, other)
+    group = zarr.open_group(str(tmp_path / "harpy.zarr"), mode="w", zarr_format=3)
+
+    with ad.settings.override(auto_shard_zarr_v3=True):
+        _write_anndata_element(group, ("X",), value, logical_path=("X",), create_parents=False)
+
+    assert tuple(group["X"].attrs["shape"]) == values.shape
+    for name in ("data", "indices", "indptr"):
+        assert group[f"X/{name}"].chunks == (12,) and group[f"X/{name}"].shards == (48,), name
+    np.testing.assert_array_equal(read_elem(group["X"]).toarray(), values)
+
+
+@pytest.mark.parametrize("kind", ["memory", "dask"])
+@pytest.mark.parametrize("matrix_format", ["csr", "csc"])
+def test_sparse_arrays_that_fill_whole_units_leave_no_rest(tmp_path, monkeypatch, matrix_format, kind):
+    """Arrays whose length is an exact multiple of a unit are written in whole units, with no rest at the end.
+
+    47 lines give an indptr of 48 entries, exactly one shard, and 96 values give
+    data and indices of exactly two shards: each shard is written once, and
+    nothing is left over for the last call.
+    """
+    _lower_sparse_layout(monkeypatch)
+    values = np.zeros((47, 60), dtype=np.float32)
+    values[:, :2] = 1.0
+    values[0, 2:4] = 2.0
+    if matrix_format == "csc":
+        values = values.T.copy()
+    matrix = getattr(sparse, f"{matrix_format}_matrix")(values)
+    value = matrix if kind == "memory" else _dask_sparse(matrix, 4)
+    store = _CountingStore(tmp_path / "harpy.zarr")
+
+    with ad.settings.override(auto_shard_zarr_v3=True):
+        group = zarr.open_group(store=store, mode="w", zarr_format=3)
+        _write_anndata_element(group, ("X",), value, logical_path=("X",), create_parents=False)
+
+    assert matrix.nnz == 96
+    written = zarr.open_group(str(tmp_path / "harpy.zarr"), mode="r")["X"]
+    assert written["data"].shape == (96,) and written["indptr"].shape == (48,)
+    assert set(store.writes.values()) == {1} and not store.reads
+    assert sum("/data/" in key for key in store.writes) == 2 and sum("/indptr/" in key for key in store.writes) == 1
+    np.testing.assert_array_equal(read_elem(written).toarray(), values)
+
+
+@pytest.mark.parametrize("kind", ["memory", "dask"])
+@pytest.mark.parametrize("array_type", ["csr_array", "csc_array"])
+def test_scipy_sparse_arrays_are_written_like_sparse_matrices(tmp_path, monkeypatch, array_type, kind):
+    """SciPy's sparse arrays, which AnnData accepts next to sparse matrices, get Harpy's layout and AnnData's encoding."""
+    _lower_sparse_layout(monkeypatch)
+    matrix = getattr(sparse, array_type)(_sparse_test_matrix(array_type[:3]))
+    value = matrix if kind == "memory" else _dask_sparse(matrix, 4)
+    group = zarr.open_group(str(tmp_path / "harpy.zarr"), mode="w", zarr_format=3)
+    reference = zarr.open_group(str(tmp_path / "reference.zarr"), mode="w", zarr_format=3)
+
+    with ad.settings.override(auto_shard_zarr_v3=True):
+        _write_anndata_element(group, ("X",), value, logical_path=("X",), create_parents=False)
+        write_elem(reference, "X", value)
+
+    assert dict(group["X"].attrs) == dict(reference["X"].attrs)
+    for name in ("data", "indices", "indptr"):
+        assert group[f"X/{name}"].chunks == (12,) and group[f"X/{name}"].shards == (48,), name
+        assert group[f"X/{name}"].dtype == reference[f"X/{name}"].dtype, name
+    assert (read_elem(group["X"]) != matrix).nnz == 0
+
+
+def test_sparse_matrices_of_anndata_views_are_written_like_sparse_matrices(tmp_path, monkeypatch):
+    """The sparse matrices of a view, SciPy subclasses that AnnData slices, get Harpy's layout and the view's values."""
+    _lower_sparse_layout(monkeypatch)
+    table = AnnData(X=_sparse_test_matrix("csr"), layers={"counts": _sparse_test_matrix("csc")})
+    view = table[::2]
+    group = zarr.open_group(str(tmp_path / "harpy.zarr"), mode="w", zarr_format=3)
+
+    with ad.settings.override(auto_shard_zarr_v3=True):
+        _write_anndata_element(group, ("table",), view, logical_path=(), create_parents=False)
+
+    for path, expected in (("X", view.X), ("layers/counts", view.layers["counts"])):
+        assert group[f"table/{path}/data"].chunks == (12,) and group[f"table/{path}/data"].shards == (48,), path
+        assert (read_elem(group[f"table/{path}"]) != expected).nnz == 0, path
+
+
+def test_blocks_per_compute_is_the_number_of_threads_of_dasks_local_scheduler():
+    """Dask's num_workers setting when it is set, otherwise the CPU count, as Dask's threaded scheduler chooses."""
+    with dask.config.set(num_workers=3):
+        assert anndata_storage._blocks_per_compute() == 3
+    with dask.config.set(num_workers=None):
+        assert anndata_storage._blocks_per_compute() == CPU_COUNT
+
+
+@pytest.mark.parametrize("kind", ["memory", "dask"])
+def test_incoming_dataset_kwargs_reach_the_sparse_arrays(tmp_path, monkeypatch, kind):
+    """A compressor passed to the writer reaches data, indices and indptr, next to Harpy's chunks and shards."""
+    _lower_sparse_layout(monkeypatch)
+    matrix = _sparse_test_matrix("csr")
+    value = matrix if kind == "memory" else _dask_sparse(matrix, 4)
+    group = zarr.open_group(str(tmp_path / "harpy.zarr"), mode="w", zarr_format=3)
+    callback = partial(anndata_storage._write_element_with_layout, root="/", logical_path=())
+
+    with ad.settings.override(auto_shard_zarr_v3=True):
+        write_dispatched(
+            group, "X", value, callback=callback, dataset_kwargs={"compressors": zarr.codecs.GzipCodec(level=1)}
+        )
+
+    for name in ("data", "indices", "indptr"):
+        (compressor,) = group[f"X/{name}"].compressors
+        assert isinstance(compressor, zarr.codecs.GzipCodec) and compressor.level == 1, name
+        assert group[f"X/{name}"].chunks == (12,) and group[f"X/{name}"].shards == (48,), name
+    assert (read_elem(group["X"]) != matrix).nnz == 0
+
+
+@pytest.mark.parametrize("per_compute, expected_generations", [(1, 8), (2, 6), (100, 6)])
+def test_dask_sparse_blocks_are_computed_in_batches_and_written_in_order(
+    tmp_path, monkeypatch, per_compute, expected_generations
+):
+    """Blocks are computed a batch at a time and written in order: each shard once, shared work once per batch.
+
+    The matrix is built from 6 base blocks of 10 rows, rechunked into 4 blocks of
+    15 rows: blocks 0 and 1 share base block 1, and blocks 2 and 3 share base block
+    4. One block per compute call generates those two base blocks twice, 8
+    generations in all; batches of 2 blocks, and a single batch, generate each base
+    block once. Every batch size writes the same values, each shard once.
+    """
+    _lower_sparse_layout(monkeypatch)
+    monkeypatch.setattr(anndata_storage, "_blocks_per_compute", lambda: per_compute)
+    matrix = _sparse_test_matrix("csr")
+    generations = []
+
+    def base_block(block_info=None):
+        (index, _) = block_info[None]["chunk-location"]
+        generations.append(index)
+        return matrix[10 * index : 10 * (index + 1)]
+
+    meta = sparse.csr_matrix((0, 0), dtype=matrix.dtype)
+    base = da.map_blocks(base_block, chunks=((10,) * 6, (60,)), dtype=matrix.dtype, meta=meta)
+    value = base.rechunk({0: 15})
+    store = _CountingStore(tmp_path / "harpy.zarr")
+
+    with ad.settings.override(auto_shard_zarr_v3=True):
+        group = zarr.open_group(store=store, mode="w", zarr_format=3)
+        _write_anndata_element(group, ("X",), value, logical_path=("X",), create_parents=False)
+
+    assert len(generations) == expected_generations
+    assert set(store.writes.values()) == {1} and not store.reads
+    assert (read_elem(zarr.open_group(str(tmp_path / "harpy.zarr"), mode="r")["X"]) != matrix).nnz == 0
+
+
+def test_sparse_inputs_stay_unchanged(tmp_path, monkeypatch):
+    """The writer leaves the caller's matrices unchanged: in memory, persisted Dask blocks, and a Dask matrix in uns.
+
+    AnnData's own Dask writer converts the first computed block's indices to int64
+    in place. Harpy's writer does not, and the matrix in uns, which still goes
+    through AnnData's writer, gets copied blocks first, so the persisted blocks the
+    caller still holds keep their int32 indices and values.
+    """
+    _lower_sparse_layout(monkeypatch)
+    matrix = _sparse_test_matrix("csr")
+    in_memory = matrix.copy()
+    persisted = _dask_sparse(matrix.copy(), 4).persist()
+    blocks = list(dict(persisted.dask).values())
+    before = [block.copy() for block in blocks]
+    table = AnnData(X=in_memory, layers={"lazy": persisted}, uns={"lazy": persisted})
+    group = zarr.open_group(str(tmp_path / "harpy.zarr"), mode="w", zarr_format=3)
+
+    with ad.settings.override(auto_shard_zarr_v3=True):
+        _write_anndata_element(group, ("table",), table, logical_path=(), create_parents=False)
+
+    assert in_memory.indices.dtype == np.int32 and (in_memory != matrix).nnz == 0
+    for block, copy in zip(blocks, before, strict=True):
+        assert block.indptr.dtype == copy.indptr.dtype and block.indices.dtype == copy.indices.dtype
+        assert (block != copy).nnz == 0
+    written = read_elem(group["table"])
+    assert (written.layers["lazy"] != matrix).nnz == 0 and (written.uns["lazy"] != matrix).nnz == 0
+
+
+# Stand-ins replace AnnData's placeholder CuPy types, which exist only without CuPy.
+_WITHOUT_CUPY = pytest.mark.skipif(
+    importlib.util.find_spec("cupy") is not None, reason="stand-ins need AnnData's placeholder CuPy types"
+)
+
+
+def _gpu_sparse_stand_in(matrix):
+    """An instance of AnnData's placeholder CuPy type for ``matrix``, whose ``.get()`` returns it, as CuPy's does."""
+    stand_in = (CupyCSRMatrix if matrix.format == "csr" else CupyCSCMatrix)()
+    stand_in.format, stand_in.shape, stand_in.dtype = matrix.format, matrix.shape, matrix.dtype
+    stand_in.get = lambda: matrix
+    return stand_in
+
+
+@_WITHOUT_CUPY
+@pytest.mark.parametrize("matrix_format", ["csr", "csc"])
+def test_gpu_sparse_matrices_are_written_like_in_memory_ones(tmp_path, monkeypatch, matrix_format):
+    """A GPU (CuPy) sparse matrix is copied to the host, then written as an in-memory SciPy matrix.
+
+    It gets Harpy's chunks and shards, each shard written once, and the values,
+    attributes and dtypes of AnnData's own GPU writer, which also copies to the host.
+    """
+    _lower_sparse_layout(monkeypatch)
+    matrix = _sparse_test_matrix(matrix_format)
+    store = _CountingStore(tmp_path / "harpy.zarr")
+    reference = zarr.open_group(str(tmp_path / "reference.zarr"), mode="w", zarr_format=3)
+
+    with ad.settings.override(auto_shard_zarr_v3=True):
+        group = zarr.open_group(store=store, mode="w", zarr_format=3)
+        _write_anndata_element(group, ("X",), _gpu_sparse_stand_in(matrix), logical_path=("X",), create_parents=False)
+        write_elem(reference, "X", _gpu_sparse_stand_in(matrix))
+
+    assert set(store.writes.values()) == {1} and not store.reads
+    written = zarr.open_group(str(tmp_path / "harpy.zarr"), mode="r")["X"]
+    assert dict(written.attrs) == dict(reference["X"].attrs)
+    for name in ("data", "indices", "indptr"):
+        assert written[name].chunks == (12,) and written[name].shards == (48,), name
+        assert written[name].dtype == reference[f"X/{name}"].dtype, name
+    assert (read_elem(written) != matrix).nnz == 0
+
+
+@_WITHOUT_CUPY
+def test_gpu_dense_matrices_are_copied_to_the_host_one_shard_at_a_time(tmp_path, monkeypatch):
+    """A GPU (CuPy) dense matrix with shards is copied to the host and written one shard at a time.
+
+    Stored chunks of 3 rows (96 bytes) in shards of 2 chunks (192 bytes): 22 rows
+    give 4 shards, the last one holding 4 rows. AnnData's GPU writer first copies
+    the empty slice, an assignment of 0 rows.
+    """
+    monkeypatch.setattr(anndata_storage, "_STORED_CHUNK_BYTES", 3 * 4 * 8)
+    monkeypatch.setattr(anndata_storage, "_STORED_SHARD_BYTES", 2 * 3 * 4 * 8)
+    values = np.arange(88, dtype=np.float64).reshape(22, 4)
+    copied_rows = []
+
+    def gpu_stand_in(array):
+        stand_in = CupyArray()
+        stand_in.shape, stand_in.dtype, stand_in.ndim, stand_in.host = array.shape, array.dtype, array.ndim, array
+
+        def get():
+            copied_rows.append(array.shape[0])
+            return array
+
+        stand_in.get = get
+        return stand_in
+
+    monkeypatch.setattr(CupyArray, "__getitem__", lambda self, index: gpu_stand_in(self.host[index]), raising=False)
+    store = _CountingStore(tmp_path / "harpy.zarr")
+
+    with ad.settings.override(auto_shard_zarr_v3=True):
+        group = zarr.open_group(store=store, mode="w", zarr_format=3)
+        _write_anndata_element(group, ("X",), gpu_stand_in(values), logical_path=("X",), create_parents=False)
+
+    assert copied_rows == [0, 6, 6, 6, 4]
+    assert sorted(store.writes.values()) == [1] * 4 and not store.reads
+    written = zarr.open_group(str(tmp_path / "harpy.zarr"), mode="r")["X"]
+    assert written.chunks == (3, 4) and written.shards == (6, 4)
+    assert dict(written.attrs) == {"encoding-type": "array", "encoding-version": "0.2.0"}
+    np.testing.assert_array_equal(written[...], values)
+
+
+@pytest.mark.parametrize(
+    "value, kind",
+    [
+        (object(), "object"),
+        # The blocks decide for a Dask array: here dense NumPy blocks.
+        (da.zeros((4, 4), chunks=2), "a Dask array of ndarray"),
+    ],
+)
+def test_sparse_matrices_of_other_types_raise_with_their_path(tmp_path, value, kind):
+    """A value with a CSR/CSC encoding at a matrix path that is neither SciPy nor CuPy raises, naming it and its path.
+
+    The callback is called directly, with a CSR encoding AnnData would not give
+    these values, so that both wordings of the error are reached: an in-memory
+    value, and a Dask array whose blocks are of another type.
+    """
+    group = zarr.open_group(str(tmp_path / "harpy.zarr"), mode="w", zarr_format=3)
+
+    with pytest.raises(TypeError, match=rf"Cannot write the sparse matrix at 'layers/counts', {kind}: Harpy writes"):
+        anndata_storage._write_element_with_layout(
+            None,
+            group,
+            "counts",
+            value,
+            iospec=SimpleNamespace(encoding_type="csr_matrix"),
+            dataset_kwargs={},
+            root="/",
+            logical_path=("layers",),
+        )
 
 
 @pytest.mark.parametrize("mode", ["lazy", "backed"])
