@@ -925,7 +925,10 @@ def _sparse_test_matrix(matrix_format):
 
 
 def _dask_sparse(matrix, lines, other=-1):
-    """A Dask array of ``matrix`` in blocks of ``lines`` rows (CSR) or columns (CSC), and ``other`` along the other axis."""
+    """A Dask array of ``matrix`` in blocks of ``lines`` rows (CSR) or columns (CSC).
+
+    Along the other axis, the blocks are ``other`` long, the whole axis by default.
+    """
     meta = type(matrix)((0, 0), dtype=matrix.dtype)
     chunks = (lines, other) if matrix.format == "csr" else (other, lines)
     return da.from_array(matrix, chunks=chunks, asarray=False, meta=meta)
@@ -1084,7 +1087,7 @@ def test_sparse_arrays_that_fill_whole_units_leave_no_rest(tmp_path, monkeypatch
 @pytest.mark.parametrize("kind", ["memory", "dask"])
 @pytest.mark.parametrize("array_type", ["csr_array", "csc_array"])
 def test_scipy_sparse_arrays_are_written_like_sparse_matrices(tmp_path, monkeypatch, array_type, kind):
-    """SciPy's sparse arrays, which AnnData accepts next to sparse matrices, get Harpy's layout and AnnData's encoding."""
+    """SciPy's sparse arrays get Harpy's layout and AnnData's encoding, as sparse matrices do."""
     _lower_sparse_layout(monkeypatch)
     matrix = getattr(sparse, array_type)(_sparse_test_matrix(array_type[:3]))
     value = matrix if kind == "memory" else _dask_sparse(matrix, 4)

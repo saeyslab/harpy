@@ -190,12 +190,15 @@ because staged paths need not be logical ones:
 components as `component-N`. The writer uses it to choose the stored layout.
 Dense matrices are stored in row-only chunks of 4 MiB, grouped into shards of
 128 MiB, and sparse matrices in chunks of 524,288 entries per array, at most
-4 MiB each. These sizes are fixed. The chunks are deliberately much smaller
-than the read blocks of about `array.chunk-size`, which combine whole shards.
-Dense shards follow AnnData's `auto_shard_zarr_v3` setting, on by default since
-AnnData 0.13: with it off, and in Zarr v2 stores, dense matrices have no
-shards. Sparse matrices and everything else keep AnnData's defaults, including
-its automatic shards.
+4 MiB each, grouped into shards of 32 chunks, at most 128 MiB each. These sizes
+are fixed. The chunks are small because Zarr decompresses a chunk whole:
+reading a few rows costs at most one 4 MiB chunk. Computations still get large
+blocks of about `array.chunk-size`: dense blocks combine whole chunks or whole
+shards, while sparse blocks cut through them at row (CSR) or column (CSC)
+boundaries, which costs only a shared chunk at each block's edges. Shards follow
+AnnData's `auto_shard_zarr_v3` setting, on by default since AnnData 0.13: with
+it off, and in Zarr v2 stores, matrices have no shards. Everything else keeps
+AnnData's defaults, including its automatic shards.
 
 Each write unit is written once. Dense Dask inputs are rechunked into write
 blocks of whole shards, or of whole chunks without shards, and dense matrices
