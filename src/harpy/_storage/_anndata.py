@@ -22,6 +22,7 @@ import numpy as np
 import zarr
 from anndata import AnnData, Raw
 from anndata.abc import CSCDataset, CSRDataset
+from anndata.compat import CupyArray, CupyCSCMatrix, CupyCSRMatrix
 from anndata.experimental import read_elem_lazy, write_dispatched
 from anndata.io import read_elem, sparse_dataset, write_elem
 from dask.utils import parse_bytes
@@ -36,6 +37,8 @@ _SPATIALDATA_TABLE_ENCODING_TYPE = "ngff:regions_table"
 _SPATIALDATA_TABLE_FORMAT_VERSION = "0.2"
 _ReadMode = Literal["backed", "lazy", "eager"]
 _MATRIX_MAPPINGS = ("layers", "obsm", "varm", "obsp", "varp")
+# AnnData's CuPy sparse types, placeholder types when CuPy is not installed.
+_GPU_SPARSE_TYPES = (CupyCSRMatrix, CupyCSCMatrix)
 # Lazy block sizes: "auto" derives them from Dask's array.chunk-size setting,
 # an integer sets them directly, and dense "storage" gives one block per stored
 # shard, or per stored chunk when the array is not sharded.
@@ -1024,6 +1027,124 @@ def _rechunk_to_write_blocks(value: da.Array, *, unit_rows: int) -> da.Array:
     return value.rechunk({0: rows_per_write_block, **dict.fromkeys(range(1, value.ndim), -1)})
 
 
+def _write_sparse_in_units(
+    parent: zarr.Group,
+    key: str,
+    value: object,
+    *,
+    dataset_kwargs: Mapping[str, object],
+    chunks: tuple[int],
+    shards: tuple[int] | None,
+) -> None:
+    """Write a CSR or CSC matrix so that each write unit of its arrays is written once.
+
+    The write units are the shards of ``data``, ``indices`` and ``indptr``, or
+    their stored chunks without shards. AnnData's own writers fall short in
+    one of two ways: from Dask, AnnData appends one block at a time, and a
+    block that ends inside a unit makes Zarr read that unit back and write it
+    again with the next block; from memory, AnnData writes each array whole,
+    which makes Zarr encode up to its ``async.concurrency`` units at once.
+
+    AnnData still creates the group: it writes an empty matrix with the same
+    format, dtype and minor axis, so the group, its attributes and the three
+    arrays, created from ``dataset_kwargs``, ``chunks`` and ``shards``, are
+    AnnData's own, including its minimal indices dtype when that setting is
+    on. The empty matrix has the index dtypes AnnData writes for this kind of
+    input: ``int64`` for a Dask matrix, which AnnData's Dask writer converts
+    them to, and the matrix's own for an in-memory one, which AnnData keeps.
+
+    Harpy then writes the values. A Dask matrix is computed one block along
+    its compressed axis at a time, rows for CSR and columns for CSC, sliced as
+    AnnData slices it, so that blocks split along the other axis are joined.
+    An in-memory matrix is one block. Each array collects the values its
+    blocks add, writes every whole unit, one unit per assignment, and keeps
+    the rest in memory for the next block; the last rest is written at the
+    end.
+    ``indptr`` is offset by the entries written before. Each unit is written
+    once and none is read back: the empty matrix holds only the first entry of
+    ``indptr``, a 0, which equals the fill value, so Zarr does not store it by
+    default (``write_empty_chunks``).
+
+    GPU (CuPy) matrices are copied to the host first, since Zarr writes from
+    host memory, as AnnData's own GPU writer does: an in-memory one whole,
+    after which it is written as an in-memory SciPy matrix, and a Dask one
+    block by block, as each block is computed.
+    """
+    if isinstance(value, _GPU_SPARSE_TYPES):
+        value = value.get()
+    matrix_format = value._meta.format if isinstance(value, da.Array) else value.format
+    axis = 0 if matrix_format == "csr" else 1
+    empty_shape = (0, value.shape[1]) if axis == 0 else (value.shape[0], 0)
+    empty = getattr(sparse, f"{matrix_format}_matrix")(empty_shape, dtype=value.dtype)
+    if isinstance(value, da.Array):
+        indptr_dtype = indices_dtype = np.dtype(np.int64)
+    else:
+        indptr_dtype, indices_dtype = value.indptr.dtype, value.indices.dtype
+    empty.indptr, empty.indices = empty.indptr.astype(indptr_dtype), empty.indices.astype(indices_dtype)
+    # From the empty matrix, AnnData creates the group, its encoding and the three arrays,
+    # with its own dtype rules and the caller's dataset_kwargs (deliberately: these stay
+    # AnnData's and follow it across versions, while Harpy decides only how the three
+    # arrays are written); Harpy writes them below. write_elem rather than write_func:
+    # write_func is AnnData's writer for the original value's type, Dask or GPU, which
+    # cannot write an empty SciPy matrix. As a fresh writer, write_elem does not pass
+    # through _write_element_with_layout again.
+    write_elem(parent, key, empty, dataset_kwargs={**dataset_kwargs, "chunks": chunks, "shards": shards})
+
+    group = parent[key]
+    arrays = {name: group[name] for name in ("data", "indices", "indptr")}
+    unit = (shards or chunks)[0]
+    written = dict.fromkeys(arrays, 0)
+    # Values not yet written, less than one unit per array after each block. indptr
+    # starts with the entry AnnData's empty matrix wrote, so it is not read back.
+    waiting = {"data": [], "indices": [], "indptr": [np.zeros(1, dtype=arrays["indptr"].dtype)]}
+
+    def write_whole_units(name: str, values: np.ndarray, *, last: bool = False) -> None:
+        """Add a block's values to what waits for array ``name``, and write its whole units.
+
+        Each unit is written once, in one assignment that starts at a unit
+        boundary; the rest, less than one unit, waits for the next block. With
+        ``last``, the rest is written too, as the array's last, partial unit.
+        """
+        waiting[name].append(values)
+        flat = waiting[name][0] if len(waiting[name]) == 1 else np.concatenate(waiting[name])
+        n_write = len(flat) if last else len(flat) // unit * unit
+        if n_write:
+            array, start = arrays[name], written[name]
+            array.resize((start + n_write,))
+            # One unit per assignment, so that Zarr encodes one unit at a time.
+            for first in range(0, n_write, unit):
+                stop = min(first + unit, n_write)
+                array[start + first : start + stop] = flat[first:stop]
+            written[name] += n_write
+        # A copy, so that the block the rest comes from can be freed.
+        waiting[name] = [flat[n_write:].copy()] if n_write < len(flat) else []
+
+    if isinstance(value, da.Array):
+
+        def computed_blocks() -> Iterator[sparse.spmatrix]:
+            start = 0
+            for size in value.chunks[axis]:
+                lines = slice(start, start + size)
+                block = value[(lines, slice(None)) if axis == 0 else (slice(None), lines)].compute()
+                yield block.get() if isinstance(block, _GPU_SPARSE_TYPES) else block
+                start += size
+
+        blocks = computed_blocks()
+    else:
+        blocks = iter([value])
+    entries = 0
+    for block in blocks:
+        block = block.asformat(matrix_format)
+        write_whole_units("data", block.data)
+        write_whole_units("indices", block.indices)
+        write_whole_units("indptr", block.indptr[1:].astype(arrays["indptr"].dtype, copy=False) + entries)
+        # As AnnData's append: offset by the entries written so far.
+        entries += len(block.indices)
+    for name, array in arrays.items():
+        write_whole_units(name, np.empty(0, dtype=array.dtype), last=True)
+    group.attrs["shape"] = [int(size) for size in value.shape]
+
+
 def _write_element_with_layout(
     write_func,
     parent: zarr.Group,
@@ -1053,11 +1174,12 @@ def _write_element_with_layout(
        matrix gets no shards;
     3. for a Dask value, ``_rechunk_to_write_blocks`` rechunks it into write
        blocks of whole write units: shards, or stored chunks without shards.
-       A NumPy value with shards is written one shard at a time:
-       ``write_func`` writes an empty slice, which creates the array and its
-       encoding but no values, and Harpy then writes the values, one shard at
-       a time. Written whole, it would make Zarr encode up to its
-       ``async.concurrency`` shards at once;
+       A NumPy or GPU (CuPy) value with shards is written one shard at a
+       time: ``write_func`` writes an empty slice, which creates the array and
+       its encoding but no values, and Harpy then writes the values, one shard
+       at a time, copying a GPU value to the host shard by shard. Written
+       whole, it would make Zarr encode up to its ``async.concurrency``
+       shards at once;
     4. the chosen shapes go to Zarr as ``chunks`` and ``shards`` (``None``
        without shards) in ``dataset_kwargs``, and ``write_func`` writes the
        value. Passing ``shards`` also keeps AnnData's own automatic sharding
@@ -1068,14 +1190,15 @@ def _write_element_with_layout(
     ``shards=None``. AnnData 0.14, which dropped Zarr v2 writing, would give it
     shards, which Zarr v2 cannot store.
 
-    For a sparse matrix, ``_choose_sparse_stored_chunks`` chooses one chunk
-    length for its ``data``, ``indices`` and ``indptr`` arrays, which goes to
-    Zarr as ``chunks`` in the same way. Harpy passes no ``shards`` for sparse
-    matrices, so AnnData's automatic sharding applies around these chunks.
-    There is nothing to rechunk: AnnData writes a Dask sparse matrix by
-    appending one block at a time. For such a matrix, AnnData calls this
-    callback a second time with its first computed block, which gets the same
-    chunk length.
+    For a sparse matrix, in memory or from Dask, ``_choose_sparse_stored_chunks``
+    and ``_choose_sparse_stored_shards`` choose one chunk length and one shard
+    length for its ``data``, ``indices`` and ``indptr`` arrays, with shards
+    again only in Zarr v3 stores while ``auto_shard_zarr_v3`` is on.
+    ``_write_sparse_in_units`` then writes the matrix instead of ``write_func``,
+    so that each shard, or chunk without shards, is written once. That covers
+    SciPy and GPU (CuPy) matrices, in memory or as Dask blocks: the types
+    AnnData writes with the CSR and CSC encodings. Any other type raises a
+    ``TypeError`` that names it and its path.
 
     Parameters
     ----------
@@ -1186,27 +1309,48 @@ def _write_element_with_layout(
         if isinstance(value, da.Array):
             # Write blocks of whole shards, or of whole chunks without shards.
             value = _rechunk_to_write_blocks(value, unit_rows=(shards or chunks)[0])
-        elif shards is not None and isinstance(value, np.ndarray):
+        elif shards is not None and isinstance(value, np.ndarray | CupyArray):
             # A NumPy array written whole would make Zarr encode up to its
             # async.concurrency shards at once, each held uncompressed and compressed:
             # about 1.7 GiB above the array for 128 MiB shards. Instead, write_func
             # (AnnData's writer) writes an empty slice: it does everything but write
             # the values, creating the array from dataset_kwargs and writing AnnData's
-            # encoding attributes. Harpy then resizes the array and writes the values
-            # itself, one whole shard per assignment; NumPy slices are views. Not
-            # through Dask: dask.array.from_array copies the array first.
+            # encoding attributes (deliberately, so that these stay AnnData's). Harpy
+            # then resizes the array and writes the values itself, one whole shard per
+            # assignment; NumPy slices are views. Not through Dask: dask.array.from_array
+            # copies the array first. A GPU (CuPy) array is copied to the host one shard
+            # at a time, since Zarr writes from host memory.
             write_func(parent, key, value[:0], dataset_kwargs=dataset_kwargs)
             array = parent[key]
             array.resize(value.shape)
             for first in range(0, value.shape[0], shards[0]):
-                array[first : first + shards[0]] = value[first : first + shards[0]]
+                shard = value[first : first + shards[0]]
+                array[first : first + shards[0]] = shard.get() if isinstance(shard, CupyArray) else shard
             return
     elif is_sparse_matrix:
-        # No cap at the matrix size, unlike dense arrays: for a Dask matrix,
-        # AnnData calls this callback again with its first block as a SciPy
-        # matrix, and a cap computed from that block would decide the chunks of
-        # the whole matrix. The fixed length makes both calls agree.
-        dataset_kwargs = {**dataset_kwargs, "chunks": _choose_sparse_stored_chunks()}
+        # In-memory and Dask matrices alike, since AnnData gives both the CSR/CSC
+        # encoding. Only the type check differs: for a Dask array, it reads the block
+        # type from the meta. _write_sparse_in_units handles the rest of the difference:
+        # the index dtypes, and computed blocks rather than one block. Accepted are
+        # SciPy and CuPy matrices, the types AnnData writes with these encodings.
+        blocks = value._meta if isinstance(value, da.Array) else value
+        if not (sparse.issparse(blocks) or isinstance(blocks, _GPU_SPARSE_TYPES)):
+            kind = f"a Dask array of {type(blocks).__name__}" if isinstance(value, da.Array) else type(value).__name__
+            raise TypeError(
+                f"Cannot write the sparse matrix at {'/'.join(logical_path + relative)!r}, {kind}: Harpy writes "
+                "CSR and CSC matrices from SciPy or CuPy, in memory or as Dask blocks. Convert it to one of these."
+            )
+        # Harpy's own shards in Zarr v3 stores while automatic sharding is on, as for
+        # dense matrices; none otherwise.
+        shards = (
+            _choose_sparse_stored_shards()
+            if parent.metadata.zarr_format == 3 and ad.settings.auto_shard_zarr_v3
+            else None
+        )
+        _write_sparse_in_units(
+            parent, key, value, dataset_kwargs=dataset_kwargs, chunks=_choose_sparse_stored_chunks(), shards=shards
+        )
+        return
     elif (
         parent.metadata.zarr_format == 2
         and isinstance(value, da.Array)
@@ -1224,9 +1368,11 @@ def _write_element_with_layout(
             "chunks": tuple(max(int(size), 1) for size in value.chunksize),
             "shards": None,
         }
-    # Other elements get no shards from Harpy: AnnData's automatic sharding
-    # (auto_shard_zarr_v3, on by default since AnnData 0.13) applies, and keeps
-    # Harpy's sparse chunks as the inner chunks of its shards.
+    # Dense matrices arrive here with Harpy's chunks and shards in dataset_kwargs. All
+    # other elements, such as obs and var columns, uns values and string arrays, get
+    # nothing from Harpy, apart from the Zarr v2 case above: AnnData's defaults apply,
+    # including its automatic sharding (auto_shard_zarr_v3, on by default since
+    # AnnData 0.13).
     write_func(parent, key, value, dataset_kwargs=dataset_kwargs)
 
 
@@ -1256,8 +1402,8 @@ def _write_anndata_element(
 
     Matrices, the arrays at matrix paths below ``logical_path``
     (``_is_matrix_path``), get Harpy's stored layout: row-only chunks for
-    dense matrices, grouped into shards in Zarr v3 stores, and chunks of one
-    fixed length for sparse ones. Other elements keep AnnData's defaults.
+    dense matrices and chunks of one fixed length for sparse ones, grouped
+    into shards in Zarr v3 stores. Other elements keep AnnData's defaults.
     ``_write_element_with_layout``, the callback that applies the layout,
     documents the rules and the one exception for Zarr v2 stores.
     """
