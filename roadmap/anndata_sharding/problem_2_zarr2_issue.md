@@ -147,8 +147,8 @@ The error needs all of the following:
     `ad.settings.override(auto_shard_zarr_v3=False)`. In a test that is harmless. The Dask layer that
     fails is at a matrix path, which the tests do not compare with the reference, so the comparisons do
     not change.
-- [ ] Option B, reporting the missing format check upstream, is not decided. It complements A and does
-      not change Harpy.
+- [x] Option B, reporting the missing format check upstream: not pursued. Harpy does not report it to
+      AnnData; option A covers Harpy either way. Decided 2026-12-14.
 
 ## Open
 
@@ -170,13 +170,15 @@ The error needs all of the following:
       outside the matrix paths. Both keep their values, and their chunks equal the Dask blocks. Done
       2026-12-13, as the two cases of
       `test_dense_dask_arrays_outside_matrix_paths_are_written_to_zarr_v2_in_dask_blocks`.
-- [ ] Option B, if decided: open an issue on scverse/anndata with a minimal reproduction, a Zarr v2
-      group and `write_elem` of a Dask array with regular blocks.
+- ~~Option B, if decided: open an issue on scverse/anndata with a minimal reproduction, a Zarr v2
+  group and `write_elem` of a Dask array with regular blocks.~~ Dropped 2026-12-14: option B is not
+  pursued (see Decisions).
 - [x] Run the three tests listed above. `uv.lock` was bumped to AnnData 0.14.0 for Python 3.13 at the
       start of this PR (see "Environment" in [`problem_1_shard.md`](problem_1_shard.md)), and `.venv`
       has it. The tests therefore fail locally until the fix, so they confirm it locally. Done
       2026-12-13: they pass with AnnData 0.14.0, the first one renamed to
       `test_writer_stores_dense_matrices_in_row_only_chunks_and_shards` by problem 1, and so do the two
       new tests.
-- [ ] Both problems must be fixed for the PR to pass: since the bump, the locked Python 3.13 CI job fails
-      these tests too.
+- [x] Both problems must be fixed for the PR to pass: since the bump, the locked Python 3.13 CI job fails
+      these tests too. Both are fixed locally with AnnData 0.14.0, 2026-12-14: the `test_storage`,
+      `test_table` and `test_io` directories pass. The PR's CI confirms them.

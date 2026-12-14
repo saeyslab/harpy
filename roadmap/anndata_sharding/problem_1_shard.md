@@ -988,16 +988,20 @@ rounded before, to whole chunks also above one shard, stay in this document and 
   `_dense_lazy_chunks` carries both diagrams too, the first with the `dense_chunks=30_000` row.
 
   Check that the flowchart renders in the built documentation. Built 2026-12-13 without warnings
-  from the changed pages or docstrings; the flowchart is emitted as a Mermaid block, which the
-  browser draws, so the visual check is still open.
+  from the changed pages or docstrings; the flowchart renders, checked by eye 2026-12-14.
 
 ### Wrap-up
 
-- [ ] Run the focused tests: the seven, the reworked ones and the new ones. With AnnData 0.14.0 in
-      `.venv`, the seven tests listed above fail locally until the fix, so they confirm it locally. AnnData 0.13.5, which the Python 3.12 jobs use, is
-      covered by CI only.
-- [ ] Both problems must be fixed for the PR to pass: `uv.lock` moved to AnnData 0.13.5 and 0.14.0 at
-      the start of this PR (see "Environment"), so the locked CI jobs fail until then.
+- [x] Run the focused tests: the seven, the reworked ones and the new ones. With AnnData 0.14.0 in
+      `.venv`, the seven tests listed above fail locally until the fix, so they confirm it locally. As
+      the step changed shared writer code, the run covers the `test_storage`, `test_table` and
+      `test_io` directories (agreed 2026-12-14). AnnData 0.13.5, which the Python 3.12 jobs use, is
+      left to the PR's CI. Done 2026-12-14: 1,863 passed and 3 skipped, in 3 min 46 s with
+      `-n auto`. The skips are unrelated: the Zarr v2 case of the sharded `read_zarr` test, and
+      `squidpy` and `transformers`, which `.venv` does not have.
+- [x] Both problems must be fixed for the PR to pass: `uv.lock` moved to AnnData 0.13.5 and 0.14.0 at
+      the start of this PR (see "Environment"), so the locked CI jobs fail until then. Both are fixed
+      locally with AnnData 0.14.0, 2026-12-14; the PR's CI confirms them.
 - [ ] Once these tests pass, move on to the second step.
 
 ## Second step: sparse matrices (the sparse half of #270)
