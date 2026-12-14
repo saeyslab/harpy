@@ -197,12 +197,14 @@ AnnData 0.13: with it off, and in Zarr v2 stores, dense matrices have no
 shards. Sparse matrices and everything else keep AnnData's defaults, including
 its automatic shards.
 
-Each write unit is written once. Dask inputs are rechunked into write blocks
-of whole shards, or of whole chunks without shards, and dense matrices in
-memory are written one shard at a time: written whole, Zarr would encode up to
-its `async.concurrency` shards at once. The comments at `_STORED_CHUNK_BYTES`
-and `_STORED_SHARD_BYTES` explain the sizes and how they differ from Dask's
-`array.chunk-size` and from Zarr's default. The docstring of
+Each write unit is written once. Dense Dask inputs are rechunked into write
+blocks of whole shards, or of whole chunks without shards, and dense matrices
+in memory are written one shard at a time: written whole, Zarr would encode up
+to its `async.concurrency` shards at once. Sparse matrices, from memory or from
+Dask, go through Harpy's own writer, which keeps values in memory until they
+fill a whole unit (`_write_sparse_in_units`). The comments at
+`_STORED_CHUNK_BYTES` and `_STORED_SHARD_BYTES` explain the sizes and how they
+differ from Dask's `array.chunk-size` and from Zarr's default. The docstring of
 `_write_element_with_layout` gives the rules, the helpers that apply them and
 one exception for Zarr v2 stores.
 

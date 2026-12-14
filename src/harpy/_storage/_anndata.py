@@ -1063,23 +1063,17 @@ def _write_sparse_in_units(
     format, dtype and minor axis, so the group, its attributes and the three
     arrays, created from ``dataset_kwargs``, ``chunks`` and ``shards``, are
     AnnData's own, including its minimal indices dtype when that setting is
-    on. The empty matrix has the index dtypes AnnData writes for this kind of
-    input: ``int64`` for a Dask matrix, which AnnData's Dask writer converts
+    on. This is deliberate: the encoding, the dtypes and the array settings
+    follow AnnData across versions, while Harpy decides only how the arrays are
+    written. The empty matrix has the index dtypes AnnData writes for this kind
+    of input: ``int64`` for a Dask matrix, which AnnData's Dask writer converts
     them to, and the matrix's own for an in-memory one, which AnnData keeps.
 
-    Harpy then writes the values. A Dask matrix is split into blocks along its
-    compressed axis, rows for CSR and columns for CSC, sliced as AnnData slices
-    it, so that blocks split along the other axis are joined. A batch of
-    blocks is computed with one ``dask.compute`` call (``_blocks_per_compute``),
-    so that they are computed in parallel and work they share upstream runs
-    once, and the blocks are then taken in order. An in-memory matrix is one
-    block. Each array collects the values its blocks add, writes every whole
-    unit, one unit per assignment, and keeps the rest in memory for the next
-    block; the last rest is written at the end. ``indptr`` is offset by the
-    entries written before. Each unit is written once and none is read back:
-    the empty matrix holds only the first entry of ``indptr``, a 0, which
-    equals the fill value, so Zarr does not store it by default
-    (``write_empty_chunks``).
+    Harpy then writes the values: a Dask matrix block by block along its
+    compressed axis, a batch of blocks per ``dask.compute`` call
+    (``_blocks_per_compute``), and an in-memory matrix as one block.
+    ``write_whole_units`` holds back each array's values until they fill a
+    whole unit, so that each unit is written once and none is read back.
 
     GPU (CuPy) matrices are copied to the host first, since Zarr writes from
     host memory, as AnnData's own GPU writer does: an in-memory one whole,
@@ -1097,13 +1091,11 @@ def _write_sparse_in_units(
     else:
         indptr_dtype, indices_dtype = value.indptr.dtype, value.indices.dtype
     empty.indptr, empty.indices = empty.indptr.astype(indptr_dtype), empty.indices.astype(indices_dtype)
-    # From the empty matrix, AnnData creates the group, its encoding and the three arrays,
-    # with its own dtype rules and the caller's dataset_kwargs (deliberately: these stay
-    # AnnData's and follow it across versions, while Harpy decides only how the three
-    # arrays are written); Harpy writes them below. write_elem rather than write_func:
-    # write_func is AnnData's writer for the original value's type, Dask or GPU, which
-    # cannot write an empty SciPy matrix. As a fresh writer, write_elem does not pass
-    # through _write_element_with_layout again.
+    # AnnData writes the empty matrix, so that the group, its encoding, the dtypes and the
+    # array settings are AnnData's (see the docstring); Harpy writes the arrays below.
+    # write_elem rather than write_func: write_func is AnnData's writer for the original
+    # value's type, Dask or GPU, which cannot write an empty SciPy matrix. As a fresh
+    # writer, write_elem does not pass through _write_element_with_layout again.
     write_elem(parent, key, empty, dataset_kwargs={**dataset_kwargs, "chunks": chunks, "shards": shards})
 
     group = parent[key]
@@ -1111,8 +1103,9 @@ def _write_sparse_in_units(
     unit = (shards or chunks)[0]
     written = dict.fromkeys(arrays, 0)
     # Values not yet written, as the pieces the blocks added and their total length:
-    # less than one unit per array after each block. indptr starts with the entry
-    # AnnData's empty matrix wrote, so it is not read back.
+    # less than one unit per array after each block. indptr starts with the 0 the empty
+    # matrix holds. Zarr does not store it, since it equals the fill value
+    # (write_empty_chunks is off by default), so indptr's first unit is written once.
     waiting = {"data": [], "indices": [], "indptr": [np.zeros(1, dtype=arrays["indptr"].dtype)]}
     waiting_length = {"data": 0, "indices": 0, "indptr": 1}
 
@@ -1150,9 +1143,10 @@ def _write_sparse_in_units(
         n_blocks, per_compute = len(bounds) - 1, _blocks_per_compute()
 
         def computed_blocks() -> Iterator[sparse.spmatrix]:
-            # A batch of blocks per dask.compute call, so that they are computed in
-            # parallel and work they share upstream runs once; the buffer still takes
-            # them in order.
+            # Blocks are sliced along the compressed axis as AnnData slices them, so
+            # that blocks split along the other axis are joined. A batch of blocks per
+            # dask.compute call, so that they are computed in parallel and work they
+            # share upstream runs once; the buffer still takes them in order.
             for first in range(0, n_blocks, per_compute):
                 batch = []
                 for index in range(first, min(first + per_compute, n_blocks)):

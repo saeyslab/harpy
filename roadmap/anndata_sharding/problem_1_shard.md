@@ -1067,13 +1067,12 @@ shards avoids the rewrites, but gives 435 objects instead of 14, which is what #
    step). AnnData's writer, with `shards` passed explicitly, would write each of `data`, `indices` and
    `indptr` whole, which makes Zarr encode up to its `async.concurrency` shards of the array at once,
    as measured for dense matrices (see "Writing in-memory matrices with shards" under Trade-offs). An
-   in-memory SciPy matrix is split into blocks along its compressed axis, rows for CSR and columns for
-   CSC, sized as `_block_length` sizes them, and streamed like a Dask matrix: one shard at a time, each
-   written once. Slicing a CSR matrix by rows, or a CSC matrix by columns, copies only that block.
+   in-memory SciPy matrix goes through the same writer as one block, written one shard at a time, each
+   shard once (changed 2026-12-14, see Decisions; first planned as blocks sized by `_block_length`).
 3. **From Dask, and from memory (item 2): a Harpy writer that writes only whole stored units:** the
    shard, or the chunk when the store is unsharded, so there is one path for both. In
    `_write_element_with_layout`, a sparse matrix at a matrix path no longer goes to AnnData's
-   `write_func`; an in-memory one is first split into blocks along its compressed axis:
+   `write_func`; an in-memory one is one block:
 
    ```python
    def _write_sparse_in_units(parent, key, value, *, dataset_kwargs, chunks, shards):
@@ -1115,15 +1114,50 @@ shards avoids the rewrites, but gives 435 objects instead of 14, which is what #
 
 ### Trade-offs
 
-- **Memory:** the peak is roughly twice the block being written plus about three units. What waits to
-  be written is less than one unit each of `data`, `indices` and `indptr`, at most 128 MiB each. On top
-  of that come temporary copies: joining the waiting values with a new block, and the `int64` casts,
-  copy the block's arrays. This holds for in-memory matrices too, which go through the same writer.
-  Written whole by AnnData's writer, they would make Zarr encode up to its `async.concurrency` shards
-  per array at once, as measured for dense matrices (see "Writing in-memory matrices with shards"
-  under the first step's Trade-offs).
-- **Speed:** blocks are computed one after another, as in AnnData's writer today. Writing is no slower
-  than today, and no faster.
+- **Memory:** what waits to be written is less than one unit each of `data`, `indices` and `indptr`,
+  at most 128 MiB each, kept as the pieces the blocks added. The pieces are joined once they hold a
+  whole unit, so each value is copied at most once while it waits, and Zarr then encodes the unit
+  whole. This holds for in-memory matrices too, which go through the same writer. Written whole by
+  AnnData's writer, they would make Zarr encode up to its `async.concurrency` shards per array at
+  once, as measured for dense matrices (see "Writing in-memory matrices with shards" under the first
+  step's Trade-offs).
+
+  Measured with [`scripts/sparse_block_batches.py`](scripts/sparse_block_batches.py) on a Dask CSR
+  matrix of 1,000,000 × 2,000 with 20,000,000 float32 values, about 240 MiB written with `int64`
+  indices, Zarr 3.4.1, Dask 2026.8.0, AnnData 0.14.0, 12 CPUs:
+
+  | Writer                                   | Blocks per compute | Time  | Peak above baseline |
+  | ---------------------------------------- | ------------------ | ----- | ------------------- |
+  | Harpy, 128 MiB shards                    | 1                  | 0.6 s | 602 MiB             |
+  | Harpy, 128 MiB shards                    | 12                 | 0.3 s | 687 MiB             |
+  | Harpy, 32 MiB shards                     | 1                  | 0.6 s | 215 MiB             |
+  | AnnData's `write_elem`, automatic shards | 1                  | 1.2 s | 66 MiB              |
+
+  Harpy's writer needs about ten times AnnData's memory, the price of 128 MiB units: each array's
+  values wait until a unit is full, and Zarr encodes the unit whole, as the dense writer's floor of
+  471 MiB for 128 MiB shards shows. AnnData's writer holds about one block, but its shards follow the
+  first block: here 1,000,000 entries, exactly one block's values, so this matrix's `data` happens to
+  need no rewrites, while blocks of other sizes do (see "Measurements" above). It is also twice as
+  slow. Smaller sparse
+  shards would lower Harpy's peak, to 215 MiB at 32 MiB shards, with four times as many files;
+  accepted as it is for now, 2026-12-14, and open to revisit as a separate decision.
+
+  The first version of the buffer joined the waiting values with every new block, copying a growing
+  array per block: it peaked at 1.4 to 1.8 GiB on the same matrix. Joining only once a unit is
+  complete brought that down to the numbers above (fixed 2026-12-14, in sparse part 2).
+
+- **Speed:** a batch of blocks is computed with one `dask.compute` call, as many as Dask's local
+  scheduler has threads (decided 2026-12-14, see Decisions). On the matrix above, with blocks that
+  share upstream work (the base rechunked so that most output blocks take rows from two base blocks):
+
+  | Blocks per compute | Time  | Peak above baseline | Base blocks generated (20 if each once) |
+  | ------------------ | ----- | ------------------- | --------------------------------------- |
+  | 1                  | 0.5 s | 615 MiB             | 27                                      |
+  | 12                 | 0.4 s | 723 MiB             | 20                                      |
+
+  Without shared work, the batch cuts the time from 0.6 to 0.3 s (first table). The batch costs about
+  100 MiB more memory, about one block per thread, as `da.store` holds for dense matrices.
+
 - **Encoding:** Harpy writes the values of Dask sparse matrices itself, but AnnData still writes the
   encoding: the group, its attributes and the dtypes come from AnnData's own writer. Only the attribute
   `shape` is set at the end, as AnnData's `append` does.
@@ -1148,12 +1182,49 @@ shards avoids the rewrites, but gives 435 objects instead of 14, which is what #
       axis, rather than through AnnData's writer with explicit shards, so that they too are written one
       shard at a time. Decided 2026-12-13, with the same choice for dense matrices (see the first
       step's Decisions).
+- [x] An in-memory sparse matrix is written as one block, one unit per assignment, not split into
+      blocks sized by `_block_length` as first planned. It is already in memory, so blocks would bound
+      nothing, while slicing a CSR matrix copies each block; as one block, `data` and `indices` are
+      written from views, and only the offset `indptr` is copied. Decided 2026-12-14.
 - [x] The index dtypes follow AnnData per kind of input: an in-memory matrix keeps its own `indptr` and
       `indices` dtypes, as AnnData's `write_cs` does, and a Dask matrix gets `int64`, as AnnData's
       `write_dask_sparse` does. With `int64` for both, as first planned, in-memory matrices, usually
       `int32`, would be stored with indices and pointers twice as wide: half as large again
       uncompressed for float32 data. The minimal-indices setting keeps working for both kinds, because
       AnnData creates the group. Decided 2026-12-14.
+- [x] GPU matrices take Harpy's writers too, instead of falling back silently to AnnData's writer,
+      which gave them AnnData's automatic shards, a write of each array whole, and from Dask the
+      rewrites of #270. They are not rare: rapids-singlecell works on them. Zarr writes from host
+      memory, so they are copied to the host, as AnnData's own GPU writer does with `.get()`:
+  - an in-memory CuPy CSR/CSC matrix whole, then written as one block like a SciPy matrix;
+  - each computed block of a Dask array with CuPy sparse blocks;
+  - an in-memory CuPy dense matrix with shards one shard at a time, in the dense shard loop, so that
+    the host holds one shard rather than the whole matrix.
+
+  Other sparse types at matrix paths raise an error that names the type and the path, rather than
+  falling back: AnnData writes only SciPy, CuPy and Dask matrices with the CSR/CSC encodings, so the
+  fallback has no case left. GPU types are detected with AnnData's `anndata.compat.CupyCSMatrix` and
+  `CupyArray`, which exist without CuPy as placeholder types. CuPy is neither in `.venv` nor, probably,
+  in CI, so local tests use stand-ins for those types; a real check needs a machine with a GPU.
+  Decided 2026-12-14, as an addition to sparse part 2.
+
+- [x] A Dask sparse matrix is computed a batch of blocks at a time, not one block per `.compute()`
+      call. One `.compute()` per block in a loop, as AnnData's `write_dask_sparse` does, is a Dask
+      anti-pattern, with these costs:
+  - no parallelism across blocks: each call is parallel only within its block;
+  - upstream work shared between blocks is computed again for each, since results are not kept
+    between calls, as in the regional writer's merge, where an input block can feed two row bands;
+  - a pass over the graph per block;
+  - with a distributed cluster, each block travels to the client, which writes.
+
+  The writer needs the blocks in order, since a block's position in `data` and `indices` depends on
+  all blocks before it. That rules out `da.store`, which writes blocks as they finish, and a single
+  graph with an ordered chain of write tasks, whose memory the scheduler would not bound. Instead, the
+  writer computes k blocks with one `dask.compute` call and feeds them to the buffer in order. k is
+  the number of threads of Dask's local scheduler, its `num_workers` setting or else the CPU count,
+  so that memory is about what `da.store` uses for dense matrices, about one block per thread.
+  Shared work is then computed once within a batch, not across batches. A measurement checks that
+  the gain is real (see Tasks). Decided 2026-12-14, as an addition to sparse part 2.
 
 ### Tasks: sparse matrices
 
@@ -1163,13 +1234,43 @@ shards avoids the rewrites, but gives 435 objects instead of 14, which is what #
       Done in sparse part 1, 2026-12-14, with
       `test_chosen_sparse_stored_shards_hold_a_fixed_number_of_whole_chunks`. Not used yet: part 2
       passes it to the writer.
-- [ ] Add `_write_sparse_in_units`, merging the incoming `dataset_kwargs`.
-- [ ] In `_write_element_with_layout`, write sparse matrices at matrix paths with
+- [x] Add `_write_sparse_in_units`, merging the incoming `dataset_kwargs`. Done in sparse part 2,
+      2026-12-14.
+- [x] In `_write_element_with_layout`, write sparse matrices at matrix paths with
       `_write_sparse_in_units`, sharded or not: Dask matrices as they are, in-memory ones split into
       blocks along their compressed axis, sized as `_block_length` sizes them. Shards only for Zarr v3
-      parents with `auto_shard_zarr_v3` set.
-- [ ] Keep `_copy_sparse_block` in `_prepare_anndata_value`, at least for Dask sparse values outside the
-      matrix paths, which still go through AnnData's writer.
+      parents with `auto_shard_zarr_v3` set. Done in sparse part 2, 2026-12-14, with in-memory matrices
+      written as one block instead (see Decisions). SciPy matrices and Dask arrays with SciPy blocks
+      take the new writer; other sparse types, such as GPU matrices, keep AnnData's writer with Harpy's
+      chunks.
+- [x] Keep `_copy_sparse_block` in `_prepare_anndata_value`, at least for Dask sparse values outside the
+      matrix paths, which still go through AnnData's writer. Kept for all values, unchanged.
+- [x] GPU matrices (decided 2026-12-14, see Decisions), an addition to part 2. Done 2026-12-14, checked
+      with stand-ins for AnnData's CuPy types; Dask arrays with CuPy blocks are not checked locally:
+  - in `_write_sparse_in_units`, copy an in-memory CuPy CSR/CSC matrix to the host, and each computed
+    CuPy block of a Dask matrix;
+  - in `_write_element_with_layout`, send both to `_write_sparse_in_units`, detected with
+    `anndata.compat.CupyCSMatrix`, and replace the fallback for other sparse types with an error that
+    names the type and the path;
+  - in the dense branch, write an in-memory CuPy matrix with shards through the shard loop, copying
+    one shard at a time to the host;
+  - the docstrings and comments of both branches.
+- [x] Batched block computation (decided 2026-12-14, see Decisions), an addition to part 2: in
+      `_write_sparse_in_units`, slice k blocks along the compressed axis, compute them with one
+      `dask.compute` call, and feed them to the buffer in order. k comes from a small helper, so that
+      tests and the measurement can set it: Dask's `num_workers` setting, or else
+      `dask.system.CPU_COUNT`, as the threaded scheduler chooses its threads. Done 2026-12-14: the
+      helper is `_blocks_per_compute`.
+- [x] Measure the batching with a script in [`scripts/`](scripts/), in the style of
+      `write_memory.py`: a Dask CSR matrix whose blocks share upstream work, written with one block
+      per call and in batches of k, comparing the time, the peak memory and how often the shared
+      upstream work runs. Record the numbers under Trade-offs, and update its "Speed" bullet. Done
+      2026-12-14 with [`scripts/sparse_block_batches.py`](scripts/sparse_block_batches.py), which also
+      writes the matrix with 32 MiB sparse shards and with AnnData's writer, for reference. The
+      measurement found the buffer's repeated joining (see Trade-offs, "Memory").
+- [x] Join the waiting pieces only once they hold a whole unit, rather than with every block, in
+      `write_whole_units` (found by the measurement, 2026-12-14): the peak went from 1.4 to 1.8 GiB down
+      to about 0.6 GiB on the measured matrix.
 
 #### Tests
 
@@ -1187,6 +1288,13 @@ shards avoids the rewrites, but gives 435 objects instead of 14, which is what #
 - [ ] Edge cases: no values at all, zero rows (CSR) or columns (CSC), a first block without values, a
       single block, and blocks split along the minor axis.
 - [ ] Incoming `dataset_kwargs`, such as a compressor, reach the arrays.
+- [ ] GPU matrices, with stand-ins for AnnData's CuPy types, since CuPy is not in `.venv`: an in-memory
+      CuPy sparse matrix gets Harpy's chunks and shards, and the values, attributes and dtypes of
+      AnnData's writer; an in-memory CuPy dense matrix is written one shard at a time; an unsupported
+      sparse type raises the error.
+- [ ] Batched computation: blocks reach the buffer in order and each shard is written once, for a batch
+      size of one, one smaller than the number of blocks, and one larger; upstream work shared between
+      the blocks of a batch runs once.
 - [ ] Inputs stay unchanged (the writer contract), including a Dask sparse matrix in `uns`, which still
       goes through AnnData's writer.
 - [ ] As for the dense step, tests that lower `_STORED_CHUNK_BYTES` lower `_STORED_SHARD_BYTES` too, so
@@ -1200,9 +1308,12 @@ after the change.
 - [ ] The comment block at `_STORED_CHUNK_BYTES` and the docstring of `_choose_sparse_stored_chunks`:
       the shard length, and why the lengths are fixed. The current reason, that AnnData calls the write
       callback a second time with the first block, no longer applies once Harpy writes Dask sparse
-      matrices itself.
-- [ ] The sparse paragraphs of the docstrings of `_write_element_with_layout` and
-      `_write_anndata_element`.
+      matrices itself. The lasting reason is that the number of values of a Dask matrix is unknown
+      until it is computed. The second call remains only for the fallback, sparse types that keep
+      AnnData's writer, such as Dask arrays with GPU blocks; mention it there, briefly (the comment at
+      that branch of `_write_element_with_layout` no longer explains it, 2026-12-14).
+- [x] The sparse paragraphs of the docstrings of `_write_element_with_layout` and
+      `_write_anndata_element`. Done in sparse part 2, 2026-12-14, with the code.
 - [ ] The docstring of `_sparse_block_length`: blocks cut through shards as through chunks, and each
       shard a block touches costs one index read.
 - [ ] [`docs/development/storage.md`](../../docs/development/storage.md): the stored layout of sparse
