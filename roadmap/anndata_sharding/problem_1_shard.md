@@ -948,26 +948,31 @@ The final documentation (`docs/development/storage.md`, the docstrings and the c
 `_STORED_SHARD_BYTES`) describes only the behaviour after the change. Comparisons with how `"auto"`
 rounded before, to whole chunks also above one shard, stay in this document and go with it.
 
-- [ ] The comment block at `_STORED_CHUNK_BYTES` (two sizes become three: stored chunk, shard and
+- [x] The comment block at `_STORED_CHUNK_BYTES` (two sizes become three: stored chunk, shard and
       block), with `_STORED_SHARD_BYTES` next to it. It says why 128 MiB, that equality with Dask's
       default `array.chunk-size` is a convenience that the shard rule does not depend on, and that a
-      test checks it.
-- [ ] [`docs/development/storage.md`](../../docs/development/storage.md): the glossary at its start
+      test checks it. Done in part 5, 2026-12-13.
+- [x] [`docs/development/storage.md`](../../docs/development/storage.md): the glossary at its start
       (add "shard", and update "write block", which today speaks of stored chunks), the stored layout of
       dense matrices (the "without shards for now" paragraph), the regional writer (`"storage"`), and
-      the lazy read contract.
+      the lazy read contract. Done in part 5, 2026-12-13. The glossary also gained "write unit", the
+      term `_rechunk_to_write_blocks` uses, and the stored layout now points to
+      `_write_element_with_layout` for the rules, as `_write_anndata_element` does.
 - [x] The docstring of `_block_length`: the shard rule for values without a stored layout. Done in
       part 3, 2026-12-13, with the code.
-- [ ] The docstring of `_dense_lazy_chunks` (done in part 1, except the row diagram) and the
+- [x] The docstring of `_dense_lazy_chunks` (done in part 1, except the row diagram) and the
       `dense_chunks` docstrings of `read_table`,
       `add_table_components_by_region` and `write_table_components_by_region`: `"storage"` gives one
       block per shard, sized by whoever wrote the store; `"auto"` rounds to whole shards when at least
       one fits, otherwise to whole stored chunks; integers round to whole stored chunks. Add that an
       integer that is a multiple of a shard's rows avoids a rechunk when the blocks are written back.
       Also check `read_zarr`, which refers to them, and the public writer docstrings that state the
-      4 MiB layout.
-- [ ] Move the schematics of "How `"auto"` uses Dask's `array.chunk-size`" out of this document,
-      which is deleted at the end of the PR:
+      4 MiB layout. Done in part 5, 2026-12-13: `read_table`, `add_table_components_by_region`,
+      `write_table_components_by_region` and `write_table`; `read_zarr` and
+      `read_table_components` refer to `read_table` and needed no change.
+- [x] Move the schematics of "How `"auto"` uses Dask's `array.chunk-size`" out of this document,
+      which is deleted at the end of the PR (done in part 5, 2026-12-13, as "How dense lazy blocks are
+      sized" at the end of "Reading AnnData components and tables"):
   - the contract table, the large-shard diagram with its explanation, and the flowchart into
     `docs/development/storage.md`, in the lazy read contract ("Lazy reads choose a block layout"), with
     the note on Zarr v2 stores. The contract table is already at the top of the docstring of
@@ -975,7 +980,16 @@ rounded before, to whole chunks also above one shard, stay in this document and 
   - the row diagram, comparing `"auto"` at 200 MiB with `dense_chunks=30_000`, into the docstring of
     `_dense_lazy_chunks`, in the style of the examples in the docstring of `_write_element_with_layout`.
 
-  Check that the flowchart renders in the built documentation.
+  Reworked in review, 2026-12-13: the section in `storage.md` now gives the contract table, then the
+  two cases of step 2, each with a to-scale diagram including the write blocks: rounding to whole
+  shards (`"auto"` at 200 MiB) and rounding to whole stored chunks (`"auto"` at 90 MiB). Then why
+  `"auto"` does not go straight to the shards, and the flowchart. The large-shard diagram of an
+  AnnData-written store was replaced by one sentence in the second case. The docstring of
+  `_dense_lazy_chunks` carries both diagrams too, the first with the `dense_chunks=30_000` row.
+
+  Check that the flowchart renders in the built documentation. Built 2026-12-13 without warnings
+  from the changed pages or docstrings; the flowchart is emitted as a Mermaid block, which the
+  browser draws, so the visual check is still open.
 
 ### Wrap-up
 
