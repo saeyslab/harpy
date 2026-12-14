@@ -95,21 +95,25 @@ def add_table_components_by_region(
         fills are ignored for existing entries. Scalars must be dtype-compatible,
         and sparse matrices allow only zero fills. Keys must name submitted matrices.
     sparse_chunks, dense_chunks
-        Block layout of the lazy merge, with the same values and meaning as in
-        :func:`harpy.table.io.read_table`, both ``"auto"`` by default. They apply
-        to the destination matrix (the stored matrix when backed, read as
-        ``read_table`` reads it, or an attached matrix in memory or backed by
-        Zarr), to supplied matrices in memory or backed by Zarr, and to new
-        matrices for only some regions. ``"auto"`` sizes blocks from Dask's
-        ``array.chunk-size``. An integer sets rows per dense or CSR block, or
-        columns per CSC block; for a dense matrix in storage it is rounded down
-        to whole stored chunks. ``"storage"`` keeps the stored chunks of a dense
-        matrix in storage and behaves like ``"auto"`` otherwise.
+        Block layout of the lazy merge, with the values and meaning of
+        :func:`harpy.table.io.read_table`, both ``"auto"`` by default. They
+        apply to:
+
+        - matrices backed by Zarr: the stored matrix when sdata is backed, an
+          attached matrix backed by Zarr, and supplied matrices backed by
+          Zarr, all read as ``read_table`` reads them;
+        - values without a stored layout, which Harpy splits into blocks
+          itself: matrices in memory, attached or supplied, and new matrices
+          for only some regions. For dense values, ``"auto"`` rounds against
+          the layout Harpy writes, so that from one shard up the blocks are
+          written without rechunking; ``"storage"`` behaves like ``"auto"``;
+          an integer is used as it is.
 
         Dask arrays keep their blocks, both supplied and attached. Attached CSR
-        matrices with split column blocks, or CSC matrices with split row blocks,
-        use a lazily rechunked working array; their original blocks are
-        unchanged. These control computation, not on-disk chunk sizes.
+        matrices with split column blocks, or CSC matrices with split row
+        blocks, use a lazily rechunked working array; their original blocks are
+        unchanged. These settings control computation, not the stored chunks or
+        shards.
     overwrite
         Allow replacing targets that exist in the store. Ignored for unbacked
         SpatialData; validation still applies. It only concerns the store: a

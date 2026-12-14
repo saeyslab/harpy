@@ -41,26 +41,30 @@ _MATRIX_MAPPINGS = ("layers", "obsm", "varm", "obsp", "varp")
 # shard, or per stored chunk when the array is not sharded.
 _SparseChunks = Literal["auto"] | int
 _DenseChunks = Literal["auto", "storage"] | int
-# Two sizes are easy to confuse here:
+# Three sizes are easy to confuse here:
 #
 # - Stored chunk: a separately compressed piece of a Zarr array on disk. Zarr
 #   always decompresses a stored chunk whole, so its size is the minimum cost
 #   of reading any part of it. It is fixed when the array is written.
+# - Shard: a group of whole stored chunks that Zarr v3 stores as one object,
+#   with an index of where each chunk sits. Zarr reads single chunks of a shard
+#   through that index, but writes a shard whole. It is fixed when the array is
+#   written, and arrays without shards (Zarr v2, or AnnData's auto_shard_zarr_v3
+#   setting off) store each chunk as its own object.
 # - Block: a piece of a lazy Dask array in memory, computed by one task. Its
 #   target size is Dask's array.chunk-size setting (128 MiB by default), and it
-#   is chosen at read time; lazy reads combine whole stored chunks into blocks.
+#   is chosen at read time; lazy reads combine whole shards into blocks, or
+#   whole stored chunks when not even one shard fits.
 #
 # _STORED_CHUNK_BYTES sets the stored chunks of the matrices Harpy writes: the
 # target size of a dense matrix's row-only chunks, and the upper limit of the chunks
 # of each array of a sparse matrix. It is deliberately much smaller than
-# array.chunk-size. A stored chunk is the smallest unit of both reading and
-# writing, while lazy reads combine whole stored chunks into blocks of about
-# array.chunk-size (32 chunks of 4 MiB per 128 MiB block), so computations
-# still get large blocks. Larger stored chunks would make reading a few rows
-# decompress the whole chunk, and would force write blocks of at least that
-# size, raising the memory of writes from inputs with small blocks. The
-# layout on disk must also not depend on the Dask settings of whoever wrote
-# the store.
+# array.chunk-size. A stored chunk is the smallest unit of reading, while lazy
+# reads combine whole stored chunks into blocks of about array.chunk-size (32
+# chunks of 4 MiB, one shard, per 128 MiB block), so computations still get
+# large blocks. Larger stored chunks would make reading a few rows decompress
+# the whole chunk. The layout on disk must also not depend on the Dask settings
+# of whoever wrote the store.
 #
 # It is also fixed rather than growing with the array, as Zarr's default does
 # (about 0.5 MiB for 10 MiB, 4 MiB for 10 GiB, 16 MiB for 1 TiB). A fixed size
@@ -77,12 +81,17 @@ _STORED_CHUNK_BYTES = 4 * 1024 * 1024
 # _STORED_SHARD_BYTES sets the shards of the dense matrices Harpy writes to Zarr
 # v3 stores while AnnData's auto_shard_zarr_v3 setting is on, its default: as
 # many whole stored chunks as fit in this many bytes. A shard is the unit Zarr
-# writes and stores as one object, so it bounds both the memory of a write block
-# and the number of files. Like _STORED_CHUNK_BYTES, it is fixed, so that the
-# layout does not depend on the Dask settings of whoever wrote the store. It
-# equals Dask's default array.chunk-size, so that default "auto" blocks are
-# exactly one shard; that is a convenience the rounding does not depend on, and
-# a test checks that the two still agree.
+# writes and stores as one object, so its size trades the memory of a write
+# against the number of files. A write block holds at least one shard,
+# uncompressed while it is encoded, and a matrix needs one file per shard. At
+# 128 MiB, a write needs no more memory than a block of Dask's default size, and
+# a GiB of matrix takes 8 files instead of the 256 of its 4 MiB chunks. Like
+# _STORED_CHUNK_BYTES, it is fixed, so that the layout does not depend on the
+# Dask settings of whoever wrote the store. It equals Dask's default
+# array.chunk-size, so that default "auto" blocks are exactly one shard; that is
+# a convenience the rounding does not depend on, and a test checks that the two
+# still agree. The docstring of write_table and docs/development/storage.md state
+# this value as 128 MiB; update them if it changes.
 _STORED_SHARD_BYTES = 128 * 1024 * 1024
 
 
@@ -556,9 +565,43 @@ def _dense_lazy_chunks(element: zarr.Array, *, dense_chunks: _DenseChunks) -> tu
        to whole stored chunks, so the result stays within one chunk of the
        request.
 
-    For example, with 8,000-byte rows, stored chunks of 524 rows and shards of
-    16,768 rows, ``"auto"`` with an ``array.chunk-size`` of 200 MiB requests
-    26,214 rows and rounds them down to one shard: 16,768 rows.
+    For example, with 8,000-byte rows, stored (inner) chunks of 524 rows
+    (4 MiB) and shards of 16,768 rows (32 chunks, 128 MiB), ``"auto"`` with an
+    ``array.chunk-size`` of 200 MiB requests 26,214 rows and rounds them down
+    to one shard: 16,768 rows. ``dense_chunks=30_000`` rounds down to 57 whole
+    chunks: 29,868 rows. Drawn to scale, 14 characters per 128 MiB shard; the
+    dashed line is the 200 MiB that ``"auto"`` requests, before it is rounded
+    down to whole shards. The last row shows the write blocks of Harpy's
+    writer when the matrix is written back::
+
+        shards, 128 MiB each      |   shard 0   |   shard 1   |   shard 2   |   shard 3   |
+        "auto": 200 MiB requested |- - - - - - - - - - -|
+          rounded down to shards  |   block 0   |   block 1   |   block 2   |   block 3   |
+        dense_chunks=30_000       |        block 0         |        block 1         |
+        write blocks              |   write 0   |   write 1   |   write 2   |   write 3   |
+
+    With ``"auto"``, the read blocks are the write blocks, so each shard is
+    written once, as it was read. With the integer, write 1 takes the end of
+    block 0 and the start of block 1, so both stay in memory until it is
+    written. An integer that is a whole number of shards, such as
+    ``dense_chunks=33_536``, is written as read.
+
+    Below one shard, a block of whole shards would exceed the request, so
+    ``"auto"`` aligns with the next smaller stored unit instead: whole stored
+    (inner) chunks. With an ``array.chunk-size`` of 90 MiB, it requests
+    11,796 rows, 22.5 chunks, and rounds them down to 22 chunks: 11,528 rows.
+    Drawn to scale, 2 characters per 4 MiB chunk::
+
+        shards, 128 MiB each      |                            shard 0                            |      shard 1
+        chunks, 4 MiB each        | | | | | | | | | | | | | | | | | | | | | | | | | | | | | | | | | | | | | | | | |
+        "auto": 90 MiB requested  |- - - - - - - - - - - - - - - - - - - - - - |
+          rounded down to chunks  |                  block 0                  |              block 1
+        write blocks              |                            write 0                            |      write 1
+
+    The blocks then stay near the target but no longer line up with the
+    shards, so the writer splits and merges them into whole shards: write 0
+    takes all of block 0 and the first 5,240 rows of block 1, which become the
+    last 10 inner chunks of shard 0.
 
     ``element.chunks`` reports the inner chunks of a sharded array, which Zarr
     reads individually through the shard's index.
