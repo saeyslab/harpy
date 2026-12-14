@@ -112,10 +112,16 @@ def test_images_and_labels_with_a_translation(sdata, name, coordinate_system):
 def test_harpy_metadata(sdata):
     # Only the pixel coordinate system has metadata: Harpy allows an element a transformation to
     # at most one coordinate system with metadata.
-    assert sdata.attrs["harpy"] == {
-        "metadata_version": 1,
-        "coordinate_systems": {D: {"sample_id": D, "microns_per_unit": pytest.approx(FULL_PIXEL_SIZE)}},
-    }
+    metadata = sdata.attrs["harpy"]
+    assert set(metadata) == {"metadata_version", "provenance", "coordinate_systems"}
+    assert metadata["metadata_version"] == 1
+    assert metadata["provenance"] == {"reader": "stratamap", "reader_version": hp.__version__}
+    assert list(metadata["coordinate_systems"]) == [D]
+    record = metadata["coordinate_systems"][D]
+    assert record["sample_id"] == D
+    assert record["microns_per_unit"] == pytest.approx(FULL_PIXEL_SIZE)
+    # The reader keeps all its metadata under attrs["harpy"].
+    assert set(sdata.attrs) == {"harpy"}
 
 
 def test_harpy_validates_the_metadata(sdata):
@@ -365,21 +371,7 @@ def test_spots_have_no_clusters(sdata):
 
 
 def test_attrs(sdata, sample):
-    attrs = sdata.attrs["stratamap"]
-    assert attrs["dataset_id"] == D
-    assert attrs["dragen_prefix"] == sample.prefix
-    assert attrs["dragen_path"] == str(sample.path.resolve())
-    for name, annotation in sample.annotations.items():
-        assert attrs[name] == annotation
-    ome_images = attrs["ome_images"]
-    assert set(ome_images) == {
-        "Image:RegImage_20x_pyramid",
-        "Image:TissueMask_1um",
-        "Image:RegImage_1um",
-    }
-    full = ome_images["Image:RegImage_20x_pyramid"]
-    assert tuple(full["shape"]) == FULL_SHAPE
-    assert full["pixel_size_um"] == pytest.approx({"x": FULL_PIXEL_SIZE, "y": FULL_PIXEL_SIZE})
-    for image_id in ("Image:TissueMask_1um", "Image:RegImage_1um"):
-        assert tuple(ome_images[image_id]["shape"]) == SHAPE_1UM
-        assert ome_images[image_id]["pixel_size_um"] == {"x": 1.0, "y": 1.0}
+    record = sdata.attrs["harpy"]["coordinate_systems"][D]
+    assert set(record) == {"sample_id", "microns_per_unit", "dragen_prefix", "ome_annotations"}
+    assert record["dragen_prefix"] == sample.prefix
+    assert record["ome_annotations"] == sample.annotations

@@ -194,8 +194,8 @@ def test_dataset_id_names_elements_and_coordinate_system(sample, dataset_id):
     assert set(sdata.images) == {f"{d}_full_image", f"{d}_1um_image"}
     assert set(sdata.labels) == {f"{d}_tissue_mask"}
     assert sorted(sdata.coordinate_systems) == [d, f"{d}_micron"]
-    assert sdata.attrs["stratamap"]["dataset_id"] == d
     assert list(sdata.attrs["harpy"]["coordinate_systems"]) == [d]
+    assert sdata.attrs["harpy"]["coordinate_systems"][d]["sample_id"] == d
 
 
 def test_keys(sdata, sample):

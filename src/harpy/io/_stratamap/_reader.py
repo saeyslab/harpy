@@ -19,6 +19,7 @@ from spatialdata._core.validation import check_valid_name
 from spatialdata.models import ShapesModel
 from spatialdata.transformations import BaseTransformation
 
+from harpy import __version__
 from harpy.image._image import add_image, add_labels
 from harpy.image._rasterize import rasterize
 from harpy.io._stratamap._contours import read_contours
@@ -37,9 +38,9 @@ from harpy.io._stratamap._points import spot_points
 from harpy.io._stratamap._spots import rasterize_spots
 from harpy.metadata._registry import (
     _COORDINATE_SYSTEMS_METADATA_KEY,
-    _HARPY_METADATA_KEY,
-    _METADATA_VERSION,
-    _METADATA_VERSION_KEY,
+    _PROVENANCE_METADATA_KEY,
+    _harpy_metadata,
+    _metadata_registry,
 )
 from harpy.points._points import add_points
 from harpy.table.io._add_table import add_table
@@ -90,186 +91,136 @@ def stratamap(
     chunks: int = 1024,
     spot_radius: float = 0.275,
 ) -> SpatialData:
-    """
-    Read an *Illumina StrataMap* sample from its DRAGEN output folder.
+    """Read the DRAGEN output of one Illumina StrataMap sample into a SpatialData object.
 
-    Reads the registered H&E image and the tissue mask in ``<prefix>_registered.ome.tiff``, and
-    optionally the spot-level counts in ``<prefix>_raw/``, the cell-binned counts in
-    ``<prefix>_cell_binned/``, the cell contours in
-    ``<prefix>_Expanded_<d>um_cell_contour_coords.csv``, the nucleus contours in
-    ``<prefix>_nuclei_contour_coords.csv``, the grid-binned counts in
-    ``<prefix>_grid_binned_<N>um/`` and DRAGEN's clusters and UMAP of the cells and bins in
-    ``<prefix>_ICM.tar.gz``. ``<prefix>`` is the sample ID, the name the user gave the sample in
-    the StrataMap Image Tool, and is inferred from the file names. The expanded cells are the
-    nuclei grown by d µm, so they are the cells whose counts DRAGEN reports.
+    The reader reads the registered H&E image and the tissue mask from
+    ``<prefix>_registered.ome.tiff``, and optionally the spot counts, the cell-binned counts, the
+    cell and nucleus contours, the grid-binned counts, and DRAGEN's clusters and UMAP.
+    ``<prefix>`` is the sample ID given in the StrataMap Image Tool, inferred from the file names.
+    All requested inputs are found before anything is written.
 
-    As in Harpy's other readers, all elements are in two coordinate systems:
+    Every element lies in two coordinate systems: ``<dataset_id>``, in pixels of the
+    full-resolution H&E image, and ``<dataset_id>_micron``, in the slide-global µm in which DRAGEN
+    reports positions. Shapes, points and ``.obsm[spatial_key]`` are stored in pixels of
+    ``<dataset_id>``, so Harpy functions that read them need ``to_coordinate_system=<dataset_id>``.
 
-    - ``<dataset_id>``, in pixels of the full-resolution H&E image, with its origin at the
-      top-left corner of that image;
-    - ``<dataset_id>_micron``, in slide-global µm, the frame in which DRAGEN reports all positions
-      (barcodes and contours).
-
-    As in Harpy's Xenium and MERSCOPE readers, the shapes, the points and ``.obsm[spatial_key]``
-    are stored in pixels of ``<dataset_id>``. Transform them to ``<dataset_id>_micron`` to get µm
-    (e.g. with ``spatialdata.transform``). Harpy's functions that read ``.obsm[spatial_key]`` or
-    points, such as ``hp.tb.bin_counts``, need ``to_coordinate_system=<dataset_id>``. Its image
-    functions need images and labels whose transformation is a translation: in ``<dataset_id>``
-    that is the full-resolution image and the spot labels, in ``<dataset_id>_micron`` the 1 µm
-    image, the tissue mask and the cell and nucleus labels.
-
-    As in Harpy's Visium HD reader, each table ``<table>`` annotates the labels
-    ``<dataset_id>_<table>_labels`` through ``.obs[region_key]`` (region) and
-    ``.obs[instance_key]`` (instance id). The shapes ``<dataset_id>_<table>`` have the instance ids
-    as index, named `instance_key`, and are not annotated. The table rows are in the order of
-    DRAGEN's ``barcodes.tsv.gz``, the barcodes are the ``.obs_names``, and ``.obsm[spatial_key]``
-    holds the barcode positions (x, y) in pixels of ``<dataset_id>``. The barcodes hold them in µm.
-
-    The images, the spot labels and the cell and nucleus labels are multiscale. As in Harpy's
-    Phenocycler reader, each pyramid halves its image until the longest side is at most 1024
-    pixels, so the number of levels follows the size of the sample. The spot labels have the
-    pyramid of the full-resolution image, and the cell and nucleus labels that of the 1 µm image.
-    An image whose longest side is at most 1024 pixels is single-scale, and so are the tissue mask
-    and the bin labels.
+    Each table ``<table>`` annotates the labels ``<dataset_id>_<table>_labels`` through
+    ``.obs[region_key]`` and ``.obs[instance_key]``, and the shapes ``<dataset_id>_<table>`` have
+    the same instance ids as index. The rows follow DRAGEN's ``barcodes.tsv.gz``, with the
+    barcodes as ``.obs_names`` and their positions (x, y) in ``.obsm[spatial_key]``.
 
     Parameters
     ----------
     path
-        DRAGEN output folder of one sample, i.e. the folder that contains
-        ``<prefix>_registered.ome.tiff``.
+        DRAGEN output folder of one sample, the folder with ``<prefix>_registered.ome.tiff``.
     dataset_id
-        Name of the sample. Prefix of the names of the image, labels and shapes elements, and
-        name of the pixel coordinate system. The µm coordinate system is
-        ``<dataset_id>_micron``. If None, the sample ID ``<prefix>`` (e.g. ``0000ABCDE_sample1``).
-        Must be a valid name of a SpatialData element: only letters, digits, underscores, dots
-        and hyphens, and not starting with ``__``. This is checked before anything is read.
+        Name of the sample: prefix of the element names and name of the pixel coordinate system.
+        If None, the sample ID ``<prefix>``. Must be a valid SpatialData element name.
     spot_table
-        Whether to read the spot-level counts, as table ``spot`` with shapes and labels of the
-        spots.
+        Whether to read the spot counts in ``<prefix>_raw/`` as table ``spot``.
     transcripts
-        Whether to add the UMIs of the spots as points, one point per UMI. If True, `spot_table`
-        is set to True, so that the points can refer to the spots of table ``spot``.
+        Whether to add the UMIs of the spots as points, one per UMI. Sets `spot_table` to True.
     cell_table
-        Whether to read the cell-binned counts, as table ``cell``. If True, `cell_boundaries` is
-        set to True, so that the cell labels can annotate the table.
+        Whether to read the cell-binned counts in ``<prefix>_cell_binned/`` as table ``cell``.
+        Sets `cell_boundaries` to True.
     cell_boundaries
-        Whether to read the cell contours, as shapes and labels.
+        Whether to read the cell contours, the nuclei grown by d µm, in
+        ``<prefix>_Expanded_<d>um_cell_contour_coords.csv``.
     nucleus_boundaries
-        Whether to read the nucleus contours, as shapes and labels. No table annotates them.
+        Whether to read the nucleus contours in ``<prefix>_nuclei_contour_coords.csv``.
     bin_table
-        Whether to read the grid-binned counts of each bin size N found, as table
-        ``square_<NNN>um`` with shapes and labels of the bins. ``<NNN>`` is N zero-padded to three
-        digits, as in Visium HD's ``square_008um``: the 10 µm bins are table ``square_010um``.
+        Whether to read the grid-binned counts in ``<prefix>_grid_binned_<N>um/`` of each bin size
+        N, as table ``square_<NNN>um``, with N zero-padded to three digits.
     clusters
-        Whether to read the Leiden clusters and the UMAP that DRAGEN computed of the cells and of
-        the bins, from ``<prefix>_ICM.tar.gz``. Reading the archive can take a minute: it is one
-        gzip stream of several GB, mostly a copy of the OME-TIFF, which has to be decompressed up
-        to the last file needed. Ignored if neither `cell_table` nor `bin_table`.
+        Whether to read DRAGEN's Leiden clusters and UMAP of the cells and bins from
+        ``<prefix>_ICM.tar.gz``, which can take a minute. Ignored if neither `cell_table` nor
+        `bin_table`.
     instance_key
-        Column of ``.obs`` of each table that holds the instance ids, and name of the index of
-        the shapes. Must differ from `region_key` and from the columns of ``.obs`` that the reader
-        writes itself (see Returns), whatever is read.
+        Column of ``.obs`` with the instance ids, and name of the index of the shapes.
     region_key
-        Column of ``.obs`` of each table that holds the name of the labels that the table
-        annotates. Must differ from `instance_key` and from the columns of ``.obs`` that the reader
-        writes itself (see Returns), whatever is read.
+        Column of ``.obs`` with the name of the labels that the table annotates. `instance_key`
+        and `region_key` must differ from each other and from the ``.obs`` columns of the reader.
     spatial_key
-        Key in ``.obsm`` of each table that holds the positions (x, y) of its spots, cells or
-        bins. Must not be ``X_dragen_umap``, where DRAGEN's UMAP goes.
+        Key of ``.obsm`` with the positions (x, y). Must not be ``X_dragen_umap``.
     output
-        The path where the resulting `SpatialData` object will be backed. If None, it will not be
-        backed to a zarr store, and all data is held in memory (tens of GB for a whole sample).
-        If not None, the tables of the returned object are lazy, as Harpy attaches the tables
-        that it writes to a store (see ``hp.tb.io.add_table``): their ``.X`` and ``.obsm`` are
-        Dask arrays that read the store. Some functions need a table in memory, such as
-        ``hp.tb.bin_counts``: load it with ``AnnData.to_memory``, or read the store with
-        ``spatialdata.read_zarr`` or ``hp.io.read_zarr(..., table_mode="eager")``.
+        Path of the zarr store that backs the result. If None, all data is held in memory, tens of
+        GB for a whole sample. If given, the tables are lazy; load one with ``AnnData.to_memory``
+        for functions that need it in memory, such as ``hp.tb.bin_counts``.
     overwrite
-        If True, overwrite `output` if it already exists.
+        If True, overwrite `output` if it exists.
     chunks
-        Chunk size along y and x of the image and labels elements.
+        Chunk size along y and x of the images and labels.
     spot_radius
-        Radius in µm of the spots in the shapes and labels elements. Must be finite and positive.
-        The default, 0.275 µm, is half of 0.55 µm, the usual smallest distance between
-        neighbouring spots (only a few % of the spots have a nearer neighbour), so that the discs
-        of neighbouring spots hardly overlap. It was estimated from the spot positions of a
-        sample, not taken from a capture spot size specified by Illumina. Ignored if neither
-        `spot_table` nor `transcripts`.
+        Radius in µm of the spots in their shapes and labels. The default is half of 0.55 µm, the
+        usual smallest distance between spots, estimated from the spot positions of a sample.
+        Ignored if neither `spot_table` nor `transcripts`.
 
     Returns
     -------
-    A `SpatialData` object with
+    SpatialData object, backed by `output` if given.
 
-    - images ``<dataset_id>_full_image`` (full-resolution H&E) and ``<dataset_id>_1um_image``
-      (H&E at 1 µm/px), both multiscale;
-    - labels ``<dataset_id>_tissue_mask`` (1 inside the tissue, 0 outside; 1 µm/px).
+    Notes
+    -----
+    The reader always writes the images ``<dataset_id>_full_image`` (full resolution) and
+    ``<dataset_id>_1um_image`` (1 µm/px), and the labels ``<dataset_id>_tissue_mask`` (1 inside
+    the tissue, 0 outside, 1 µm/px). The other elements depend on the parameters:
 
-    If `spot_table`:
+    - `spot_table`: table ``spot``, shapes ``<dataset_id>_spot`` (discs of radius `spot_radius`)
+      and labels ``<dataset_id>_spot_labels`` (each pixel within `spot_radius` of a spot holds the
+      nearest spot, on the full-resolution grid). Spot k (0-based) has instance id k + 1. With
+      `cell_table`, ``.obs["cell"]`` holds DRAGEN's cell of each spot, or 0; the cell contours
+      only approximate this assignment.
+    - `transcripts`: points ``<dataset_id>_transcripts``, one per UMI, at the position of its
+      spot, with columns ``x``, ``y``, ``gene`` and ``spot_ID``, the spot's instance id. A whole
+      sample has hundreds of millions of UMIs.
+    - `cell_table`: table ``cell``, with DRAGEN's cell ids as instance ids.
+      ``.obs["cell_area"]`` and ``.obs["nucleus_area"]`` hold the contour areas in µm²;
+      ``.obs["degenerate_cell_contour"]`` and ``.obs["degenerate_nucleus_contour"]`` flag
+      contours below 1 µm², which are usually missing from the labels. The nucleus columns need
+      `nucleus_boundaries`.
+    - `cell_boundaries`: shapes ``<dataset_id>_cell`` and labels ``<dataset_id>_cell_labels``, on
+      the grid of the 1 µm image.
+    - `nucleus_boundaries`: shapes ``<dataset_id>_nucleus`` and labels
+      ``<dataset_id>_nucleus_labels``, likewise. A nucleus has the id of its cell.
+    - `bin_table`: for each bin size, table ``square_<NNN>um``, shapes
+      ``<dataset_id>_square_<NNN>um`` and labels ``<dataset_id>_square_<NNN>um_labels`` (one pixel
+      per bin), for the bins with spots. Bin k (0-based) has instance id k + 1.
+    - `clusters`: in tables ``cell`` and ``square_<NNN>um``, ``.obs["dragen_leiden"]``,
+      ``.obsm["X_dragen_umap"]`` and, in ``.uns["dragen"]["tertiary_args"]``, the parameters.
+      Cells and bins that DRAGEN filtered out before clustering have no cluster and a NaN UMAP.
 
-    - table ``spot`` with the UMI counts of spots x genes. Spot k (0-based) has instance id k + 1.
-      If `cell_table` too, ``.obs["cell"]`` holds DRAGEN's assignment of the spots to cells: the
-      cell id of each spot, or 0 for spots in no cell. Do not confuse it with
-      ``.obs[instance_key]``, the instance id of the spot itself. The cell contours only
-      approximate this assignment: some of the spots of a cell can lie outside its contour;
-    - labels ``<dataset_id>_spot_labels`` (the spots, on the pixel grid of the full-resolution
-      image, multiscale): each pixel within ``spot_radius`` of a spot is labelled with the nearest
-      spot;
-    - shapes ``<dataset_id>_spot`` (discs centered on the spot positions, of radius
-      ``spot_radius`` µm; like the positions, their ``radius`` column is in pixels).
+    The images, the spot labels and the cell and nucleus labels are multiscale: each pyramid
+    halves its image until the longest side is at most 1024 pixels. Harpy's image functions need
+    elements whose transformation is a translation: in ``<dataset_id>`` the full-resolution image
+    and the spot labels, in ``<dataset_id>_micron`` the 1 µm image, the tissue mask and the cell
+    and nucleus labels.
 
-    If `transcripts`:
+    Reader metadata is stored under ``sdata.attrs["harpy"]``. This is a versioned Harpy convention,
+    not part of the SpatialData standard. Its structure is::
 
-    - points ``<dataset_id>_transcripts``, with one point per UMI of table ``spot``, at the
-      position of its spot. A molecule's position is known only up to the spot that captured it,
-      so all points of a spot coincide. The points have columns ``x`` and ``y`` (pixels of
-      ``<dataset_id>``), ``gene`` (categorical, with the var names of the tables as categories)
-      and ``spot_ID`` (the instance id of the spot in table ``spot``, its
-      ``.obs[instance_key]``). To get the points of a cell, take the spots of table ``spot`` whose
-      ``.obs["cell"]`` is the cell's id, and select the points with their ids. The points are in
-      spot order, and within a spot in gene order. As in Harpy's Stereo-seq reader, a count of n
-      UMIs gives n points, because Harpy's points functions (e.g. ``hp.tb.aggregate_points``)
-      count points. A whole sample has hundreds of millions of UMIs. A point takes about 8 bytes
-      in the zarr store, and 24 bytes in memory if `output` is None.
+        sdata.attrs["harpy"]
+        ├── metadata_version: 1
+        │
+        ├── provenance
+        │   ├── reader: "stratamap"
+        │   └── reader_version: <Harpy version>
+        │
+        └── coordinate_systems
+            └── <dataset_id>
+                ├── sample_id: <dataset_id>
+                ├── microns_per_unit: <pixel size of the full-resolution image>
+                ├── dragen_prefix: <prefix>
+                └── ome_annotations
+                    └── <OME map annotation name>: {...}
 
-    If `cell_table`:
+    ``coordinate_systems`` holds one record, for the pixel coordinate system ``<dataset_id>``, as
+    an element may be transformed to at most one coordinate system with a record. It holds the
+    facts of the sample: ``microns_per_unit`` is the pixel size, the micrometers per unit of
+    ``<dataset_id>``, and ``ome_annotations`` holds the map annotations of the OME-XML, such as
+    ``RegisteringData``, which places the image on the slide.
 
-    - table ``cell`` with the UMI counts of cells x genes. The instance id of a cell is its
-      DRAGEN cell id, the ``<ID>`` of its barcode ``cell<ID>:<y>:<x>`` and the ``cell_id`` of its
-      contours. ``.obs["cell_area"]`` and ``.obs["nucleus_area"]`` hold the areas of the contours
-      in µm², and ``.obs["degenerate_cell_contour"]`` and ``.obs["degenerate_nucleus_contour"]``
-      flag the contours that are smaller than one pixel of the labels (1 µm²), which are usually
-      missing from the labels. The nucleus columns are there only if `nucleus_boundaries`.
-
-    If `cell_boundaries`:
-
-    - shapes ``<dataset_id>_cell`` (the cell contours) and labels ``<dataset_id>_cell_labels``
-      (the contours rasterized on the pixel grid of the 1 µm image, multiscale), both with the
-      cell ids as instance ids.
-
-    If `nucleus_boundaries`:
-
-    - shapes ``<dataset_id>_nucleus`` and labels ``<dataset_id>_nucleus_labels``, likewise. A
-      nucleus has the id of its cell.
-
-    If `bin_table`, for each bin size N:
-
-    - table ``square_<NNN>um`` with the UMI counts of bins x genes. Bin k (0-based) has instance
-      id k + 1;
-    - shapes ``<dataset_id>_square_<NNN>um`` (squares of N µm) and labels
-      ``<dataset_id>_square_<NNN>um_labels`` (one pixel of N µm per bin). Only bins with spots are
-      in the table, shapes and labels.
-
-    If `clusters`, for the table ``cell`` and each table ``square_<NNN>um``:
-
-    - ``.obs["dragen_leiden"]``: DRAGEN's Leiden cluster, as the categories "0", "1", ... Before
-      clustering, DRAGEN filters out the cells or bins with few UMIs or a high share of
-      mitochondrial UMIs. These have no cluster;
-    - ``.obsm["X_dragen_umap"]``: DRAGEN's UMAP, NaN for the cells or bins filtered out;
-    - ``.uns["dragen"]["tertiary_args"]``: the parameters of DRAGEN's filter, clustering and UMAP.
-
-    The OME-TIFF metadata is in ``.attrs["stratamap"]``. Harpy's metadata of the coordinate
-    system ``<dataset_id>``, its ``sample_id`` (`dataset_id`) and its pixel size in µm
-    (``microns_per_unit``), is in ``.attrs["harpy"]["coordinate_systems"]``.
+    :func:`harpy.get_coordinate_system_metadata` returns the record as a table, and
+    :func:`harpy.get_element_coordinate_system` returns ``<dataset_id>`` for every element.
     """
     _check_keys(instance_key, region_key, spatial_key)
     if (spot_table or transcripts) and (not np.isfinite(spot_radius) or spot_radius <= 0):
@@ -480,17 +431,13 @@ def stratamap(
             region_key=region_key,
         )
 
-    sdata.attrs["stratamap"] = {
-        "dataset_id": dataset_id,
+    # The facts of the sample are recorded once, in the record of its pixel coordinate system.
+    _harpy_metadata(sdata.attrs)[_PROVENANCE_METADATA_KEY] = {"reader": "stratamap", "reader_version": __version__}
+    _metadata_registry(sdata.attrs, _COORDINATE_SYSTEMS_METADATA_KEY)[dataset_id] = {
+        **cs.harpy_metadata(),
         "dragen_prefix": prefix,
-        "dragen_path": str(path.resolve()),
-        "ome_images": ome_images,
-        **annotations,  # RegisteringData, ExportMetrics, ActivityTrace
+        "ome_annotations": annotations,  # RegisteringData, ExportMetrics, ActivityTrace
     }
-    harpy_metadata = sdata.attrs.setdefault(_HARPY_METADATA_KEY, {})
-    harpy_metadata.setdefault(_METADATA_VERSION_KEY, _METADATA_VERSION)
-    coordinate_systems = harpy_metadata.setdefault(_COORDINATE_SYSTEMS_METADATA_KEY, {})
-    coordinate_systems[dataset_id] = cs.harpy_metadata()
     if sdata.is_backed():
         sdata.write_attrs()
     return sdata
