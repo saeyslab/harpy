@@ -1297,8 +1297,14 @@ shards avoids the rewrites, but gives 435 objects instead of 14, which is what #
       the blocks of a batch runs once.
 - [ ] Inputs stay unchanged (the writer contract), including a Dask sparse matrix in `uns`, which still
       goes through AnnData's writer.
-- [ ] As for the dense step, tests that lower `_STORED_CHUNK_BYTES` lower `_STORED_SHARD_BYTES` too, so
-      that matrices span several shards.
+- [x] As for the dense step, tests that lower `_STORED_CHUNK_BYTES` lower `_STORED_SHARD_BYTES` too, so
+      that matrices span several shards. Done in sparse part 3, 2026-12-14, for every test that writes a
+      sparse matrix with a lowered chunk size, to shards of four chunks: `_write_layout_test_tables`,
+      whose shard size is now a required argument, three other tests in `test_anndata.py`, and one each
+      in `test_write.py` and `test_allocation.py`. Sparse shards are not capped at the matrix size, so
+      tiny chunks in 128 MiB shards gave shards of millions of chunks: `test_anndata.py` took 54 s
+      instead of 11 s. Dense-only tests keep the real shard size, since dense shards are capped at the
+      rows a matrix needs.
 
 #### Documentation
 
