@@ -104,18 +104,21 @@ def write_table_components_by_region(
         existing entries, whose unselected measurements remain unchanged.
         None means no fills were supplied. Keys must refer to submitted matrices.
     sparse_chunks, dense_chunks
-        Block layout of the lazy merge, with the same values and meaning as in
-        :func:`harpy.table.io.read_table`, both ``"auto"`` by default. They apply
-        to the stored matrix, read as ``read_table`` reads it, and to the values
-        Harpy splits into blocks itself: supplied matrices in memory or backed
-        by Zarr, and new ``.obsm`` entries for only some regions. ``"auto"``
-        sizes blocks from Dask's ``array.chunk-size``. An integer sets rows per
-        dense or CSR block, or columns per CSC block; for a stored dense matrix
-        it is rounded down to whole stored chunks. ``"storage"`` keeps the
-        stored chunks of a stored dense matrix and behaves like ``"auto"``
-        otherwise. Dask inputs keep their own blocks.
+        Block layout of the lazy merge, with the values and meaning of
+        :func:`harpy.table.io.read_table`, both ``"auto"`` by default. They
+        apply to:
 
-        These control computation, not on-disk chunk sizes.
+        - the stored matrix, and supplied matrices backed by Zarr: read as
+          ``read_table`` reads them;
+        - values without a stored layout, which Harpy splits into blocks
+          itself: supplied matrices in memory, and new ``.obsm`` entries for
+          only some regions. For dense values, ``"auto"`` rounds against the
+          layout Harpy writes, so that from one shard up the blocks are
+          written without rechunking; ``"storage"`` behaves like ``"auto"``;
+          an integer is used as it is.
+
+        Dask inputs keep their own blocks. These settings control computation,
+        not the stored chunks or shards.
     overwrite
         Allow updates to existing requested matrix and metadata entries.
 

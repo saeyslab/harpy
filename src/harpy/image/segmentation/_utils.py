@@ -9,9 +9,9 @@ import numpy as np
 import scipy
 from dask.array import Array
 from dask.array.overlap import ensure_minimum_chunksize
-from dask_image.ndmeasure._utils import _label
 from loguru import logger as log
 from numpy.typing import NDArray
+from scipy.sparse.csgraph import connected_components
 from sklearn import metrics as sk_metrics
 
 _SEG_DTYPE = np.uint32
@@ -368,53 +368,130 @@ def _calculate_boundary_adjacent_block(chunk_shape, depth, block_id, adjacent_bl
     return (y_start, y_stop, x_start, x_stop)
 
 
-def _get_block_position(
-    chunks: tuple[tuple[int, ...], ...], block_id: tuple[int, int, int]
-) -> tuple[int, int, int, int]:
-    """
-    Given a block structure of a 4D Dask array and a block ID, return the start and stop positions in the full array for that block for the 1st (y) and 2nd (x) dimension.
-
-    Parameters
-    ----------
-    block_structure: A tuple of tuples, where each inner tuple
-                            represents the sizes of the blocks in that dimension.
-    block_id: A tuple representing the position of the block in the
-                     block structure.
-
-    Returns
-    -------
-    A tuple (y_start, y_stop, x_start, x_stop)
-    """
-    y_structure, x_structure = chunks[1], chunks[2]
-    _, i, j, _ = block_id
-
-    y_start = sum(y_structure[:i])
-    y_stop = y_start + y_structure[i]
-
-    x_start = sum(x_structure[:j])
-    x_stop = x_start + x_structure[j]
-
-    return y_start, y_stop, x_start, x_stop
-
-
-def _link_labels(block_labeled, total, depth, iou_threshold=1):
+def _link_labels(block_labeled: Array, depth, iou_threshold: float = 1) -> Array:
     """
     Link labels
 
-    Build a label connectivity graph that groups labels across blocks,
-    use this graph to find connected components, and then relabel each
-    block according to those.
+    Find the pairs of labels that match across block borders, group them into
+    connected components, and relabel each block so that every component takes
+    its smallest label. Labels that are not linked to another label keep their
+    value, and the result keeps the dtype of `block_labeled`.
+
+    Only the linked labels enter the graph and the mapping, so memory and time
+    grow with the number of linked labels, not with the largest label value.
     """
-    label_groups = _label_adjacency_graph(block_labeled, total, depth, iou_threshold)
-    new_labeling = _label.connected_components_delayed(label_groups)
-    return _label.relabel_blocks(block_labeled, new_labeling)
+    label_pairs = _linked_label_pairs(block_labeled, depth, iou_threshold)
+    mapping = dask.delayed(_linked_label_mapping)(label_pairs)
+    return da.map_blocks(_relabel_block, block_labeled, mapping=mapping, dtype=block_labeled.dtype)
+
+
+def _linked_label_mapping(label_pairs: NDArray) -> tuple[NDArray, NDArray]:
+    """
+    Map each linked label to the smallest label of its connected component.
+
+    `label_pairs` is a `(2, n_pairs)` array of labels that match across block
+    borders. Returns `from_labels`, sorted, and `to_labels`, holding only the
+    labels whose value changes; all other labels keep their value.
+
+    The graph has one node per linked label, not one per label value, so its
+    size does not depend on the largest label value. For example, with the pairs
+    `(9, 9)`, `(70, 30)` and `(30, 50)`:
+
+    - the pair `(9, 9)` links a label to itself and is dropped;
+    - the linked labels `[30, 50, 70]` become nodes `[0, 1, 2]`, with edges
+      `(2, 0)` and `(0, 1)`;
+    - the three nodes form one component, whose smallest node, `0`, is label `30`;
+    - the result is `from_labels = [50, 70]` and `to_labels = [30, 30]`.
+    """
+    label_pairs = np.asarray(label_pairs)
+    # A label linked to itself keeps its value.
+    label_pairs = label_pairs[:, label_pairs[0] != label_pairs[1]]
+    if label_pairs.shape[1] == 0:
+        empty = np.empty(0, dtype=label_pairs.dtype)
+        return empty, empty
+
+    # One node per linked label, in increasing label order.
+    linked_labels, nodes = np.unique(label_pairs.ravel(), return_inverse=True)
+    nodes = nodes.reshape(label_pairs.shape)
+    label_groups = scipy.sparse.coo_matrix(
+        (np.ones(nodes.shape[1]), (nodes[0], nodes[1])),
+        shape=(linked_labels.size, linked_labels.size),
+    ).tocsr()
+    to_labels = linked_labels[_smallest_label_per_component(label_groups)]
+    changed = to_labels != linked_labels
+    return linked_labels[changed], to_labels[changed]
+
+
+def _relabel_block(block: NDArray, mapping: tuple[NDArray, NDArray]) -> NDArray:
+    """
+    Relabel the pixels of one block whose label is in `from_labels` to the matching label in `to_labels`.
+
+    Pixels with any other label keep it. `np.searchsorted` finds where each
+    label would sit in the sorted `from_labels`; comparing the label found there
+    with the pixel's label tells whether the pixel's label is linked, as in
+    `harpy.image.segmentation._merge_masks._merge_candidate_into_priority_block`.
+    """
+    from_labels, to_labels = mapping
+    if from_labels.size == 0:
+        return block
+
+    result = block.copy()
+    foreground = block > 0
+    values = block[foreground]
+    positions = np.searchsorted(from_labels, values)
+    # Labels above the largest linked label get a position past the end.
+    positions[positions >= from_labels.size] = 0
+    linked = from_labels[positions] == values
+    values[linked] = to_labels[positions[linked]]
+    result[foreground] = values
+    return result
+
+
+def _smallest_label_per_component(label_groups: scipy.sparse.csr_matrix) -> NDArray:
+    """
+    Map each node to the smallest node of its connected component.
+
+    `label_groups` is an adjacency matrix with one node per label, in increasing
+    label order, and an edge between two labels that were linked across a chunk
+    border. The smallest node of a component is then its smallest label.
+
+    Labels must keep their values unless they are linked: for example,
+    `harpy.im.align_labels` gives each label of one labels element the id of the
+    label it overlaps most in another, so that aligned label `k` still belongs
+    to label `k` of the other labels element. The component numbers of
+    `scipy.sparse.csgraph.connected_components` do not keep them. It walks the
+    nodes `0, 1, 2, ...` and gives each node it has not reached yet the next
+    free number, so one linked pair renumbers every label after it.
+
+    For example, take labels `0` to `6`, where labels `2` and `4` were linked:
+
+    - `connected_components` returns `components = [0, 1, 2, 3, 2, 4, 5]`, where
+      `components[k]` is the number of the component that label `k` belongs to.
+      Using these numbers as labels joins `4` into `2`, as intended, but also
+      maps `5 -> 4` and `6 -> 5`, although `5` and `6` were not linked to
+      anything.
+    - `np.unique(components, return_index=True)` returns, for each component,
+      the first node in it, which is its smallest label:
+      `smallest_label = [0, 1, 2, 3, 5, 6]`.
+    - `smallest_label[components] = [0, 1, 2, 3, 2, 5, 6]`: label `4` takes the
+      smallest label of its component, `2`, and all other labels keep their
+      value.
+
+    Indexing `smallest_label` with `components` works because the components
+    are numbered `0` to `n_components - 1` without gaps.
+    """
+    _, components = connected_components(label_groups, directed=False)
+    # `np.unique` returns, for each component, the first node in it, which is its smallest label.
+    _, smallest_label = np.unique(components, return_index=True)
+    return smallest_label[components]
 
 
 def _across_block_iou_delayed(face, axis, iou_threshold):
     """Delayed version of :func:`_across_block_label_grouping`."""
     _across_block_label_grouping_ = dask.delayed(_across_block_label_iou)
     grouped = _across_block_label_grouping_(face, axis, iou_threshold)
-    return da.from_delayed(grouped, shape=(2, np.nan), dtype=np.int32)
+    # The pairs hold labels of `face`, so they have its dtype.
+    return da.from_delayed(grouped, shape=(2, np.nan), dtype=face.dtype)
 
 
 def _across_block_label_iou(face, axis, iou_threshold):
@@ -458,23 +535,16 @@ def get_slices_and_axes(chunks, shape, depth):
     return slices_and_axes
 
 
-def _label_adjacency_graph(labels, nlabels, depth, iou_threshold):
+def _linked_label_pairs(labels: Array, depth, iou_threshold: float) -> Array:
+    """
+    Find the pairs of labels that match across block borders.
+
+    Around every block border, the labels computed by the blocks on both sides
+    are compared, and two labels whose IoU is at least `iou_threshold` form a
+    pair (see :func:`_across_block_label_iou`). Returns a `(2, n_pairs)` array
+    in the dtype of `labels`.
+    """
     all_mappings = [da.empty((2, 0), dtype=labels.dtype, chunks=1)]
-
-    @dask.delayed
-    def _to_csr_matrix(i, j, n):
-        """Using i and j as coo-format coordinates, return csr matrix."""
-        v = np.ones_like(i)
-        mat = scipy.sparse.coo_matrix((v, (i, j)), shape=(n, n), dtype=labels.dtype)
-        return mat.tocsr()
-
-    slices_and_axes = get_slices_and_axes(labels.chunks, labels.shape, depth)
-    for face_slice, axis in slices_and_axes:
-        face = labels[face_slice]
-        mapped = _across_block_iou_delayed(face, axis, iou_threshold)
-        all_mappings.append(mapped)
-
-    i, j = da.concatenate(all_mappings, axis=1)
-    i, j = i.astype(labels.dtype), j.astype(labels.dtype)
-    result = _to_csr_matrix(i, j, (nlabels + da.ones(1)).astype(nlabels.dtype)[0])
-    return result
+    for face_slice, axis in get_slices_and_axes(labels.chunks, labels.shape, depth):
+        all_mappings.append(_across_block_iou_delayed(labels[face_slice], axis, iou_threshold))
+    return da.concatenate(all_mappings, axis=1)

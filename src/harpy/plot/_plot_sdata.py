@@ -13,6 +13,7 @@ from spatialdata import SpatialData, bounding_box_query
 from spatialdata.models import TableModel
 from spatialdata.transformations import get_transformation
 
+from harpy._spatial_bounds import SpatialBounds, _xy_crd_tuple
 from harpy.plot._utils import _get_distinct_colors
 from harpy.utils._keys import _GENES_KEY
 from harpy.utils.utils import _affine_transform, _make_list
@@ -34,7 +35,7 @@ def plot_sdata(
     labels_name: str | None = None,
     table_name: str | None = None,
     color: str | None = None,
-    crd: tuple[int, int, int, int] | None = None,
+    crd: SpatialBounds | tuple[float, float, float, float] | None = None,
     to_coordinate_system: str = "global",
     render_images_kwargs: Mapping[str, Any] = MappingProxyType({}),
     render_labels_kwargs: Mapping[str, Any] = MappingProxyType({}),
@@ -63,7 +64,9 @@ def plot_sdata(
         A ValueError is raised when `color` is specified and `table_name` is `None`.
         Set to `None` if you do not want to color the labels, and only want to visualise the labels in `labels_name`.
     crd
-        The coordinates for the region of interest in the format `(xmin, xmax, ymin, ymax)`, in the coordinate system `to_coordinate_system`.
+        The region of interest, in the coordinate system `to_coordinate_system`, as :class:`harpy.SpatialBounds`,
+        for example `hp.SpatialBounds(x=(xmin, xmax), y=(ymin, ymax))`. A tuple `(xmin, xmax, ymin, ymax)` is also
+        accepted. z bounds are not supported.
     to_coordinate_system
         Coordinate system to plot.
     render_images_kwargs
@@ -89,6 +92,8 @@ def plot_sdata(
         If `color` is not None and `table_name` is None.
     ValueError
         If `coordinate_systems`in `show_kwargs`. Please pass coordinate system to plot via `to_coordinate_system`.
+    ValueError
+        If `crd` has z bounds, invalid bounds, or does not overlap `image_name` or `labels_name`.
 
 
     Examples
@@ -202,6 +207,7 @@ def plot_sdata(
     # we remove points from sdata, because a potential bounding box query on points is slow
     sdata_to_plot = sdata.subset(element_names=[*sdata.images] + [*sdata.labels] + [*sdata.tables])
     queried = False
+    crd = _xy_crd_tuple(crd, function="harpy.pl.plot_sdata")
     if crd is not None:
         queried = True
         sdata_to_plot = bounding_box_query(
@@ -292,7 +298,7 @@ def plot_sdata_genes(
     frac: float | None = None,
     size: int | float = 5,  # size of the points
     alpha: float = 1.0,  # alpha of the points (transparency)
-    crd: tuple[int, int, int, int] | None = None,
+    crd: SpatialBounds | tuple[float, float, float, float] | None = None,
     to_coordinate_system: str = "global",
     render_images_kwargs: Mapping[str, Any] = MappingProxyType({}),
     show_kwargs: Mapping[str, Any] = MappingProxyType({}),
@@ -337,9 +343,11 @@ def plot_sdata_genes(
     alpha
         Transparency of the points.
     crd
-        The coordinates for the region of interest in the format
-        ``(xmin, xmax, ymin, ymax)``, in the coordinate system
-        ``to_coordinate_system``.
+        The region of interest, in the coordinate system
+        ``to_coordinate_system``, as :class:`harpy.SpatialBounds`, for example
+        ``hp.SpatialBounds(x=(xmin, xmax), y=(ymin, ymax))``. A tuple
+        ``(xmin, xmax, ymin, ymax)`` is also accepted. z bounds are not
+        supported.
     to_coordinate_system
         Coordinate system to plot.
     render_images_kwargs
@@ -489,6 +497,7 @@ def plot_sdata_genes(
         df.attrs.update(df_attrs)
         df.attrs.update(points_attrs)
 
+    crd = _xy_crd_tuple(crd, function="harpy.pl.plot_sdata_genes")
     if crd is not None:
         # query the points
         # we do not use bounding_box_query of spatialdata, because querying of points is slow in spatialdata

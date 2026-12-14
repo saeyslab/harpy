@@ -57,7 +57,6 @@ dependencies = [
     "ome_zarr>=0.14.0",
     "pyrootutils",
     "universal_pathlib",
-    "crick",
     "lazy-loader>=0.4",
     "spatialdata_io>=0.7.0",
     "spatialdata-plot",
@@ -144,13 +143,10 @@ docs = [
     "sphinx-copybutton",
     "sphinxcontrib-mermaid",
 ]
-benchmark =[
-    "asv",
-]
 dev = [
     "pre-commit",
     "twine>=4.0.2",
-    "harpy-analysis[extra,test,docs,benchmark]",
+    "harpy-analysis[extra,test,docs]",
 ]
 
 [project.urls]

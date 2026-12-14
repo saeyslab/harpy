@@ -126,15 +126,14 @@ Operations on image and labels elements.
     im.tiling_correction
     im.enhance_contrast
     im.normalize
+    im.percentile
     im.min_max_filtering
     im.gaussian_filtering
     im.transcript_density
     im.combine
     im.segment
-    im.segment_points
     im.cellpose_callable
     im.instanseg_callable
-    im.baysor_callable
     im.add_grid_labels
     im.expand_labels
     im.align_labels

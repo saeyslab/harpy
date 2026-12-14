@@ -4,16 +4,17 @@ import dask.array as da
 import numpy as np
 import xarray as xr
 from dask.array import Array
-from loguru import logger as log
-from spatialdata import SpatialData
+from spatialdata import SpatialData, bounding_box_query, get_extent
 from spatialdata.models._utils import MappingToCoordinateSystem_t
 from spatialdata.models.models import ScaleFactors_t
 from spatialdata.transformations import get_transformation
 from spatialdata.transformations.transformations import Affine, Identity, Sequence, Translation
 from xarray import DataArray, DataTree
 
+from harpy._spatial_bounds import SpatialBounds, _normalize_xy_spatial_bounds
 from harpy.image._manager import ImageElementManager, LabelsElementManager
 from harpy.transformations._transformations import _get_translation_values
+from harpy.utils.utils import _make_list
 
 
 def _substract_translation_crd(
@@ -21,9 +22,9 @@ def _substract_translation_crd(
     crd=tuple[int, int, int, int],
     to_coordinate_system: str = "global",
 ) -> tuple[int, int, int, int] | None:
+    """Return `crd` as pixel indices of `spatial_image`, clipped to the image, or None if it does not overlap it."""
     tx, ty = _get_translation(spatial_image, to_coordinate_system=to_coordinate_system)
 
-    _crd = crd
     crd = [
         int(max(0, crd[0] - tx)),
         max(0, int(min(spatial_image.sizes["x"], crd[1] - tx))),
@@ -32,14 +33,61 @@ def _substract_translation_crd(
     ]
 
     if crd[1] - crd[0] <= 0 or crd[3] - crd[2] <= 0:
-        log.warning(
-            f"Crop param {_crd} after correction for possible translation on "
-            f"DataArray object '{spatial_image.name}' is "
-            f"'{crd}. Falling back to setting crd to 'None'."
-        )
         crd = None
 
     return crd
+
+
+def _crop_to_crd(
+    spatial_image: DataArray,
+    crd: SpatialBounds | tuple[float, float, float, float],
+    to_coordinate_system: str,
+    element_name: str,
+    function: str,
+    element_type: str = "image",
+) -> DataArray:
+    """Return the part of `spatial_image` inside the x and y bounds of `crd`, in `to_coordinate_system`.
+
+    `crd` is a `SpatialBounds`, or a tuple `(x_min, x_max, y_min, y_max)`. Raises a `ValueError` if it has z bounds,
+    which the crop does not cover, or if it does not overlap the element, rather than falling back to the whole
+    element, which can take far longer to process than the requested region. `element_type`, such as "image" or
+    "labels", names the kind of element in that error.
+    """
+    bounds = _normalize_xy_spatial_bounds(crd, function=function)
+    cropped = bounding_box_query(
+        spatial_image,
+        axes=["x", "y"],
+        min_coordinate=[bounds.x[0], bounds.y[0]],
+        max_coordinate=[bounds.x[1], bounds.y[1]],
+        target_coordinate_system=to_coordinate_system,
+    )
+    if cropped is None:
+        _raise_crd_outside_element(
+            bounds,
+            spatial_image,
+            to_coordinate_system=to_coordinate_system,
+            element_name=element_name,
+            element_type=element_type,
+        )
+    return cropped
+
+
+def _raise_crd_outside_element(
+    bounds: SpatialBounds,
+    element: DataArray | DataTree,
+    to_coordinate_system: str,
+    element_name: str,
+    element_type: str = "image",
+) -> None:
+    """Raise a `ValueError` that `bounds` does not overlap `element`, naming the extent of the element."""
+    extent = get_extent(element, coordinate_system=to_coordinate_system)
+    (x_min, x_max), (y_min, y_max) = extent["x"], extent["y"]
+    raise ValueError(
+        f"crd x {bounds.x[0]:g}..{bounds.x[1]:g}, y {bounds.y[0]:g}..{bounds.y[1]:g} in coordinate system "
+        f"'{to_coordinate_system}' does not overlap {element_type} element '{element_name}', which spans "
+        f"x {x_min:g}..{x_max:g} and y {y_min:g}..{y_max:g} there. Pass a crd that overlaps that region, or "
+        f"crd=None for the whole {element_type} element."
+    )
 
 
 def _get_boundary(spatial_image: DataArray, to_coordinate_system: str = "global") -> tuple[int, int, int, int]:
@@ -179,6 +227,65 @@ def get_dataarray(sdata: SpatialData, element_name: str, scale: str | None = Non
         name = si[scale_key].__iter__().__next__()
         return si[scale_key][name]
     raise ValueError(f"Not implemented for element '{element_name}' of type {type(si)}.")
+
+
+def _resolve_channels(
+    image: DataArray,
+    channels: int | str | list[int] | list[str] | None,
+    *,
+    element_name: str | None = None,
+) -> tuple[list[str], list[int]]:
+    """Return the names and indices of the selected channels of an image, in the order given, without duplicates.
+
+    Channels are selected by name or by index; ``None`` selects all channels. ``element_name`` names the image
+    element in the errors; by default, the name of ``image``, which for a multiscale element is the name of its
+    pyramid level.
+    """
+    element_name = image.name if element_name is None else element_name
+    available_channels = list(image.c.data)
+    if channels is None:
+        indices = list(range(len(available_channels)))
+    else:
+        requested = _make_list(channels)
+        indices = []
+        seen: set[int] = set()
+        string_to_index = {str(name): index for index, name in enumerate(available_channels)}
+        for channel in requested:
+            if isinstance(channel, (int, np.integer)) and not isinstance(channel, bool):
+                if channel < 0 or channel >= len(available_channels):
+                    raise ValueError(
+                        f"Channel index '{channel}' is out of range for image element '{element_name}'. "
+                        f"Available indices are 0 through {len(available_channels) - 1}."
+                    )
+                index = int(channel)
+            else:
+                channel_key = str(channel)
+                if channel_key not in string_to_index:
+                    raise ValueError(
+                        f"Channel '{channel}' was not found in image element '{element_name}'. "
+                        f"Available channels are {[str(name) for name in available_channels]}."
+                    )
+                index = string_to_index[channel_key]
+
+            if index in seen:
+                continue
+            seen.add(index)
+            indices.append(index)
+
+    if not indices:
+        raise ValueError(
+            f"No channel of image element '{element_name}' is selected. Select at least one, by name or index, "
+            f"from {[str(name) for name in available_channels]}."
+        )
+
+    channel_names = [_format_channel_name(available_channels[index], index=index) for index in indices]
+    return channel_names, indices
+
+
+def _format_channel_name(channel_name: object, index: int) -> str:
+    if channel_name is None:
+        return f"channel_{index}"
+    return str(channel_name)
 
 
 def _get_spatial_element(sdata: SpatialData, element_name: str) -> DataArray:

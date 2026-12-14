@@ -136,12 +136,16 @@ def _read_both(path, **options):
     return table.X, component
 
 
-def _dense_store(tmp_path, values, chunks):
-    """Store a table whose dense X uses the given on-disk chunks."""
+def _dense_store(tmp_path, values, chunks, shards=None):
+    """Store a table whose dense X uses the given on-disk chunks and shards.
+
+    The shards are passed explicitly, so that the layout does not depend on
+    AnnData's automatic sharding.
+    """
     path = tmp_path / "sdata.zarr"
     root = zarr.open_group(str(path), mode="w")
     write_elem(root.require_group("tables"), "counts", AnnData(X=values))
-    write_elem(root["tables/counts"], "X", values, dataset_kwargs={"chunks": chunks})
+    write_elem(root["tables/counts"], "X", values, dataset_kwargs={"chunks": chunks, "shards": shards})
     return path
 
 
@@ -222,22 +226,30 @@ def test_sparse_chunks_reach_mapping_entries_and_raw(make_table_io_store, monkey
 
 
 @pytest.mark.parametrize(
-    "stored_chunks, target_rows, expected_rows",
+    "stored_chunks, stored_shards, target_rows, expected_rows",
     [
         # Column-split stored chunks are combined into row bands: the largest
         # multiple of the stored seven rows that does not exceed 30 rows.
-        ((7, 3), 30, 28),
+        ((7, 3), None, 30, 28),
+        # With shards of 21 rows, a target that holds a shard is rounded down to
+        # whole shards instead.
+        ((7, 3), (21, 9), 30, 21),
+        # A target below one shard is still rounded down to whole stored chunks.
+        ((7, 3), (21, 9), 14, 14),
+        # A shard longer than the array: a target that holds the whole array gives
+        # one block, even though it holds no whole shard.
+        ((7, 3), (105, 9), 100, 100),
         # Row-only stored chunks at the target are kept as they are.
-        ((30, 10), 30, 30),
+        ((30, 10), None, 30, 30),
         # A stored chunk larger than the target becomes one block, not split.
-        ((50, 10), 10, 50),
+        ((50, 10), None, 10, 50),
     ],
 )
-def test_auto_dense_chunks_read_row_bands_aligned_with_stored_chunks(
-    tmp_path, monkeypatch, stored_chunks, target_rows, expected_rows
+def test_auto_dense_chunks_read_row_bands_aligned_with_stored_layout(
+    tmp_path, monkeypatch, stored_chunks, stored_shards, target_rows, expected_rows
 ):
     values = np.arange(1000, dtype=np.float64).reshape(100, 10)
-    path = _dense_store(tmp_path, values, stored_chunks)
+    path = _dense_store(tmp_path, values, stored_chunks, stored_shards)
     bytes_per_row = values.dtype.itemsize * values.shape[1]
     with dask.config.set({"array.chunk-size": target_rows * bytes_per_row}), _guard_reads(monkeypatch):
         lazy_values = _read_both(path)
@@ -248,11 +260,18 @@ def test_auto_dense_chunks_read_row_bands_aligned_with_stored_chunks(
         _assert_value(value, values)
 
 
-@pytest.mark.parametrize("dense_chunks, expected_rows", [(20, 14), (np.int64(14), 14), (3, 7), (1000, 100)])
-def test_integer_dense_chunks_round_down_to_stored_row_chunks(tmp_path, monkeypatch, dense_chunks, expected_rows):
-    """An integer is rounded down to whole stored chunks, at least one, and clamped to the array."""
+@pytest.mark.parametrize("stored_shards", [None, (21, 9)])
+@pytest.mark.parametrize("dense_chunks, expected_rows", [(20, 14), (np.int64(14), 14), (3, 7), (30, 28), (1000, 100)])
+def test_integer_dense_chunks_round_down_to_stored_row_chunks(
+    tmp_path, monkeypatch, stored_shards, dense_chunks, expected_rows
+):
+    """An integer is rounded down to whole stored chunks, at least one, and clamped to the array.
+
+    Shards do not change this: 30 rows give 28, four chunks of seven rows, not
+    one shard of 21 rows.
+    """
     values = np.arange(1000, dtype=np.float64).reshape(100, 10)
-    path = _dense_store(tmp_path, values, (7, 3))
+    path = _dense_store(tmp_path, values, (7, 3), stored_shards)
     with _guard_reads(monkeypatch):
         lazy_values = _read_both(path, dense_chunks=dense_chunks)
     for value in lazy_values:
@@ -260,11 +279,15 @@ def test_integer_dense_chunks_round_down_to_stored_row_chunks(tmp_path, monkeypa
         _assert_value(value, values)
 
 
-def test_dense_chunks_default_to_whole_rows_and_storage_keeps_disk_chunks(make_table_io_store, monkeypatch):
+@pytest.mark.parametrize("shards, stored_blocks", [(None, ((1, 1), (2, 1))), ((2, 2), ((2,), (2, 1)))])
+def test_dense_chunks_default_to_whole_rows_and_storage_keeps_disk_layout(
+    make_table_io_store, monkeypatch, shards, stored_blocks
+):
+    """By default dense blocks are whole rows; ``"storage"`` gives one block per shard, or per chunk."""
     path = make_table_io_store(matrix_kind="dense")
     matrix = np.arange(6).reshape(2, 3)
     group = zarr.open_group(str(path), mode="r+")["tables/counts"]
-    write_elem(group, "X", matrix, dataset_kwargs={"chunks": (1, 2)})
+    write_elem(group, "X", matrix, dataset_kwargs={"chunks": (1, 2), "shards": shards})
     with _guard_reads(monkeypatch):
         default_values = _read_both(path, sparse_chunks=1)
         stored_values = _read_both(path, dense_chunks="storage")
@@ -272,9 +295,10 @@ def test_dense_chunks_default_to_whole_rows_and_storage_keeps_disk_chunks(make_t
         assert value.chunks == ((2,), (3,))
         _assert_value(value, matrix)
     for value in stored_values:
-        assert value.chunks == ((1, 1), (2, 1))
+        assert value.chunks == stored_blocks
         _assert_value(value, matrix)
     assert group["X"].chunks == (1, 2)
+    assert group["X"].shards == shards
 
 
 @pytest.mark.parametrize("reader", [read_table, read_table_components])
