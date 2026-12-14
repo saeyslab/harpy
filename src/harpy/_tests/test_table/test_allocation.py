@@ -7,12 +7,21 @@ import numpy as np
 import pandas as pd
 import pytest
 import zarr
+from anndata import AnnData
 from anndata.abc import CSRDataset
 from scipy import sparse
 from spatialdata import SpatialData, read_zarr
 from spatialdata._io.format import SpatialDataContainerFormatV01
 from spatialdata.models import Labels2DModel, Labels3DModel, PointsModel, TableModel
-from spatialdata.transformations import Affine, Identity, Scale, Sequence, Translation, set_transformation
+from spatialdata.transformations import (
+    Affine,
+    Identity,
+    Scale,
+    Sequence,
+    Translation,
+    get_transformation,
+    set_transformation,
+)
 
 import harpy as hp
 import harpy._storage._anndata as anndata_storage
@@ -976,8 +985,10 @@ def test_assign_points_to_labels_routes_once_across_irregular_chunks():
             pd.DataFrame(
                 {
                     "point_id": np.arange(10),
-                    "x": [0, 3, 5, 7, -1, 1, 0.5, 1.5, 4, 6],
-                    "y": [0, 0, 2, 0, 0, 1, 0.5, 1.5, 4, 4],
+                    # Pixel j covers [j, j + 1): (0.5, 0.5) lies in pixel (0, 0), and (2.5, 2.5) in pixel (2, 2),
+                    # in the second chunk along y.
+                    "x": [0, 3, 5, 7, -1, 1, 0.5, 2.5, 4, 6],
+                    "y": [0, 0, 2, 0, 0, 1, 0.5, 2.5, 4, 4],
                     "feature": pd.Series(["A", "B", "C", "A", "B", "C", "A", "B", "C", "A"], dtype=categories),
                 }
             ),
@@ -1008,7 +1019,7 @@ def test_assign_points_to_labels_routes_once_across_irregular_chunks():
         [3, 0],
         [5, 2],
         [0.5, 0.5],
-        [1.5, 1.5],
+        [2.5, 2.5],
         [4, 4],
         [6, 4],
     ]
@@ -1051,8 +1062,9 @@ def test_classify_points_by_label_block_uses_half_open_irregular_grid():
         [15, 24],
         [16, 21],
     ]
-    assert result[["labels_x", "labels_y"]].to_numpy().tolist() == [[0, 0], [2, 2], [3, 0], [5, 4], [6, 1]]
-    assert result["block_id"].to_list() == [0, 3, 1, 5, 2]
+    # Point 1 lies at (x=2.5, y=1.5) in labels coordinates, in pixel (y=1, x=2): pixel j covers [j, j + 1).
+    assert result[["labels_x", "labels_y"]].to_numpy().tolist() == [[0, 0], [2, 1], [3, 0], [5, 4], [6, 1]]
+    assert result["block_id"].to_list() == [0, 0, 1, 5, 2]
     assert result["block_id"].dtype == np.dtype(np.int64)
     assert result["feature"].dtype == feature_dtype
 
@@ -1843,13 +1855,20 @@ def _to_memory(matrix):
 def test_bin_counts(
     sdata_bin,
 ):
+    """The counts of the 2 µm bins are summed per square of the labels that contains them.
+
+    The expected table is computed directly: each bin goes to the label of the pixel that
+    contains its position, pixel j covering [j, j + 1) as in spatialdata (#301). The dataset's
+    stored reference table was made by the former lookup, which rounded positions to the
+    nearest pixel centre, so it is not used.
+    """
     table_name_bins = "square_002um"
     labels_name = "square_labels_32"  # custom grid to bin the counts of table_name_bins, can be any segmentation mask.
-    table_name = "table_custom_bin_32"
-    output_table_name = f"{table_name}_reproduce"
+    output_table_name = "table_custom_bin_32_reproduce"
+    bins = sdata_bin.tables[table_name_bins]
 
     # check that barcodes are unique in table_name_bins of sdata_bin
-    assert sdata_bin.tables[table_name_bins].obs.index.is_unique
+    assert bins.obs.index.is_unique
 
     sdata_bin = bin_counts(
         sdata_bin,
@@ -1863,22 +1882,66 @@ def test_bin_counts(
         append=False,
     )
 
-    assert np.array_equal(
-        sdata_bin[table_name].obs[_INSTANCE_KEY].values, sdata_bin[output_table_name].obs[_INSTANCE_KEY].values
+    # Each bin's position, from the table's coordinate system into the labels' pixels.
+    labels = sdata_bin.labels[labels_name]
+    to_labels = np.linalg.inv(
+        get_transformation(labels, to_coordinate_system="global").to_affine_matrix(
+            input_axes=("x", "y"), output_axes=("x", "y")
+        )
+    )
+    xy = bins.obsm[_SPATIAL] @ to_labels[:2, :2].T + to_labels[:2, 2]
+    x, y = np.floor(xy).astype(np.int64).T
+    values = labels.data.compute()
+    inside = (0 <= x) & (x < values.shape[1]) & (0 <= y) & (y < values.shape[0])
+    label_of_bin = np.zeros(len(bins), dtype=values.dtype)
+    label_of_bin[inside] = values[y[inside], x[inside]]
+    assigned = label_of_bin > 0
+    expected_ids, rows = np.unique(label_of_bin[assigned], return_inverse=True)
+    membership = sparse.csr_matrix(
+        (np.ones(len(rows)), (rows, np.flatnonzero(assigned))), shape=(len(expected_ids), len(bins))
     )
 
-    assert np.array_equal(sdata_bin[table_name].var_names, sdata_bin[output_table_name].var_names)
+    output = sdata_bin.tables[output_table_name]
+    assert np.array_equal(output.obs[_INSTANCE_KEY].to_numpy(), expected_ids)
+    assert np.array_equal(output.var_names, bins.var_names)
+    assert (sparse.csr_matrix(_to_memory(output.X)) != membership @ _to_memory(bins.X)).nnz == 0
+    # The center of a square's row is the mean position of its bins.
+    expected_centers = (membership @ bins.obsm[_SPATIAL]) / np.asarray(membership.sum(axis=1))
+    assert np.allclose(output.obsm[_SPATIAL], expected_centers)
 
-    matrix1 = sdata_bin[table_name].X
-    matrix2 = sdata_bin[output_table_name].X
 
-    assert (matrix1 != matrix2).nnz == 0
+def test_bin_counts_assigns_points_to_the_pixel_that_contains_them():
+    """Points near the borders of squares are counted in the square that contains them (#301).
 
-    # Assignment now keeps the original subpixel spot coordinates. The fixture's
-    # reference table averaged rounded lookup pixels, so centers can differ by
-    # less than half a pixel while counts and bin identities remain identical.
-    assert np.allclose(
-        sdata_bin[table_name].obsm[_SPATIAL],
-        sdata_bin[output_table_name].obsm[_SPATIAL],
-        atol=0.5,
+    The squares of hp.im.add_grid_labels are 10 × 10 px: in the first row, square 1 covers x in
+    [0, 10) and square 2 covers [10, 20). Each point carries one count of its own feature, so the
+    table shows where each point went. A lookup that rounds to the nearest pixel centre would put
+    x = 9.6 in square 2 and x = 19.6 in square 3.
+    """
+    xy = np.array([[9.4, 5.0], [9.6, 5.0], [10.4, 5.0], [19.6, 5.0]])
+    names = [f"x={x}" for x, _ in xy]
+    adata = AnnData(
+        X=sparse.csr_matrix(np.eye(4, dtype=np.float32)),
+        obs=pd.DataFrame(index=names),
+        var=pd.DataFrame(index=names),
     )
+    adata.obsm[_SPATIAL] = xy
+    sdata = SpatialData(tables={"spots": TableModel.parse(adata)})
+    # 400 squares, so that the labels are not uint8, which bin_counts rejects for an unrelated reason.
+    sdata = hp.im.add_grid_labels(
+        sdata,
+        shape=(200, 200),
+        size=10,
+        grid_type="square",
+        output_shapes_name="grid_shapes",
+        output_labels_name="grid_labels",
+    )
+
+    sdata = bin_counts(sdata, table_name="spots", labels_name="grid_labels", output_table_name="binned")
+
+    binned = sdata.tables["binned"]
+    counts = pd.DataFrame(
+        _to_memory(binned.X).toarray(), index=binned.obs[_INSTANCE_KEY].to_numpy(), columns=binned.var_names
+    )
+    square_of_point = counts.idxmax(axis=0)
+    assert square_of_point[names].to_list() == [1, 1, 2, 2]
