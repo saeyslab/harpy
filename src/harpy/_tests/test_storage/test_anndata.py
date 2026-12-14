@@ -280,6 +280,35 @@ def test_chosen_dense_stored_shards_hold_whole_chunks_and_are_valid_for_zarr(sha
     zarr.create_array(store={}, shape=shape, chunks=chunks, shards=shards, dtype=np.float32)
 
 
+@pytest.mark.parametrize(
+    "chunk_bytes, shard_bytes, expected_chunks, expected_shards",
+    [
+        # Harpy's sizes, 4 MiB and 128 MiB: 32 chunks of 524,288 entries, at most 128 MiB per array.
+        (None, None, (524_288,), (16_777_216,)),
+        # Chunk bytes that are not a whole number of entries: 4 chunks of 12, not 400 // 8 = 50 entries.
+        (100, 400, (12,), (48,)),
+        # A shard target below one chunk: one chunk per shard.
+        (512, 256, (64,), (64,)),
+    ],
+)
+def test_chosen_sparse_stored_shards_hold_a_fixed_number_of_whole_chunks(
+    monkeypatch, chunk_bytes, shard_bytes, expected_chunks, expected_shards
+):
+    """Sparse shards hold as many whole stored chunks as fit in ``_STORED_SHARD_BYTES``, at least one.
+
+    The length depends on nothing about the matrix, so it is checked without one.
+    """
+    if chunk_bytes is not None:
+        monkeypatch.setattr(anndata_storage, "_STORED_CHUNK_BYTES", chunk_bytes)
+        monkeypatch.setattr(anndata_storage, "_STORED_SHARD_BYTES", shard_bytes)
+    chunks = anndata_storage._choose_sparse_stored_chunks()
+    shards = anndata_storage._choose_sparse_stored_shards()
+    assert (chunks, shards) == (expected_chunks, expected_shards)
+    # Zarr accepts the layout whatever the array's length, also shorter than one chunk.
+    for length in (0, 5, 3 * expected_shards[0] + 1):
+        zarr.create_array(store={}, shape=(length,), chunks=chunks, shards=shards, dtype=np.int64)
+
+
 def test_dask_default_chunk_size_equals_the_stored_shard_size():
     """Default ``"auto"`` blocks are exactly one shard only while Dask's default equals ``_STORED_SHARD_BYTES``.
 

@@ -939,6 +939,30 @@ def _choose_sparse_stored_chunks() -> tuple[int]:
     return (max(_STORED_CHUNK_BYTES // 8, 1),)
 
 
+def _choose_sparse_stored_shards() -> tuple[int]:
+    """Choose the shard shape for the arrays of a sparse matrix about to be written.
+
+    The ``data``, ``indices`` and ``indptr`` arrays share one shard length, as
+    they share one chunk length: as many whole stored chunks as
+    ``_STORED_SHARD_BYTES`` holds chunks of ``_STORED_CHUNK_BYTES``, and at
+    least one. With Harpy's sizes, 4 MiB chunks and 128 MiB shards, that is 32
+    chunks of 524,288 entries: 16,777,216 entries, at most 128 MiB per array
+    for types up to 8 bytes.
+
+    Zarr requires a shard to be a whole number of chunks, so the length is
+    counted in whole chunks. With Harpy's sizes, that equals
+    ``_STORED_SHARD_BYTES // 8``; counting chunks also holds for chunk sizes
+    that are not a whole number of 8-byte entries, as some tests set them.
+
+    Like the chunk length, the shard length depends on nothing about the
+    matrix and is not capped at its size, so that matrices in memory and from
+    Dask get the same layout. A small matrix gets one mostly empty shard per
+    array, whose index costs a few hundred bytes.
+    """
+    (chunk_length,) = _choose_sparse_stored_chunks()
+    return (chunk_length * max(_STORED_SHARD_BYTES // _STORED_CHUNK_BYTES, 1),)
+
+
 def _rechunk_to_write_blocks(value: da.Array, *, unit_rows: int) -> da.Array:
     """Rechunk a dense Dask array into write blocks, so that each write unit is written once.
 
