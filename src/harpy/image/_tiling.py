@@ -7,9 +7,11 @@ from spatialdata import SpatialData
 from spatialdata.models.models import ScaleFactors_t
 from spatialdata.transformations import Translation, get_transformation
 
+from harpy._spatial_bounds import SpatialBounds, _normalize_xy_spatial_bounds
 from harpy.image._image import (
     _get_spatial_element,
     _get_translation,
+    _raise_crd_outside_element,
     _substract_translation_crd,
     add_image,
 )
@@ -37,7 +39,7 @@ def tiling_correction(
     sdata: SpatialData,
     image_name: str | None = None,
     tile_size: int = 2144,
-    crd: tuple[int, int, int, int] | None = None,
+    crd: SpatialBounds | tuple[float, float, float, float] | None = None,
     to_coordinate_system: str = "global",
     scale_factors: ScaleFactors_t | None = None,
     output_image_name: str = "tiling_correction",
@@ -57,7 +59,9 @@ def tiling_correction(
     tile_size
         The size of the tiles in the image.
     crd
-        Coordinates defining the region of the image to correct. It defines the bounds (x_min, x_max, y_min, y_max).
+        The region of the image to correct, in `to_coordinate_system`, as :class:`harpy.SpatialBounds`, for
+        example `hp.SpatialBounds(x=(x_min, x_max), y=(y_min, y_max))`. A tuple (x_min, x_max, y_min, y_max) is
+        also accepted. The region is clipped to the image and rounded down to whole pixels.
     to_coordinate_system
         The coordinate system to which the `crd` is specified. Ignored if `crd` is None.
         If a `crd` is specified, only the coordinate system defined here will be kept in `output_image_name`.
@@ -78,6 +82,8 @@ def tiling_correction(
         If the image element does not contain exactly 2 spatial dimensions.
     ValueError
         If the dimensions of the image element are not multiples of the given tile size.
+    ValueError
+        If `crd` has z bounds, invalid bounds, or does not overlap `image_name`.
 
     Notes
     -----
@@ -110,7 +116,12 @@ def tiling_correction(
     # need to substract possible translation, because we use crd to crop imagecontainer, which does not take
     # translation into account
     if crd is not None:
-        crd = _substract_translation_crd(spatial_image=se, crd=crd, to_coordinate_system=to_coordinate_system)
+        bounds = _normalize_xy_spatial_bounds(crd, function="harpy.im.tiling_correction")
+        crd = _substract_translation_crd(
+            spatial_image=se, crd=bounds.as_tuple(), to_coordinate_system=to_coordinate_system
+        )
+        if crd is None:
+            _raise_crd_outside_element(bounds, se, to_coordinate_system=to_coordinate_system, element_name=image_name)
         tx, ty = _get_translation(se, to_coordinate_system=to_coordinate_system)
 
     result_list = []

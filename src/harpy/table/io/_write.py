@@ -80,18 +80,21 @@ def write_table(
     in chunks during writing, without preliminary whole-matrix computation or
     densification. Serialization finishes in staging before existing data is moved.
 
-    Matrices are stored in a layout suited to lazy reading. Matrices are the
-    values of ``X``, of each entry in ``layers``, ``obsm``, ``varm``, ``obsp`` and
-    ``varp``, and of ``raw.X`` and each entry in ``raw.varm``. They can be dense
-    (NumPy arrays, or Dask arrays with NumPy blocks) or sparse (SciPy CSR or CSC
-    matrices, or Dask arrays with such blocks). Dense matrices are stored in
-    chunks of whole rows of about 4 MiB, and sparse matrices in chunks of at most
-    4 MiB, whatever chunks or blocks they arrive in and whatever Dask's
-    ``array.chunk-size``. Everything else is stored as AnnData stores it by
-    default: ``obs`` and ``var``, dataframes in ``obsm``, everything in ``uns``,
-    and arrays of strings. Dense matrices are stored without shards; everything
-    else follows AnnData's ``auto_shard_zarr_v3`` setting, on by default since
-    AnnData 0.13.
+    Matrices are stored in a layout suited to lazy reading, whatever chunks or
+    blocks they arrive in and whatever Dask's ``array.chunk-size``. Matrices
+    are the values of ``X``, of each entry in ``layers``, ``obsm``, ``varm``,
+    ``obsp`` and ``varp``, and of ``raw.X`` and each entry in ``raw.varm``:
+
+    - dense matrices (NumPy arrays, or Dask arrays with NumPy blocks): chunks
+      of whole rows of about 4 MiB, grouped into shards of about 128 MiB;
+    - sparse matrices (SciPy CSR or CSC matrices, or Dask arrays with such
+      blocks): chunks of at most 4 MiB, grouped into shards of at most 128 MiB
+      per array.
+
+    Everything else is stored as AnnData stores it by default: ``obs`` and
+    ``var``, dataframes in ``obsm``, everything in ``uns``, and arrays of
+    strings. Shards exist only in Zarr v3 stores while AnnData's
+    ``auto_shard_zarr_v3`` setting is on, its default since AnnData 0.13.
 
     Validation checks table structure and SpatialData annotation, not scientific
     metadata.

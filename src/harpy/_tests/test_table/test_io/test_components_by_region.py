@@ -19,14 +19,16 @@ from harpy._storage._anndata import _read_backed_element
 from harpy._tests.test_table.test_io.test_write import _store_bytes
 from harpy.table.io import add_table_components_by_region, delete_table_components, read_table
 
-# Settings for a 12 × 5 matrix, with the blocks they give it. Dense matrices in
-# storage have stored chunks of (3, 2): an integer rounds down to whole stored
-# chunks of 3 rows, and "storage" keeps them.
+# Settings for a 12 × 5 matrix, with the stored shards of a dense matrix and the
+# blocks they give it. Dense matrices in storage have stored chunks of (3, 2):
+# an integer rounds down to whole stored chunks of 3 rows, and "storage" gives
+# one block per shard, or per chunk without shards.
 _STORAGE_BACKED_SETTINGS = [
-    ("dense", {"dense_chunks": 4}, ((3, 3, 3, 3), (5,))),
-    ("dense", {"dense_chunks": "storage"}, ((3, 3, 3, 3), (2, 2, 1))),
-    ("csr", {"sparse_chunks": 5}, ((5, 5, 2), (5,))),
-    ("csc", {"sparse_chunks": 2}, ((12,), (2, 2, 1))),
+    ("dense", {"dense_chunks": 4}, None, ((3, 3, 3, 3), (5,))),
+    ("dense", {"dense_chunks": "storage"}, None, ((3, 3, 3, 3), (2, 2, 1))),
+    ("dense", {"dense_chunks": "storage"}, (6, 4), ((6, 6), (4, 1))),
+    ("csr", {"sparse_chunks": 5}, None, ((5, 5, 2), (5,))),
+    ("csc", {"sparse_chunks": 2}, None, ((12,), (2, 2, 1))),
 ]
 
 
@@ -216,15 +218,15 @@ def test_unbacked_update_keeps_a_memory_mapped_input_lazy(regional_store, tmp_pa
     np.testing.assert_array_equal(_dense(table.obsm["features"]), expected)
 
 
-@pytest.mark.parametrize("matrix_format, settings, expected_chunks", _STORAGE_BACKED_SETTINGS)
+@pytest.mark.parametrize("matrix_format, settings, shards, expected_chunks", _STORAGE_BACKED_SETTINGS)
 def test_unbacked_update_reads_storage_backed_existing_matrices_with_the_settings(
-    regional_store, matrix_format, settings, expected_chunks
+    regional_store, matrix_format, settings, shards, expected_chunks
 ):
     """An attached table read in backed mode holds a zarr.Array or a sparse dataset handle.
 
     The merge splits it as the readers would, and the output keeps those blocks.
     """
-    path, _, identity, old = regional_store(matrix_format)
+    path, _, identity, old = regional_store(matrix_format, shards=shards)
     table = read_table(path, table_name="counts", mode="backed")
     sdata = SpatialData(tables={"counts": table})
     add_table_components_by_region(
@@ -242,14 +244,14 @@ def test_unbacked_update_reads_storage_backed_existing_matrices_with_the_setting
 
 
 @pytest.mark.parametrize("backed", [False, True])
-@pytest.mark.parametrize("matrix_format, settings, expected_chunks", _STORAGE_BACKED_SETTINGS)
+@pytest.mark.parametrize("matrix_format, settings, shards, expected_chunks", _STORAGE_BACKED_SETTINGS)
 def test_full_update_reads_storage_backed_inputs_with_the_settings(
-    regional_store, tmp_path, monkeypatch, backed, matrix_format, settings, expected_chunks
+    regional_store, tmp_path, monkeypatch, backed, matrix_format, settings, shards, expected_chunks
 ):
     """A full update keeps the input's blocks, so a storage-backed input must be split by the settings.
 
     Holds for backed and unbacked SpatialData alike. The input is stored in its
-    own Zarr group, dense in chunks of (3, 2).
+    own Zarr group, dense in chunks of (3, 2), with the given shards.
     """
     path, table, _, _ = regional_store(matrix_format)
     sdata = SpatialData(tables={"counts": table})
@@ -257,7 +259,7 @@ def test_full_update_reads_storage_backed_inputs_with_the_settings(
         sdata.path = path
     values = np.arange(60, dtype=np.float32).reshape(12, 5) * 10
     group = zarr.open_group(str(tmp_path / "input.zarr"), mode="w")
-    dataset_kwargs = {"chunks": (3, 2)} if matrix_format == "dense" else {}
+    dataset_kwargs = {"chunks": (3, 2), "shards": shards} if matrix_format == "dense" else {}
     write_elem(group, "matrix", _matrix(values, matrix_format), dataset_kwargs=dataset_kwargs)
     payload = _read_backed_element(group["matrix"])
     original_regional_matrix = regional_writer._regional_matrix

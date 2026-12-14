@@ -126,14 +126,25 @@ def test_table_modes_survive_attachment(spatial_store, monkeypatch, mode):
 
 
 @pytest.mark.parametrize(
-    "dense_chunks, expected", [("auto", ((2,), (2,))), (1, ((1, 1), (2,))), ("storage", ((1, 1), (1, 1)))]
+    "shards, dense_chunks, expected",
+    [
+        (None, "auto", ((2,), (2,))),
+        (None, 1, ((1, 1), (2,))),
+        # Without shards, "storage" gives one block per stored chunk...
+        (None, "storage", ((1, 1), (1, 1))),
+        # ...and with shards, one block per shard.
+        ((2, 2), "storage", ((2,), (2,))),
+    ],
 )
-def test_dense_chunk_setting_survives_attachment(spatial_store, monkeypatch, dense_chunks, expected):
-    """Lazy dense tables use whole rows by default, an integer row count, or the stored chunks."""
+def test_dense_chunk_setting_survives_attachment(spatial_store, monkeypatch, shards, dense_chunks, expected):
+    """Lazy dense tables use whole rows by default, an integer row count, or the stored shards (or chunks)."""
     values = np.array([[1, 0], [2, 3]], dtype=np.float32)
     # SpatialData consolidates its metadata; edit without it, then consolidate again.
     table_group = zarr.open_group(str(spatial_store), mode="r+", use_consolidated=False)["tables/dense"]
-    write_elem(table_group, "X", values, dataset_kwargs={"chunks": (1, 1)})
+    if shards is not None and table_group.metadata.zarr_format == 2:
+        pytest.skip("Zarr v2 arrays cannot be sharded.")
+    # Explicit shards, so that the stored layout does not depend on AnnData's automatic sharding.
+    write_elem(table_group, "X", values, dataset_kwargs={"chunks": (1, 1), "shards": shards})
     zarr.consolidate_metadata(str(spatial_store))
     with _guard_table_reads(monkeypatch, selected={"dense"}):
         result = read_zarr(spatial_store, table_name="dense", dense_chunks=dense_chunks)

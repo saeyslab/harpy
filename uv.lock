@@ -206,24 +206,56 @@ wheels = [
 
 [[package]]
 name = "anndata"
-version = "0.13.4"
+version = "0.13.5"
 source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "array-api-compat" },
-    { name = "h5py" },
-    { name = "legacy-api-wrap" },
-    { name = "natsort" },
-    { name = "numpy" },
-    { name = "packaging" },
-    { name = "pandas" },
-    { name = "scipy" },
-    { name = "scverse-misc", extra = ["settings"] },
-    { name = "typing-extensions" },
-    { name = "zarr" },
+resolution-markers = [
+    "python_full_version < '3.13' and sys_platform == 'darwin'",
+    "python_full_version < '3.13' and sys_platform != 'darwin'",
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/27/94/ded0e45490ad65d1232d3bc3bc618fb24d33d8e87653baca1553074261be/anndata-0.13.4.tar.gz", hash = "sha256:fadee3955b4b826dd23d9c0aa296147d8624f8222210b6c8abc3c115a111dce4", size = 2376085, upload-time = "2026-09-18T12:58:50.131Z" }
+dependencies = [
+    { name = "array-api-compat", marker = "python_full_version < '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+    { name = "h5py", marker = "python_full_version < '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+    { name = "legacy-api-wrap", marker = "python_full_version < '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+    { name = "natsort", marker = "python_full_version < '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+    { name = "numpy", marker = "python_full_version < '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+    { name = "packaging", marker = "python_full_version < '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+    { name = "pandas", marker = "python_full_version < '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+    { name = "scipy", marker = "python_full_version < '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+    { name = "scverse-misc", version = "0.1.7", source = { registry = "https://pypi.org/simple" }, extra = ["settings"], marker = "python_full_version < '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+    { name = "typing-extensions", marker = "python_full_version < '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+    { name = "zarr", marker = "python_full_version < '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/d4/15/151d18220df107971afe900c6e630fc4daec96b0ee70225061df800cb916/anndata-0.13.5.tar.gz", hash = "sha256:232fffabcfd91a520a405d1b1f7062df957a4c46e23bd039bc8fab4c72afd82b", size = 2390948, upload-time = "2026-12-04T17:08:24.61Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/54/23/f1b1af76bc5a1845d5fcad297e4c460223a7670f1ca15e167d7dcf32aaab/anndata-0.13.4-py3-none-any.whl", hash = "sha256:028c4e4f968a68965d3d0fc465c947890fa8e5aa6d2506104590f46080c7736d", size = 190231, upload-time = "2026-09-18T12:58:48.639Z" },
+    { url = "https://files.pythonhosted.org/packages/b5/c7/4443050d94320014ae9767ce114d029e5767a8282b25c8a8c9be7a3bb015/anndata-0.13.5-py3-none-any.whl", hash = "sha256:80836e9a0e056079e824723d01ad2360e6fc21b01e052b433ee6ee5490d12049", size = 194031, upload-time = "2026-12-04T17:08:23.145Z" },
+]
+
+[[package]]
+name = "anndata"
+version = "0.14.0"
+source = { registry = "https://pypi.org/simple" }
+resolution-markers = [
+    "python_full_version >= '3.14' and sys_platform == 'darwin'",
+    "python_full_version == '3.13.*' and sys_platform == 'darwin'",
+    "python_full_version >= '3.14' and sys_platform != 'darwin'",
+    "python_full_version == '3.13.*' and sys_platform != 'darwin'",
+]
+dependencies = [
+    { name = "array-api-compat", marker = "python_full_version >= '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+    { name = "h5py", marker = "python_full_version >= '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+    { name = "legacy-api-wrap", marker = "python_full_version >= '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+    { name = "natsort", marker = "python_full_version >= '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+    { name = "numpy", marker = "python_full_version >= '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+    { name = "packaging", marker = "python_full_version >= '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+    { name = "pandas", marker = "python_full_version >= '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+    { name = "scipy", marker = "python_full_version >= '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+    { name = "scverse-misc", version = "0.1.10", source = { registry = "https://pypi.org/simple" }, extra = ["settings"], marker = "python_full_version >= '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+    { name = "typing-extensions", marker = "python_full_version >= '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+    { name = "zarr", marker = "python_full_version >= '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/a0/2f/d6cf8a6a369ff32508276a53f3595fb31b96ccce7449d246991b2699eb14/anndata-0.14.0.tar.gz", hash = "sha256:b32b2836a07e2503f1c6ba7af16ca2a55064692607940a6a2f33ea5d760a5086", size = 4075391, upload-time = "2026-12-04T17:18:24.158Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/be/92/23c221cb6083372832ee3608e8865e04a30e2cd364f868f91afb187119fe/anndata-0.14.0-py3-none-any.whl", hash = "sha256:b99fc94c69fcef364b83d8141a48894d270bc9b890e79c2c0953f4729eff4403", size = 220790, upload-time = "2026-12-04T17:18:22.459Z" },
 ]
 
 [[package]]
@@ -249,7 +281,8 @@ name = "annsel"
 version = "0.1.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "anndata" },
+    { name = "anndata", version = "0.13.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+    { name = "anndata", version = "0.14.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
     { name = "more-itertools" },
     { name = "narwhals", extra = ["pandas"] },
     { name = "pooch" },
@@ -387,45 +420,6 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/25/1e/faf0f247f6f881b98fc4d6d07e14085cb89d13665084e6d6ac1dc2c03d0b/asttokens-3.0.2.tar.gz", hash = "sha256:3ecdbd8f2cc195f53ccada3a613538bb5f9ef6f6869129f13e03c30a677b8fe2", size = 63136, upload-time = "2026-07-12T03:31:49.084Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/d4/2b/04b8a15f3a1c77bc79ddf5c73875327f34b4fa75982df2b76e45e402d364/asttokens-3.0.2-py3-none-any.whl", hash = "sha256:9da13157f5b28becde0bd374fc677dcd3c290614264eff096f167c469cd9f933", size = 28702, upload-time = "2026-07-12T03:31:47.542Z" },
-]
-
-[[package]]
-name = "asv"
-version = "0.6.6"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "asv-runner" },
-    { name = "build" },
-    { name = "colorama", marker = "sys_platform == 'win32' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
-    { name = "importlib-metadata" },
-    { name = "json5" },
-    { name = "packaging" },
-    { name = "pympler", marker = "platform_python_implementation != 'PyPy' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
-    { name = "pyyaml", marker = "platform_python_implementation != 'PyPy' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
-    { name = "tabulate" },
-    { name = "virtualenv" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/a4/0d/17a15f8d941c6846d06708d33ae03c4154844fd7c9610f12be6837241b05/asv-0.6.6.tar.gz", hash = "sha256:82e47105db8f56d9b1e54763dd01a1709d2722ad2f727b21521628c3e110bdc6", size = 403111, upload-time = "2026-06-27T03:12:47.749Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/5f/dc/364295d8488b8b325efeb57daf6c121d32749a489cacca7446251525d7e4/asv-0.6.6-cp314-cp314t-macosx_10_15_x86_64.whl", hash = "sha256:7f66ceff065fa02c342a00ccf9832ec34dca3835493173e9cf199851f6686c2b", size = 187438, upload-time = "2026-06-27T03:12:26.272Z" },
-    { url = "https://files.pythonhosted.org/packages/35/65/e8110d7e833a3ff44fbbf00d9267025cf6c31d2d28968897a1dffd149a6c/asv-0.6.6-cp314-cp314t-macosx_11_0_arm64.whl", hash = "sha256:68bdabaf4c4441c460dfe2b9c1722a7f24f0c5cc2f284a751a3fbee75882c87a", size = 187995, upload-time = "2026-06-27T03:12:28.08Z" },
-    { url = "https://files.pythonhosted.org/packages/c9/e8/35a60d4c0dc90b319ed80e61cba49668c1c92a5ab289ca2062b3764ae8e3/asv-0.6.6-cp314-cp314t-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:dfdc4a6295c8539be8c11136d7aaabc6e4293efbc9f635f0263d02205bdd53a2", size = 293614, upload-time = "2026-06-27T03:13:15.432Z" },
-    { url = "https://files.pythonhosted.org/packages/b3/1c/98cc990d856e84cd5f1212e978fcc4d27e48fbc97707a222d295492812d5/asv-0.6.6-cp314-cp314t-musllinux_1_2_x86_64.whl", hash = "sha256:e2d47388069730ded8c0955fdeb8369d810641faa44c3687864ef8941782f2d1", size = 1315341, upload-time = "2026-06-27T03:13:21.731Z" },
-    { url = "https://files.pythonhosted.org/packages/ec/0c/a6e0e9b9b7c84eab45001a1cd0632634405fe7c8c7332f315b727cc87cf3/asv-0.6.6-cp314-cp314t-win_amd64.whl", hash = "sha256:acfaf32d34301bd1b7386d533f4005b5f94b7cf0c0509042ee942f02ff4de3d5", size = 189115, upload-time = "2026-06-27T03:13:41.891Z" },
-    { url = "https://files.pythonhosted.org/packages/59/fc/83cf0d5ae0052d7ebc8c5e08f6ed2c2bd15c5d895b82652ec09cf21fa317/asv-0.6.6-cp36-abi3-macosx_10_9_x86_64.whl", hash = "sha256:061cd2c370b3427ccf4bdab7c9a6f7ca593b7b74f6f463b825809840b73371a2", size = 186451, upload-time = "2026-06-27T03:12:29.55Z" },
-    { url = "https://files.pythonhosted.org/packages/be/34/3ba6fd0fd33de36238a185f6192711f7c169d164e5ad3895bd0baa9414c1/asv-0.6.6-cp36-abi3-macosx_11_0_arm64.whl", hash = "sha256:a4a70ad4a4cd45c7e6d72f1febc56c0b092ccc21fd06132e9806413a336a97d7", size = 187146, upload-time = "2026-06-27T03:12:31.042Z" },
-    { url = "https://files.pythonhosted.org/packages/70/be/b35663e3ffe0ee23b4d1be754816b1d676d9a65418220d675adb7502db06/asv-0.6.6-cp36-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:0272503beb40b21fbdeb9149b290275791fd824a3a297ffa5fb7029ace989636", size = 280305, upload-time = "2026-06-27T03:13:28.48Z" },
-    { url = "https://files.pythonhosted.org/packages/98/c6/1d96bc66440bfe2156020b9655522dfc3839ff4137d72f09a44a131d0a91/asv-0.6.6-cp36-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:93e6480d87965a60573fe9d48645860f9cd4958a7bfb3b080f43ec08a96e62ee", size = 1303571, upload-time = "2026-06-27T03:13:34.675Z" },
-    { url = "https://files.pythonhosted.org/packages/e0/21/7106ffc89c07faad7b56af3d7166cbc6a25c21845695365be1a06ce44b1e/asv-0.6.6-cp36-abi3-win_amd64.whl", hash = "sha256:a18a2bf9441bfe55f34f0f192db178eee6ead219e11752732f4e9230353fa8d4", size = 188189, upload-time = "2026-06-27T03:13:47.955Z" },
-]
-
-[[package]]
-name = "asv-runner"
-version = "0.3.2"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/a9/b9/e8fdea1b9e6479c7f4dee03e20f0f19c954a7017a1a731200c223ffe7fa6/asv_runner-0.3.2.tar.gz", hash = "sha256:1d8c1d988ddec97cfd640786803d8b4bfea27eb47ce6876b514dfb06dd6fde17", size = 48757, upload-time = "2026-10-16T20:06:18.313Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/c7/3e/c0e42f311405c0f361979cf511e38cfa909c917fed781001fbae79f3770f/asv_runner-0.3.2-py3-none-any.whl", hash = "sha256:b4a4360abe63d64cd0ab4a28377b56ff4e2c13b6760bd0c8062feb4a6a5642fb", size = 51972, upload-time = "2026-10-16T20:06:16.961Z" },
 ]
 
 [[package]]
@@ -1033,28 +1027,6 @@ wheels = [
 ]
 
 [[package]]
-name = "crick"
-version = "0.0.8"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/a4/d3/8a60c78612fc2d708b94dac7a2dbef4c0de048d64565336a2c0b53c7a872/crick-0.0.8.tar.gz", hash = "sha256:973b8315fdd72bdeb5fdf4d6b2f444753fc0ebd6380f38f8e1138f8ff8797d99", size = 478217, upload-time = "2024-12-23T16:23:16.096Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/8f/b5/6e976250002b5ef1183de0ec996c0deefd6094d1521fc4cd3ebf733a1c21/crick-0.0.8-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:03ccd477b6bdfa17f1a7b6091b22340d845c0da3fa841f222fcacc3cb536f7b0", size = 685403, upload-time = "2024-12-23T16:22:42.578Z" },
-    { url = "https://files.pythonhosted.org/packages/98/bd/b23d05b47a8d61cd95a99e72bb3cc121ea5c5749a406f45036c413ff7839/crick-0.0.8-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:d3d519d7db779b80a6b34daf30ae3c8d1969c8621c96d8ddf7cc93b8791b0fa2", size = 1809811, upload-time = "2024-12-23T16:22:45.198Z" },
-    { url = "https://files.pythonhosted.org/packages/f8/b7/1bad9997eb286c25a70189c7cc8baf5b03f8e23b59ed755fef520ca0ff4a/crick-0.0.8-cp312-cp312-manylinux_2_5_i686.manylinux1_i686.manylinux_2_17_i686.manylinux2014_i686.whl", hash = "sha256:ac3f5164254dcaeed565a01e9428168634f205e64bc6b36fb215e0118d7adefb", size = 1744173, upload-time = "2024-12-23T16:22:47.897Z" },
-    { url = "https://files.pythonhosted.org/packages/7a/34/0b4c102c8e4cd8c45b60e1b8d2637c6a40d39c5bcd68a010af9a49f638cb/crick-0.0.8-cp312-cp312-musllinux_1_2_i686.whl", hash = "sha256:01bde2f7e4ce536a9608a1223d1706001ef869644d9f51993ef26813df8a757c", size = 1787266, upload-time = "2024-12-23T16:22:49.26Z" },
-    { url = "https://files.pythonhosted.org/packages/41/10/ca0d5cc259fb612b8d31138997967e1d95107edfb147f2e9597ce7093ce6/crick-0.0.8-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:672904bc747d59a7a69682e78859fe56544d307ed79a32c5848905eabb7f85b3", size = 1827607, upload-time = "2024-12-23T16:22:51.896Z" },
-    { url = "https://files.pythonhosted.org/packages/ca/d5/37eaabc8f35ff308e7d16a247d712b4aa8941dd18825a1585025659a6e65/crick-0.0.8-cp312-cp312-win32.whl", hash = "sha256:030983579c9789f4c88cdeccbd3333b1d901987bf3e345f6618bd1fd63e85b3d", size = 649917, upload-time = "2024-12-23T16:22:54.923Z" },
-    { url = "https://files.pythonhosted.org/packages/ed/87/b2b9e74580b5238054b85e2b632ba2c34c28a3a304370803d1a5f698d51b/crick-0.0.8-cp312-cp312-win_amd64.whl", hash = "sha256:4a133c79a63df906c0095fb3239e3abeeb101cb30e4a027a015d24e7f2a3dc6c", size = 679572, upload-time = "2024-12-23T16:22:58.141Z" },
-    { url = "https://files.pythonhosted.org/packages/5d/c4/dac7d58c28ced87eed622edde794022ceef8369c58337e269009fd807c51/crick-0.0.8-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:f730adb72bb58e1d8b625f6389db33d19538b2f880c63f5bfdb5649f14aa3e17", size = 681725, upload-time = "2024-12-23T16:22:59.468Z" },
-    { url = "https://files.pythonhosted.org/packages/24/1f/b5f1426dad8c25ce15256e86d9fde584838d0d5cb4b9c9feba225a7e369d/crick-0.0.8-cp313-cp313-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:83d3a5fb7016fc8372e994f6adf0fcab33061822a146f9826cad532964fa3ba7", size = 1796005, upload-time = "2024-12-23T16:23:02.185Z" },
-    { url = "https://files.pythonhosted.org/packages/ba/2d/87580853298d0de826a1dc5e03bdfb94963a2b2053758deb0ecae993a16d/crick-0.0.8-cp313-cp313-manylinux_2_5_i686.manylinux1_i686.manylinux_2_17_i686.manylinux2014_i686.whl", hash = "sha256:59810c9bb31339b4be2a3d7722cb7d71aac175e212b3e6c4435c24711241a3c2", size = 1726887, upload-time = "2024-12-23T16:23:04.6Z" },
-    { url = "https://files.pythonhosted.org/packages/cc/01/8b7f89f4628343f3b1f63423395e88cf55d49007123a7c6135337bda5d28/crick-0.0.8-cp313-cp313-musllinux_1_2_i686.whl", hash = "sha256:f5bc008377a3eebc48e5ee04e3cf97afda9ff82f4933620dc1ce9301f8a0d80b", size = 1773731, upload-time = "2024-12-23T16:23:06.004Z" },
-    { url = "https://files.pythonhosted.org/packages/b3/e5/050db708bef2e7fb3043a1a2b146f3e624915816a71d38087f318be277f1/crick-0.0.8-cp313-cp313-musllinux_1_2_x86_64.whl", hash = "sha256:dd16f1dde28871b40546f1c092deb03a7e05a415a225ed7825eb6fab8fe06241", size = 1810898, upload-time = "2024-12-23T16:23:09.543Z" },
-    { url = "https://files.pythonhosted.org/packages/aa/dc/d398daf46e77ce31d0ea61950d92c33c6ff6625340f5c7cb8d858aa9653a/crick-0.0.8-cp313-cp313-win32.whl", hash = "sha256:e320be26bf23d94ecbf1d13896655003fde2e8de0a50cbd3bdb9125c9966f218", size = 648860, upload-time = "2024-12-23T16:23:12.941Z" },
-    { url = "https://files.pythonhosted.org/packages/48/29/a1cb53ab2b07d90169d1ae4a287e55581444d9c97cf1b137800529a7e3af/crick-0.0.8-cp313-cp313-win_amd64.whl", hash = "sha256:0a458cfef2411eb803eea8c37851faffd012c18cc6bc4603dbcaadb733b8b0e3", size = 677935, upload-time = "2024-12-23T16:23:14.198Z" },
-]
-
-[[package]]
 name = "cryptography"
 version = "50.0.2"
 source = { registry = "https://pypi.org/simple" }
@@ -1566,7 +1538,8 @@ name = "flowsom"
 version = "0.2.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "anndata" },
+    { name = "anndata", version = "0.13.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+    { name = "anndata", version = "0.14.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
     { name = "igraph" },
     { name = "loguru" },
     { name = "matplotlib" },
@@ -1883,8 +1856,8 @@ name = "harpy-analysis"
 version = "0.5.4"
 source = { editable = "." }
 dependencies = [
-    { name = "anndata" },
-    { name = "crick" },
+    { name = "anndata", version = "0.13.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+    { name = "anndata", version = "0.14.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
     { name = "distributed" },
     { name = "filelock" },
     { name = "flowsom" },
@@ -1908,9 +1881,6 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
-benchmark = [
-    { name = "asv" },
-]
 cellpose = [
     { name = "cellpose", version = "3.1.1.3", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-14-harpy-analysis-cellpose3'" },
     { name = "cellpose", version = "4.2.1.1", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-14-harpy-analysis-cellpose4' or extra != 'extra-14-harpy-analysis-cellpose3'" },
@@ -1922,7 +1892,6 @@ cellpose4 = [
     { name = "cellpose", version = "4.2.1.1", source = { registry = "https://pypi.org/simple" } },
 ]
 dev = [
-    { name = "asv" },
     { name = "bokeh" },
     { name = "cellpose", version = "3.1.1.3", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-14-harpy-analysis-cellpose3'" },
     { name = "cellpose", version = "4.2.1.1", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-14-harpy-analysis-cellpose4' or extra != 'extra-14-harpy-analysis-cellpose3'" },
@@ -2019,17 +1988,15 @@ vitessce = [
 [package.metadata]
 requires-dist = [
     { name = "anndata", specifier = ">=0.13" },
-    { name = "asv", marker = "extra == 'benchmark'" },
     { name = "bokeh", marker = "extra == 'notebook'" },
     { name = "cellpose", marker = "extra == 'cellpose'", specifier = ">=3.1.1.3,<5" },
     { name = "cellpose", marker = "extra == 'cellpose3'", specifier = ">=3.1.1.3,<4" },
     { name = "cellpose", marker = "extra == 'cellpose4'", specifier = ">=4,<5" },
-    { name = "crick" },
     { name = "distributed" },
     { name = "filelock" },
     { name = "flowsom" },
     { name = "harpy-analysis", extras = ["cellpose", "instanseg", "opencv", "vitessce", "notebook"], marker = "extra == 'extra'" },
-    { name = "harpy-analysis", extras = ["extra", "test", "docs", "benchmark"], marker = "extra == 'dev'" },
+    { name = "harpy-analysis", extras = ["extra", "test", "docs"], marker = "extra == 'dev'" },
     { name = "harpy-analysis", extras = ["spatiato"], marker = "extra == 'napari'" },
     { name = "harpy-vitessce", marker = "python_full_version >= '3.12' and extra == 'vitessce'" },
     { name = "instanseg-torch", marker = "extra == 'instanseg'", specifier = ">=0.1.1" },
@@ -2077,7 +2044,7 @@ requires-dist = [
     { name = "voronoi-diagram-for-polygons", specifier = ">=0.1.6" },
     { name = "zarr", specifier = ">=3.2.1" },
 ]
-provides-extras = ["cellpose", "cellpose3", "cellpose4", "instanseg", "opencv", "spatiato", "napari", "vitessce", "notebook", "extra", "test", "docs", "benchmark", "dev"]
+provides-extras = ["cellpose", "cellpose3", "cellpose4", "instanseg", "opencv", "spatiato", "napari", "vitessce", "notebook", "extra", "test", "docs", "dev"]
 
 [[package]]
 name = "harpy-vitessce"
@@ -2464,15 +2431,6 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/89/f4/49636d4c5fa30822028a1e2af234cecf488ba3c7e9ff5aba88e36fb0c95c/joypy-0.2.6.tar.gz", hash = "sha256:099da2d6c7d81b5eccc957bd9446831f565ba42d5abbab0fa92b81892449522e", size = 10270, upload-time = "2021-12-19T09:42:52.541Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/e9/8c/4d32c8935431eb10fd140faa4b13b6b8de222223a88fa9ad2a7711b7f1a9/joypy-0.2.6-py2.py3-none-any.whl", hash = "sha256:fffe882e8281e56e08b374a3148436cb448562ba39e4d566204c7e8ee2caddab", size = 8584, upload-time = "2021-12-19T09:42:50.786Z" },
-]
-
-[[package]]
-name = "json5"
-version = "0.17.3"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/16/1f/58a4d7ee466f81bc3c7337036380fc6d49de3afb7855d74f8121b1e89b32/json5-0.17.3.tar.gz", hash = "sha256:8d0278ad34ebaa9c3af76d9519274811830224a2d1cd5af156dbd067f461b8a4", size = 54234, upload-time = "2026-10-09T21:19:28.335Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/ae/39/e689b616c4279a821d5842a8a85c1874540f8d58e35028df93f2182120c2/json5-0.17.3-py3-none-any.whl", hash = "sha256:2c8b22a893c35cd6a3c5ccbf1dd1c7d02c25dc1b5897fea658f9bf08c2e05f9a", size = 34809, upload-time = "2026-10-09T21:19:27.357Z" },
 ]
 
 [[package]]
@@ -3395,20 +3353,24 @@ wheels = [
 
 [[package]]
 name = "mudata"
-version = "0.4.1"
+version = "0.4.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "anndata" },
+    { name = "anndata", version = "0.13.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+    { name = "anndata", version = "0.14.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
     { name = "h5py" },
+    { name = "legacy-api-wrap" },
     { name = "numpy" },
+    { name = "packaging" },
     { name = "pandas" },
     { name = "scipy" },
-    { name = "scverse-misc", extra = ["settings"] },
+    { name = "scverse-misc", version = "0.1.7", source = { registry = "https://pypi.org/simple" }, extra = ["settings"], marker = "python_full_version < '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+    { name = "scverse-misc", version = "0.1.10", source = { registry = "https://pypi.org/simple" }, extra = ["settings"], marker = "python_full_version >= '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
     { name = "session-info2" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/d7/c7/2fcfe0908f94844e03a232b90a4fc44249642e787e3bf34d0fdf0a5e498f/mudata-0.4.1.tar.gz", hash = "sha256:41dba7f83b7caf66e070292c4a7429aecdc841c6e7931558175d6c2528ce7f3c", size = 472993, upload-time = "2026-08-17T11:40:30.453Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/52/f5/051ee3e2d234336b44a4324f88df25c56e8112722e0c3e1f9dacaa585783/mudata-0.4.2.tar.gz", hash = "sha256:4ad1d6f358425fb746ee701f8fd7d24febda4f672cc81304913159339980ded5", size = 56320, upload-time = "2026-12-04T18:42:37.854Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ec/d0/13860e6c8a06bb3fccc87e38966ed8ae98535aa44613b5fba0329ead0327/mudata-0.4.1-py3-none-any.whl", hash = "sha256:adcaeecec06aec0d7576f5f18ea474b530d661759d775dbed67fcb91fb3c4c41", size = 43919, upload-time = "2026-08-17T11:40:28.672Z" },
+    { url = "https://files.pythonhosted.org/packages/8f/78/84ae36d012e38bddf2de9406866debc1da616bf3acdfaa64ea30ec879b32/mudata-0.4.2-py3-none-any.whl", hash = "sha256:d28fa86fc1e9cad4a87fc700702a5ffd71f66388e5bc115e9eda10709e5e267b", size = 51131, upload-time = "2026-12-04T18:42:36.82Z" },
 ]
 
 [[package]]
@@ -5048,18 +5010,6 @@ wheels = [
 ]
 
 [[package]]
-name = "pympler"
-version = "1.1"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "pywin32", marker = "sys_platform == 'win32' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/dd/37/c384631908029676d8e7213dd956bb686af303a80db7afbc9be36bc49495/pympler-1.1.tar.gz", hash = "sha256:1eaa867cb8992c218430f1708fdaccda53df064144d1c5656b1e6f1ee6000424", size = 179954, upload-time = "2024-06-28T19:56:06.563Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/79/4f/a6a2e2b202d7fd97eadfe90979845b8706676b41cbd3b42ba75adf329d1f/Pympler-1.1-py3-none-any.whl", hash = "sha256:5b223d6027d0619584116a0cbc28e8d2e378f7a79c1e5e024f9ff3b673c58506", size = 165766, upload-time = "2024-06-28T19:56:05.087Z" },
-]
-
-[[package]]
 name = "pynndescent"
 version = "0.6.0"
 source = { registry = "https://pypi.org/simple" }
@@ -5671,7 +5621,8 @@ name = "readfcs"
 version = "2.1.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "anndata" },
+    { name = "anndata", version = "0.13.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+    { name = "anndata", version = "0.14.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
     { name = "flowio" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/96/15/49bc850afab090724a3ae86ea6bada7d917a4370cdd7bd20fc1ffa1f130e/readfcs-2.1.0.tar.gz", hash = "sha256:d2907cc653a65902d8ef4609a3b4c6ef2ac3bb5c6d685ab6aa24cd6160504f88", size = 17088, upload-time = "2025-11-13T15:31:11.034Z" }
@@ -5908,7 +5859,8 @@ name = "scanpy"
 version = "1.12.4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "anndata" },
+    { name = "anndata", version = "0.13.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+    { name = "anndata", version = "0.14.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
     { name = "certifi" },
     { name = "fast-array-utils", extra = ["accel", "sparse"] },
     { name = "h5py" },
@@ -5925,7 +5877,8 @@ dependencies = [
     { name = "pynndescent" },
     { name = "scikit-learn" },
     { name = "scipy" },
-    { name = "scverse-misc" },
+    { name = "scverse-misc", version = "0.1.7", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+    { name = "scverse-misc", version = "0.1.10", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
     { name = "seaborn" },
     { name = "session-info2" },
     { name = "statsmodels" },
@@ -6095,8 +6048,12 @@ wheels = [
 name = "scverse-misc"
 version = "0.1.7"
 source = { registry = "https://pypi.org/simple" }
+resolution-markers = [
+    "python_full_version < '3.13' and sys_platform == 'darwin'",
+    "python_full_version < '3.13' and sys_platform != 'darwin'",
+]
 dependencies = [
-    { name = "session-info2" },
+    { name = "session-info2", marker = "python_full_version < '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
     { name = "typing-extensions", marker = "python_full_version < '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/3b/3f/beabd0ed59483d1f65dc9e23db74449c7f4cd998f6cfaafb32c8e93364f7/scverse_misc-0.1.7.tar.gz", hash = "sha256:c39413f53debc6c0dc2ba0d7fb5bceeff75a5a89eb7f64fcb8a172b80d0ce12b", size = 49862, upload-time = "2026-10-14T08:12:14.853Z" }
@@ -6106,8 +6063,32 @@ wheels = [
 
 [package.optional-dependencies]
 settings = [
-    { name = "pydantic-settings" },
-    { name = "python-dotenv" },
+    { name = "pydantic-settings", marker = "python_full_version < '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+    { name = "python-dotenv", marker = "python_full_version < '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+]
+
+[[package]]
+name = "scverse-misc"
+version = "0.1.10"
+source = { registry = "https://pypi.org/simple" }
+resolution-markers = [
+    "python_full_version >= '3.14' and sys_platform == 'darwin'",
+    "python_full_version == '3.13.*' and sys_platform == 'darwin'",
+    "python_full_version >= '3.14' and sys_platform != 'darwin'",
+    "python_full_version == '3.13.*' and sys_platform != 'darwin'",
+]
+dependencies = [
+    { name = "session-info2", marker = "python_full_version >= '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/57/9e/1c664ccbeaa009adbeb685296eba08cfe29a3a5f25d67126ae51d73b5621/scverse_misc-0.1.10.tar.gz", hash = "sha256:9e3cea4e8745087cf27dacf068fc7e6ceb13be17d65a42557d7ea65a255f7e6d", size = 61438, upload-time = "2026-12-10T09:36:16.326Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ea/26/d56ed48a917f06a997f738140bde92150c0fed4d5571653044c4abbe2292/scverse_misc-0.1.10-py3-none-any.whl", hash = "sha256:35a2cd24c24a057dfd6329f4a15a344bb43b3ecf75da59fff672808fc098a95e", size = 32388, upload-time = "2026-12-10T09:36:15.167Z" },
+]
+
+[package.optional-dependencies]
+settings = [
+    { name = "pydantic-settings", marker = "python_full_version >= '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+    { name = "python-dotenv", marker = "python_full_version >= '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
 ]
 
 [[package]]
@@ -6328,7 +6309,8 @@ name = "spatialdata"
 version = "0.8.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "anndata" },
+    { name = "anndata", version = "0.13.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+    { name = "anndata", version = "0.14.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
     { name = "annsel" },
     { name = "click" },
     { name = "dask" },
@@ -6367,7 +6349,8 @@ name = "spatialdata-io"
 version = "0.7.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "anndata" },
+    { name = "anndata", version = "0.13.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+    { name = "anndata", version = "0.14.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
     { name = "click" },
     { name = "dask-image" },
     { name = "h5py" },
@@ -7339,7 +7322,8 @@ wheels = [
 [package.optional-dependencies]
 all = [
     { name = "aiofiles" },
-    { name = "anndata" },
+    { name = "anndata", version = "0.13.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
+    { name = "anndata", version = "0.14.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13' or (extra == 'extra-14-harpy-analysis-cellpose3' and extra == 'extra-14-harpy-analysis-cellpose4')" },
     { name = "anywidget" },
     { name = "generate-tiff-offsets" },
     { name = "jupyter-server-proxy" },

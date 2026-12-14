@@ -692,6 +692,8 @@ def test_aggregate_points_stores_dense_and_sparse_matrices_in_harpys_layout(monk
       coordinates, since a row of coordinates is larger than 8 bytes.
     """
     monkeypatch.setattr(anndata_storage, "_STORED_CHUNK_BYTES", 8)
+    # Shards of four chunks: sparse shards are not capped at the matrix size.
+    monkeypatch.setattr(anndata_storage, "_STORED_SHARD_BYTES", 4 * 8)
     sdata = backed_class_aware_sdata
 
     aggregate_points(

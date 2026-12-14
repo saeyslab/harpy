@@ -12,6 +12,7 @@ from matplotlib.colors import Normalize
 from spatialdata import SpatialData, get_element_instances
 from spatialdata.models import TableModel
 
+from harpy import SpatialBounds
 from harpy.image._image import _get_spatial_element
 from harpy.plot._plot_sdata import plot_sdata, plot_sdata_genes
 from harpy.utils._keys import _INSTANCE_KEY, _REGION_KEY
@@ -543,6 +544,7 @@ def test_plot_sdata_genes_frac(sdata: SpatialData, tmp_path, frac):
     "crd",
     [
         [0, 100, 0, 90],  # This crop has only gene_b in it. We check if color is the same as without crop.
+        SpatialBounds(x=(0, 100), y=(0, 90)),
         None,
     ],
 )
@@ -633,3 +635,24 @@ def test_plot_sdata_genes_palette_raises(sdata: SpatialData, tmp_path):
             genes=["gene_a", "gene_b"],
             palette=["pink"],
         )
+
+
+@pytest.mark.skipif(not importlib.util.find_spec("spatialdata_plot"), reason="requires the spatialdata-plot library")
+def test_plot_sdata_crops_to_spatial_bounds(sdata: SpatialData, tmp_path):
+    fig, ax = plt.subplots()
+
+    plot_sdata(sdata, image_name="blobs_image", channel=0, crd=SpatialBounds(x=(0, 200), y=(0, 200)), ax=ax)
+
+    fig.savefig(tmp_path / "image_crop.png")
+    plt.close(fig)
+
+
+@pytest.mark.skipif(not importlib.util.find_spec("spatialdata_plot"), reason="requires the spatialdata-plot library")
+@pytest.mark.parametrize(
+    ("plot", "kwargs"),
+    [(plot_sdata, {"channel": 0}), (plot_sdata_genes, {"points_name": "blobs_points", "name_gene_column": "genes"})],
+    ids=["plot_sdata", "plot_sdata_genes"],
+)
+def test_plot_sdata_rejects_z_bounds_in_crd(sdata: SpatialData, plot, kwargs):
+    with pytest.raises(ValueError, match=rf"but harpy\.pl\.{plot.__name__} applies x and y bounds only"):
+        plot(sdata, image_name="blobs_image", crd=SpatialBounds(x=(0, 200), y=(0, 200), z=(0, 1)), **kwargs)
