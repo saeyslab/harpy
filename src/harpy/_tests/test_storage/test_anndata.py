@@ -450,7 +450,7 @@ def test_writer_stores_in_memory_sparse_layer_in_fixed_length_chunks(tmp_path, m
     entries, fewer than its 179 non-zero values and 31 row pointers, so all
     three arrays are split, unlike AnnData's single default chunk for arrays
     this small. Dask input, one-line first blocks and CSC matrices are tested
-    in test_sparse_matrices_get_the_fixed_chunk_length_whatever_their_first_block.
+    in test_sparse_matrices_get_fixed_chunk_and_shard_lengths_whatever_their_first_block.
     """
     group, _, values = _write_layout_test_tables(
         tmp_path, monkeypatch, zarr_format, stored_chunk_bytes=100, stored_shard_bytes=400
@@ -696,14 +696,15 @@ def test_in_memory_dense_matrices_with_shards_are_written_one_shard_at_a_time(tm
 
 @pytest.mark.parametrize("auto_shard", [True, False])
 @pytest.mark.parametrize("lazy", [False, True])
-def test_automatic_sharding_setting_gives_dense_matrices_harpys_shards(tmp_path, monkeypatch, lazy, auto_shard):
-    """With AnnData's automatic sharding on, dense matrices get Harpy's shards; sparse ones AnnData's.
+def test_automatic_sharding_setting_gives_matrices_harpys_shards(tmp_path, monkeypatch, lazy, auto_shard):
+    """With AnnData's automatic sharding on, dense and sparse matrices get Harpy's shards.
 
     With the setting off, neither gets shards. Automatic sharding is AnnData's
     default since 0.13; the test sets it, so as not to depend on that default.
     """
     # Dense stored chunks of 3 rows × 4 columns (96 bytes), in shards of 2 chunks
-    # (192 bytes); sparse stored chunks of 96 // 8 = 12 entries.
+    # (192 bytes); sparse stored chunks of 96 // 8 = 12 entries, in shards of
+    # 192 // 96 = 2 chunks, 24 entries.
     monkeypatch.setattr(anndata_storage, "_STORED_CHUNK_BYTES", 3 * 4 * 8)
     monkeypatch.setattr(anndata_storage, "_STORED_SHARD_BYTES", 2 * 3 * 4 * 8)
     # AnnData shards only Zarr v3 arrays, and reads the format from the group it writes to.
@@ -719,9 +720,8 @@ def test_automatic_sharding_setting_gives_dense_matrices_harpys_shards(tmp_path,
 
     assert group["X"].chunks == (3, 4) and group["X"].shards == ((6, 4) if auto_shard else None)
     np.testing.assert_array_equal(group["X"][...], values)
-    # Harpy passes no shards for a sparse matrix: AnnData's automatic shards apply, around Harpy's chunks.
     data = group["counts"]["data"]
-    assert data.chunks == (12,) and (data.shards is not None) == auto_shard
+    assert data.chunks == (12,) and data.shards == ((24,) if auto_shard else None)
     np.testing.assert_array_equal(data[...], counts.data)
 
 
@@ -840,25 +840,23 @@ def _sparse_matrix_input(matrix, kind):
 
 @pytest.mark.parametrize("matrix_format", ["csr", "csc"])
 @pytest.mark.parametrize("kind", ["memory", "dask", "dask_tiny_first_block", "dask_empty_first_block"])
-def test_sparse_matrices_get_the_fixed_chunk_length_whatever_their_first_block(
+def test_sparse_matrices_get_fixed_chunk_and_shard_lengths_whatever_their_first_block(
     tmp_path, monkeypatch, matrix_format, kind
 ):
-    """CSR and CSC matrices get chunks of constant // 8 entries per array, from memory and from Dask.
+    """CSR and CSC matrices get the same chunks and shards from memory and from Dask, whatever their first block.
 
-    For Dask input, AnnData's write_dask_sparse writes the first computed block
-    through the same dispatcher, so Harpy's write callback
-    (harpy._storage._anndata._write_element_with_layout) is called a second
-    time, with that block as a SciPy matrix. Harpy has no guard for this: the
-    chunk length from _choose_sparse_stored_chunks depends on nothing about the
-    matrix, so both calls choose the same chunks. This test fails if the length
-    ever comes to depend on the matrix, for example through a cap at its size,
-    because a first block of one line, with or without non-zero values, would
-    then decide the chunks of the whole matrix.
+    Harpy creates the arrays from an empty matrix, with lengths that depend on
+    nothing about the matrix (_choose_sparse_stored_chunks and
+    _choose_sparse_stored_shards). This test fails if they ever come to depend
+    on it, for example through a cap at its size, because a first block of one
+    line, with or without non-zero values, would then decide the layout of the
+    whole matrix, as it decides the automatic shards of AnnData's own Dask
+    writer.
 
     A constant of 512 bytes gives 64 entries per chunk: more than the arrays of
     a one-line first block hold, so a length computed from that block would
-    differ, and fewer than the whole matrix's non-zero values, so its arrays are
-    split.
+    differ. Shards of four chunks hold 256 entries, fewer than the whole
+    matrix's non-zero values, so its data and indices span several shards.
     """
     monkeypatch.setattr(anndata_storage, "_STORED_CHUNK_BYTES", 512)
     # Shards of four chunks: sparse shards are not capped at the matrix size.
@@ -875,9 +873,10 @@ def test_sparse_matrices_get_the_fixed_chunk_length_whatever_their_first_block(
 
     _write_anndata_element(group, ("X",), _sparse_matrix_input(matrix, kind), logical_path=("X",), create_parents=False)
 
-    assert matrix.nnz > 64
+    assert matrix.nnz > 4 * 64
     for name in ("data", "indices", "indptr"):
         assert group[f"X/{name}"].chunks == (512 // 8,), name
+        assert group[f"X/{name}"].shards == (4 * 512 // 8,), name
     np.testing.assert_array_equal(read_elem(group["X"]).toarray(), values)
 
 
