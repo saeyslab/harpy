@@ -1089,8 +1089,12 @@ shards avoids the rewrites, but gives 435 objects instead of 14, which is what #
        # end, then set attrs["shape"].
    ```
 
-   `_empty_like` gives a matrix of the same format and dtype, with zero rows (CSR) or columns (CSC) and
-   `int64` `indptr` and `indices`, the dtypes AnnData's Dask writer converts them to.
+   `_empty_like` gives a matrix of the same format and dtype, with zero rows (CSR) or columns (CSC), and
+   the index dtypes AnnData writes for that kind of input (decided 2026-12-14, see Decisions): `int64`
+   `indptr` and `indices` for a Dask matrix, which AnnData's Dask writer converts them to, and the
+   matrix's own index dtypes for an in-memory one, which AnnData's in-memory writer (`write_cs`) keeps,
+   usually `int32`. Streaming an in-memory matrix with `int32` `indptr` cannot overflow: that `indptr`
+   already holds all its values, so it has fewer than 2³¹.
 
    Checked with a prototype, the one in the script, with Zarr 3.4.1 and AnnData 0.13.4 and 0.14.0:
    - each shard is written once, and none is read back;
@@ -1144,12 +1148,21 @@ shards avoids the rewrites, but gives 435 objects instead of 14, which is what #
       axis, rather than through AnnData's writer with explicit shards, so that they too are written one
       shard at a time. Decided 2026-12-13, with the same choice for dense matrices (see the first
       step's Decisions).
+- [x] The index dtypes follow AnnData per kind of input: an in-memory matrix keeps its own `indptr` and
+      `indices` dtypes, as AnnData's `write_cs` does, and a Dask matrix gets `int64`, as AnnData's
+      `write_dask_sparse` does. With `int64` for both, as first planned, in-memory matrices, usually
+      `int32`, would be stored with indices and pointers twice as wide: half as large again
+      uncompressed for float32 data. The minimal-indices setting keeps working for both kinds, because
+      AnnData creates the group. Decided 2026-12-14.
 
 ### Tasks: sparse matrices
 
 #### Code, in [`src/harpy/_storage/_anndata.py`](../../src/harpy/_storage/_anndata.py)
 
-- [ ] Add `_choose_sparse_stored_shards` next to `_choose_sparse_stored_chunks`: the chunk length × `max(_STORED_SHARD_BYTES // _STORED_CHUNK_BYTES, 1)`.
+- [x] Add `_choose_sparse_stored_shards` next to `_choose_sparse_stored_chunks`: the chunk length × `max(_STORED_SHARD_BYTES // _STORED_CHUNK_BYTES, 1)`.
+      Done in sparse part 1, 2026-12-14, with
+      `test_chosen_sparse_stored_shards_hold_a_fixed_number_of_whole_chunks`. Not used yet: part 2
+      passes it to the writer.
 - [ ] Add `_write_sparse_in_units`, merging the incoming `dataset_kwargs`.
 - [ ] In `_write_element_with_layout`, write sparse matrices at matrix paths with
       `_write_sparse_in_units`, sharded or not: Dask matrices as they are, in-memory ones split into
@@ -1168,7 +1181,8 @@ shards avoids the rewrites, but gives 435 objects instead of 14, which is what #
       once and none read back, with the same values, attributes and dtypes as an AnnData-written
       reference.
 - [ ] Values, attributes and dtypes equal those of an AnnData-written reference, with
-      `write_csr_csc_indices_with_min_possible_dtype` off and on.
+      `write_csr_csc_indices_with_min_possible_dtype` off and on, for in-memory matrices (their own
+      index dtypes, such as `int32`) and Dask matrices (`int64`) alike.
 - [ ] Zarr v2, and `auto_shard_zarr_v3=False`: no shards, and each chunk written once.
 - [ ] Edge cases: no values at all, zero rows (CSR) or columns (CSC), a first block without values, a
       single block, and blocks split along the minor axis.
