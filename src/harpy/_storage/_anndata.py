@@ -924,9 +924,13 @@ def _choose_sparse_stored_chunks() -> tuple[int]:
     ``indptr`` arrays of a CSR or CSC matrix, so they share one length:
     ``_STORED_CHUNK_BYTES`` divided by 8 bytes, the width of int64, the widest
     index dtype, and at least one. No array's chunks then exceed
-    ``_STORED_CHUNK_BYTES`` for data types up to 8 bytes. Dividing by a
-    smaller itemsize, such as that of float32 data, would double the int64
-    ``indptr`` chunks, which every lazy read block decompresses again.
+    ``_STORED_CHUNK_BYTES`` for data types up to 8 bytes, and arrays with
+    narrower dtypes get proportionally smaller chunks: 2 MiB for float32 data
+    or int32 indices, less with AnnData's minimal indices dtype. Dense chunks,
+    whose rows have a single dtype, come close to ``_STORED_CHUNK_BYTES``
+    instead. Dividing by a smaller itemsize, such as that of float32 data,
+    would double the int64 ``indptr`` chunks, which every lazy read block
+    decompresses again.
 
     The length depends on nothing about the matrix and is not capped at its
     size, unlike the dense rule. For a Dask matrix, AnnData calls the write
