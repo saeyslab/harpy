@@ -1004,7 +1004,7 @@ rounded before, to whole chunks also above one shard, stay in this document and 
 - [x] Both problems must be fixed for the PR to pass: `uv.lock` moved to AnnData 0.13.5 and 0.14.0 at
       the start of this PR (see "Environment"), so the locked CI jobs fail until then. Both are fixed
       locally with AnnData 0.14.0, 2026-12-14; the PR's CI confirms them.
-- [ ] Once these tests pass, move on to the second step.
+- [x] Once these tests pass, move on to the second step. Started 2026-12-14.
 
 ## Second step: sparse matrices (the sparse half of #270)
 
@@ -1354,25 +1354,35 @@ shards avoids the rewrites, but gives 435 objects instead of 14, which is what #
 The same rule as for the first step applies: the final documentation describes only the behaviour
 after the change.
 
-- [ ] The comment block at `_STORED_CHUNK_BYTES` and the docstring of `_choose_sparse_stored_chunks`:
+- [x] The comment block at `_STORED_CHUNK_BYTES` and the docstring of `_choose_sparse_stored_chunks`:
       the shard length, and why the lengths are fixed. The current reason, that AnnData calls the write
       callback a second time with the first block, no longer applies once Harpy writes Dask sparse
       matrices itself. The lasting reason is that the number of values of a Dask matrix is unknown
-      until it is computed. The second call remains only for the fallback, sparse types that keep
-      AnnData's writer, such as Dask arrays with GPU blocks; mention it there, briefly (the comment at
-      that branch of `_write_element_with_layout` no longer explains it, 2026-12-14).
+      until it is computed. Done in sparse part 4, 2026-12-14, with the comment at
+      `_STORED_SHARD_BYTES`, which now covers sparse shards and says that default `"auto"` blocks are
+      one shard for dense matrices only. The second call is not mentioned: since GPU matrices take
+      Harpy's writer and other types raise, there is no fallback left in which it happens.
+- [x] The comment on `_copy_sparse_block` in `_prepare_anndata_value`: AnnData's sparse Dask writer, which
+      changes the first block in place, now writes only Dask sparse values outside the matrix paths,
+      such as in `uns`, while the copy is kept for all values. Done in sparse part 4, 2026-12-14.
 - [x] The sparse paragraphs of the docstrings of `_write_element_with_layout` and
       `_write_anndata_element`. Done in sparse part 2, 2026-12-14, with the code.
-- [ ] The docstring of `_sparse_block_length`: blocks cut through shards as through chunks, and each
-      shard a block touches costs one index read.
-- [ ] [`docs/development/storage.md`](../../docs/development/storage.md): the stored layout of sparse
-      matrices, and the public writer docstrings that state it.
-- [ ] The comment before writing `X` in
+- [x] The docstring of `_sparse_block_length`: blocks cut through shards as through chunks, and each
+      shard a block touches costs one index read. Done in sparse part 4, 2026-12-14, with "shard"
+      added to its terms.
+- [x] [`docs/development/storage.md`](../../docs/development/storage.md): the stored layout of sparse
+      matrices, and the public writer docstrings that state it. Done in sparse part 4, 2026-12-14:
+      `storage.md` and the sparse bullet of `write_table`, the only public docstring that states the
+      sparse layout. The paragraph on writing each unit once was updated in sparse part 2.
+- [x] The comment before writing `X` in
       [`src/harpy/table/_aggregation_writer.py`](../../src/harpy/table/_aggregation_writer.py), which says
       that AnnData's sparse writer computes and appends one row chunk at a time. After this step, Harpy's
-      writer streams the blocks and writes whole shards.
+      writer streams the blocks and writes whole shards. Done in sparse part 4, 2026-12-14.
 
 #### Wrap-up
 
-- [ ] Run the focused tests.
-- [ ] Reference #270 in the PR as closed by it.
+- [x] Run the focused tests. Done 2026-12-14: `test_anndata.py` while implementing, then, since the
+      sparse writer is shared by every table writer, the `test_storage`, `test_table` and `test_io`
+      directories with `-n auto`: 1,919 passed and 3 skipped, in 3 min 58 s. The skips are the same
+      three as after the dense step, all unrelated.
+- [ ] Reference #270 in the PR as closed by it. When the PR is opened; nothing is committed yet.
