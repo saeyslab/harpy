@@ -88,7 +88,8 @@ def write_table(
     - dense matrices (NumPy arrays, or Dask arrays with NumPy blocks): chunks
       of whole rows of about 4 MiB, grouped into shards of about 128 MiB;
     - sparse matrices (SciPy CSR or CSC matrices, or Dask arrays with such
-      blocks): chunks of at most 4 MiB, in AnnData's automatic shards.
+      blocks): chunks of at most 4 MiB, grouped into shards of at most 128 MiB
+      per array.
 
     Everything else is stored as AnnData stores it by default: ``obs`` and
     ``var``, dataframes in ``obsm``, everything in ``uns``, and arrays of

@@ -76,27 +76,29 @@ _DenseChunks = Literal["auto", "storage"] | int
 # keeps the cost of a partial read the same whatever the table size. Zarr grows
 # its chunks mainly to limit the number of files for very large arrays; for
 # tables up to tens of GiB both give similar file counts, and sharding is the
-# better answer beyond that: dense matrices are grouped into shards of
-# _STORED_SHARD_BYTES, and sparse matrices into AnnData's automatic shards.
+# better answer beyond that: the chunks of dense and sparse matrices are grouped
+# into shards of about _STORED_SHARD_BYTES.
 #
 # The docstrings of the public table writers (write_table and the functions
 # that refer to it) and docs/development/storage.md state this value as 4 MiB;
 # update them if it changes.
 _STORED_CHUNK_BYTES = 4 * 1024 * 1024
-# _STORED_SHARD_BYTES sets the shards of the dense matrices Harpy writes to Zarr
-# v3 stores while AnnData's auto_shard_zarr_v3 setting is on, its default: as
-# many whole stored chunks as fit in this many bytes. A shard is the unit Zarr
-# writes and stores as one object, so its size trades the memory of a write
-# against the number of files. A write block holds at least one shard,
-# uncompressed while it is encoded, and a matrix needs one file per shard. At
-# 128 MiB, a write needs no more memory than a block of Dask's default size, and
-# a GiB of matrix takes 8 files instead of the 256 of its 4 MiB chunks. Like
-# _STORED_CHUNK_BYTES, it is fixed, so that the layout does not depend on the
-# Dask settings of whoever wrote the store. It equals Dask's default
-# array.chunk-size, so that default "auto" blocks are exactly one shard; that is
-# a convenience the rounding does not depend on, and a test checks that the two
-# still agree. The docstring of write_table and docs/development/storage.md state
-# this value as 128 MiB; update them if it changes.
+# _STORED_SHARD_BYTES sets the shards of the matrices Harpy writes to Zarr v3
+# stores while AnnData's auto_shard_zarr_v3 setting is on, its default: as many
+# whole stored chunks as fit in this many bytes for a dense matrix, and for each
+# array of a sparse one _STORED_SHARD_BYTES // _STORED_CHUNK_BYTES chunks, at most
+# this many bytes for types up to 8 bytes. A shard is the unit Zarr writes and
+# stores as one object, so its size trades the memory of a write against the
+# number of files. A write holds at least one shard, uncompressed while it is
+# encoded, and a matrix needs one file per shard. At 128 MiB, a write needs no
+# more memory than a block of Dask's default size, and a GiB of matrix takes 8
+# files instead of the 256 of its 4 MiB chunks. Like _STORED_CHUNK_BYTES, it is
+# fixed, so that the layout does not depend on the Dask settings of whoever wrote
+# the store. It equals Dask's default array.chunk-size, so that default "auto"
+# blocks of a dense matrix are exactly one shard; that is a convenience the
+# rounding does not depend on, and a test checks that the two still agree. The
+# docstring of write_table and docs/development/storage.md state this value as
+# 128 MiB; update them if it changes.
 _STORED_SHARD_BYTES = 128 * 1024 * 1024
 
 
@@ -454,13 +456,17 @@ def _sparse_block_length(element: zarr.Group, *, compressed_axis: int, sparse_ch
     - *block*: one piece of the returned Dask array, computed by one task
       (Dask calls these chunks);
     - *stored chunk*: a separately compressed piece of a Zarr array on disk,
-      which Zarr decompresses whole.
+      which Zarr decompresses whole;
+    - *shard*: a group of whole stored chunks that Zarr v3 stores as one
+      object, with an index of where each chunk sits.
 
     Unlike dense arrays, sparse matrices have no stored chunk grid along rows
     to align with: ``data`` and ``indices`` are chunked by non-zero values, and
     rows hold different numbers of them, so block boundaries fall at arbitrary
-    positions inside stored chunks. Only the edge chunks of a block are shared
-    with its neighbours and decompressed twice. That stays cheap while blocks
+    positions inside stored chunks, and inside shards. Only the edge chunks of
+    a block are shared with its neighbours and decompressed twice. Shards add
+    little: a block reads only the chunks it needs, through the index of each
+    shard it touches, one small read per shard. That stays cheap while blocks
     are much larger than stored chunks. Harpy's own writes store at most
     ``_STORED_CHUNK_BYTES`` per chunk of each array
     (``_choose_sparse_stored_chunks``), far below ``"auto"`` blocks of about
@@ -950,12 +956,12 @@ def _choose_sparse_stored_chunks() -> tuple[int]:
     decompresses again.
 
     The length depends on nothing about the matrix and is not capped at its
-    size, unlike the dense rule. For a Dask matrix, AnnData calls the write
-    callback twice: first with the Dask array, then with its first computed
-    block as a SciPy matrix. A cap computed in the second call would let the
-    first block decide the chunks of the whole matrix; a fixed length makes
-    both calls agree. A small matrix therefore gets one padded chunk per
-    array, which compression makes cheap.
+    size, unlike the dense rule, so that a matrix gets the same layout from
+    memory and from Dask. A cap would need the matrix's number of values, the
+    length of ``data`` and ``indices``, which for a Dask matrix is unknown until
+    all its blocks are computed. A small matrix therefore gets one padded chunk
+    per array, which compression makes cheap. ``_choose_sparse_stored_shards``
+    groups the chunks into shards by the same rule.
     """
     return (max(_STORED_CHUNK_BYTES // 8, 1),)
 
@@ -1493,10 +1499,12 @@ def _prepare_anndata_value(value: object) -> object:
             chunks = _dense_lazy_chunks(value, dense_chunks="auto")
         value = da.from_zarr(value, chunks=chunks)
     if isinstance(value, da.Array) and sparse.issparse(value._meta):
-        # AnnData's sparse Dask writer assigns int64 indptr/indices arrays to the
-        # first computed block. That block may be shared with caller-owned
-        # in-memory or persisted data. Our contract forbids modifying those inputs,
-        # so copy each block lazily before serialization, not the whole matrix upfront.
+        # Dask sparse values outside the matrix paths, such as in uns, still go through
+        # AnnData's sparse Dask writer, which assigns int64 indptr/indices arrays to the
+        # first computed block. That block may be shared with caller-owned in-memory or
+        # persisted data, and our contract forbids modifying those inputs, so copy each
+        # block lazily before serialization, not the whole matrix upfront. Harpy's own
+        # writer for matrices does not modify blocks; copying all of them keeps one rule.
         return value.map_blocks(_copy_sparse_block, meta=value._meta)
     return value
 
