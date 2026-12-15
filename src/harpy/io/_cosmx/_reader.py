@@ -372,7 +372,8 @@ def cosmx(
         # Reopening validates the final-format staging store before publication.
         read_zarr(staging)
         return _publish_staging_store(staging, output_path, reader="cosmx", replace_existing=output_exists)
-    except Exception:
+    # Also on an interrupt (Ctrl-C), which is not an Exception.
+    except BaseException:
         _remove_generated_path(staging)
         raise
 

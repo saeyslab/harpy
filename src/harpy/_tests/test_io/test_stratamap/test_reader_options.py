@@ -204,23 +204,25 @@ def test_overwrite_replaces_only_a_store_of_the_reader(sample, tmp_path):
     assert (folder / "notes.txt").read_text() == "keep"
 
 
-def test_failed_read_leaves_no_partial_store(sample, tmp_path, monkeypatch):
+# A KeyboardInterrupt stands for Ctrl-C, which is not an Exception.
+@pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt])
+def test_failed_read_leaves_no_partial_store(sample, tmp_path, monkeypatch, error):
     output = tmp_path / "sample.zarr"
     read(sample, output=output, **NOTHING)
     existing = sorted(output.rglob("*"))
 
     def fail(*args, **kwargs):
-        raise RuntimeError("Writing the table failed.")
+        raise error("Writing the table failed.")
 
     # The reader adds the tables last, after every other element is written.
     monkeypatch.setattr(_reader, "add_table", fail)
-    with pytest.raises(RuntimeError, match="Writing the table failed"):
+    with pytest.raises(error, match="Writing the table failed"):
         read(sample, output=output, overwrite=True)
     assert sorted(output.rglob("*")) == existing  # the existing store is kept as it was
     assert _generated_siblings(output) == []
 
     new = tmp_path / "new.zarr"
-    with pytest.raises(RuntimeError, match="Writing the table failed"):
+    with pytest.raises(error, match="Writing the table failed"):
         read(sample, output=new)
     assert not new.exists()
     assert _generated_siblings(new) == []

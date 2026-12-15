@@ -270,7 +270,8 @@ def stratamap(
         if staging is None:
             return sdata
         return _publish_staging_store(staging, output, reader=_READER, replace_existing=output_exists)
-    except Exception:
+    # Also on an interrupt (Ctrl-C), which is not an Exception.
+    except BaseException:
         if staging is not None:
             _remove_generated_path(staging)
         raise
