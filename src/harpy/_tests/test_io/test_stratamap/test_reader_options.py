@@ -2,18 +2,20 @@
 
 import json
 import shutil
+from pathlib import Path
 
 import dask.array as da
 import numpy as np
 import pandas as pd
 import pytest
 from scipy.spatial import KDTree
-from spatialdata import SpatialData
+from spatialdata import SpatialData, read_zarr
 from spatialdata.transformations import Identity, get_transformation
 
 from harpy._tests.test_io.test_stratamap.helpers import (
     DATASET_ID,
     affine,
+    bin_table_name,
     element_names,
     expected_element_names,
     pixel_centres,
@@ -21,8 +23,8 @@ from harpy._tests.test_io.test_stratamap.helpers import (
     scales,
     values,
 )
-from harpy._tests.test_io.test_stratamap.synthetic import BIN_SIZES, FULL_PIXEL_SIZE, LEFT
-from harpy.io._stratamap import stratamap
+from harpy._tests.test_io.test_stratamap.synthetic import BIN_SIZES, FULL_PIXEL_SIZE, LEFT, make_sample
+from harpy.io._stratamap import _reader, stratamap
 from harpy.io._stratamap._reader import _bin_dirs
 
 # Expected for the degenerate contours of the synthetic sample (see synthetic.py).
@@ -177,12 +179,65 @@ def _plain(obj):
 
 def test_existing_output_needs_overwrite(sample, tmp_path):
     output = tmp_path / "existing.zarr"
-    SpatialData().write(output)
-    with pytest.raises(ValueError, match="already exists"):
+    read(sample, output=output, **NOTHING)
+    with pytest.raises(FileExistsError, match="already exists.*Pass overwrite=True"):
         read(sample, output=output, **NOTHING)
     sdata = read(sample, output=output, overwrite=True, **NOTHING)
     assert sdata.is_backed()
+    assert Path(sdata.path) == output.resolve()
     assert f"{D}_full_image" in sdata.images
+    assert _generated_siblings(output) == []
+
+
+def test_overwrite_replaces_only_a_store_of_the_reader(sample, tmp_path):
+    other = tmp_path / "other.zarr"
+    SpatialData().write(other)
+    with pytest.raises(ValueError, match="not created by the StrataMap reader"):
+        read(sample, output=other, overwrite=True, **NOTHING)
+    assert set(read_zarr(other).images) == set()
+
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    (folder / "notes.txt").write_text("keep")
+    with pytest.raises(ValueError, match="unreadable or non-SpatialData output"):
+        read(sample, output=folder, overwrite=True, **NOTHING)
+    assert (folder / "notes.txt").read_text() == "keep"
+
+
+def test_failed_read_leaves_no_partial_store(sample, tmp_path, monkeypatch):
+    output = tmp_path / "sample.zarr"
+    read(sample, output=output, **NOTHING)
+    existing = sorted(output.rglob("*"))
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("Writing the table failed.")
+
+    # The reader adds the tables last, after every other element is written.
+    monkeypatch.setattr(_reader, "add_table", fail)
+    with pytest.raises(RuntimeError, match="Writing the table failed"):
+        read(sample, output=output, overwrite=True)
+    assert sorted(output.rglob("*")) == existing  # the existing store is kept as it was
+    assert _generated_siblings(output) == []
+
+    new = tmp_path / "new.zarr"
+    with pytest.raises(RuntimeError, match="Writing the table failed"):
+        read(sample, output=new)
+    assert not new.exists()
+    assert _generated_siblings(new) == []
+
+
+def test_sample_id_with_glob_characters(tmp_path):
+    # With a dataset_id of its own, the sample ID that names the files may hold characters that glob
+    # reads as a pattern.
+    sample = make_sample(tmp_path / "dragen", prefix="0000ABCDE_sample[1]")
+    sdata = read(sample)
+    assert set(sdata.tables) == {"spot", "cell", *(bin_table_name(bin_size) for bin_size in BIN_SIZES)}
+    assert {f"{D}_cell", f"{D}_nucleus"} <= set(sdata.shapes)
+
+
+def _generated_siblings(output: Path) -> list[Path]:
+    """The staging and backup stores that the reader writes next to `output`."""
+    return list(output.parent.glob(f".{output.name}.stratamap-*"))
 
 
 @pytest.mark.parametrize("dataset_id", ["other_id", None])
