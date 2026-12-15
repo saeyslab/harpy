@@ -400,10 +400,12 @@ def test_cosmx_rejects_configuration_errors_before_staging(decoded_cosmx_path: P
     assert not _generated_siblings(output)
 
 
+@pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt])
 def test_cosmx_failure_while_writing_later_sample_preserves_existing_store(
     decoded_cosmx_path: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    error: type[BaseException],
 ) -> None:
     output = tmp_path / "existing.zarr"
     cosmx(
@@ -422,11 +424,11 @@ def test_cosmx_failure_while_writing_later_sample_preserves_existing_store(
         nonlocal calls
         calls += 1
         if calls == 2:
-            raise RuntimeError("planned second-sample failure")
+            raise error("planned second-sample failure")
         return original(*args, **kwargs)
 
     monkeypatch.setattr(_reader, "_add_morphology_images", fail_second)
-    with pytest.raises(RuntimeError, match="planned second-sample failure"):
+    with pytest.raises(error, match="planned second-sample failure"):
         cosmx(
             {
                 "sample_a": CosmxSample(path=decoded_cosmx_path, sections=2, min_section_fovs=1),

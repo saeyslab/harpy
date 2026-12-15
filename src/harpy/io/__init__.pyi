@@ -4,6 +4,7 @@ from ._merscope import merscope
 from ._phenocycler import phenocycler
 from ._read_zarr import read_zarr
 from ._spatial_data import create_sdata
+from ._stratamap import stratamap
 from ._transcripts import (
     read_merscope_transcripts,
     read_resolve_transcripts,
@@ -31,6 +32,7 @@ __all__ = [
     "read_resolve_transcripts",
     "read_stereoseq_transcripts",
     "read_transcripts",
+    "stratamap",
     "visium_hd",
     "visium",
     "xenium",

@@ -392,14 +392,14 @@ def aggregate_points(
         partial_counts: list[DaskDataFrame] = []
         for pair_ordinal, pair in enumerate(pairs):
             points = sdata.points[pair.points_name]
-            # Lazily map every point to the nonzero label at its rounded pixel.
-            # The result contains one (feature, instance) row per assigned
-            # point. The source class column is validated against the panel
-            # before assignment and is not carried through it: the panel's
-            # class axes later select the columns of X and of each
-            # non-expression class matrix. Coordinates, outside points and background assignments
-            # are omitted; aggregation into compact (instance, feature, count)
-            # rows happens below.
+            # Lazily map every point to the nonzero label of the pixel that
+            # contains it. The result contains one (feature, instance) row per
+            # assigned point. The source class column is validated against the
+            # panel before assignment and is not carried through it: the
+            # panel's class axes later select the columns of X and of each
+            # non-expression class matrix. Coordinates, outside points and
+            # background assignments are omitted; aggregation into compact
+            # (instance, feature, count) rows happens below.
             assigned_points = _assign_points_to_labels(
                 se=_get_spatial_element(sdata, element_name=pair.labels_name),
                 ddf=points,
@@ -979,9 +979,10 @@ def _assign_points_to_labels(
     The supplied transformation maps intrinsic source point coordinates through
     their selected shared coordinate system into the intrinsic pixel frame of
     ``se``. It is applied vectorially within each points partition before the
-    resulting continuous labels coordinates are rounded once to integer pixel
-    indices. Source point-coordinate columns remain unchanged; collision-safe
-    temporary columns carry labels-local lookup coordinates.
+    resulting continuous labels coordinates are floored once to the integer
+    indices of the pixels that contain them: pixel ``j`` covers ``[j, j + 1)``,
+    as in spatialdata. Source point-coordinate columns remain unchanged;
+    collision-safe temporary columns carry labels-local lookup coordinates.
 
     ::
 
@@ -992,7 +993,7 @@ def _assign_points_to_labels(
                 |
                 v
         continuous coordinates in (x, y[, z]) order
-                | reorder and round once
+                | reorder and floor once
                 v
         temporary columns in labels-array order: (y, x) or (z, y, x)
         (__harpy_labels_y/x or __harpy_labels_z/y/x)
@@ -1063,7 +1064,7 @@ def _assign_points_to_labels(
     --------
     With ``value_key="gene"``, the raster lookup conceptually transforms
     individual input points as follows. ``cell_ID`` contains the label value at
-    the transformed and rounded intrinsic labels coordinate::
+    the pixel that contains the transformed intrinsic labels coordinate::
 
         input points                  assigned points
         x     y    gene               gene    cell_ID
@@ -1112,7 +1113,7 @@ def _assign_points_to_labels(
 
     projected = ddf[value_keys]
     occupied_columns = set(projected.columns)
-    # Reserve collision-safe temporary columns for the transformed, rounded
+    # Reserve collision-safe temporary columns for the transformed, floored
     # coordinates in labels-array order: (y, x) or (z, y, x). These columns
     # are used only for chunk routing and lookup; source coordinates remain unchanged.
     label_local_coordinate_keys = []
@@ -1211,7 +1212,7 @@ def _classify_points_by_label_block(
 
     Source point coordinates remain unchanged. The affine matrix produces
     intrinsic labels coordinates in canonical ``(x, y[, z])`` order. These are
-    reordered into labels-array order, rounded once, and stored in the temporary
+    reordered into labels-array order, floored once, and stored in the temporary
     columns ``label_local_coordinate_keys``, which follow ``(y, x)`` or
     ``(z, y, x)``. The coordinates are filtered against the complete raster
     extent and converted to a row-major ``block_id_key`` using the irregular
@@ -1226,7 +1227,7 @@ def _classify_points_by_label_block(
         labels shape: (y=5, x=7)
         boundaries:   y=(0, 2, 5), x=(0, 3, 5, 7)
 
-        rounded (y, x)    retained?
+        floored (y, x)    retained?
         (0, 0)            yes
         (4, 6)            yes
         (5, 2)            no: y upper bound is exclusive
@@ -1250,16 +1251,19 @@ def _classify_points_by_label_block(
         raise ValueError("Transformed labels coordinates must be finite.")
     # Affine output is (x, y[, z]); reversing once aligns every following
     # operation with the labels array and chunk order (y, x) or (z, y, x).
-    rounded_coordinates = np.rint(labels_coordinates[:, ::-1])
+    # Pixel j covers [j, j + 1) in intrinsic coordinates, as in spatialdata,
+    # hp.im.rasterize and hp.im.add_grid_labels, so the pixel that contains a
+    # point is the floor of its coordinate.
+    pixel_indices = np.floor(labels_coordinates[:, ::-1])
 
     # First filter against the complete raster; internal boundaries are used
     # below to classify surviving points into individual labels chunks.
     inside = np.ones(len(result), dtype=bool)
-    for coordinates, axis_boundaries in zip(rounded_coordinates.T, boundaries, strict=True):
+    for coordinates, axis_boundaries in zip(pixel_indices.T, boundaries, strict=True):
         inside &= (coordinates >= axis_boundaries[0]) & (coordinates < axis_boundaries[-1])
 
     result = result.loc[inside].copy()
-    for key, coordinates in zip(label_local_coordinate_keys, rounded_coordinates.T, strict=True):
+    for key, coordinates in zip(label_local_coordinate_keys, pixel_indices.T, strict=True):
         result[key] = coordinates[inside].astype(np.int64, copy=False)
     if result.empty:
         result[block_id_key] = pd.Series(index=result.index, dtype=np.int64)

@@ -43,9 +43,10 @@ _SOURCE_DTYPES = {
     "x": "float64",
     "y": "float64",
 }
-# Breaks the tie of whole-number AtoMx coordinates, which lie on a pixel boundary, towards the pixel AtoMx
-# assigns them to. AtoMx writes 2 decimals; 1e-6 pixel is far below that, and far above the spacing of
-# float64 at mosaic coordinates.
+# Keeps on the pixel AtoMx assigns them to the coordinates that would otherwise fall on a neighbouring
+# pixel: points on a FOV's far edge, and whole-number coordinates on a flipped axis, which lie on a pixel
+# boundary. AtoMx writes 2 decimals; 1e-6 pixel is far below that, and far above the spacing of float64
+# at mosaic coordinates.
 _TIE_EPSILON = 1e-6
 
 
@@ -64,10 +65,10 @@ def _add_transcript_points(
     """Add one backed, out-of-core transcript points element per mosaic.
 
     Only transcript CSVs selected by ``preview`` are read. Each FOV's local
-    coordinates are converted from AtoMx's pixel corners to Harpy's pixel
-    centers, oriented exactly like its raster tile, and translated into its
-    mosaic-local canvas. The resulting Dask DataFrames remain lazy until
-    SpatialData writes them as partitioned Parquet inside the backing store.
+    coordinates keep AtoMx's pixel corners, are oriented exactly like its raster
+    tile, and are translated into its mosaic-local canvas. The resulting Dask
+    DataFrames remain lazy until SpatialData writes them as partitioned Parquet
+    inside the backing store.
 
     The vendor ``CellId`` and CSV ``fov`` columns are deliberately excluded at
     parse time. Instance assignment is a downstream spatial operation against
@@ -375,8 +376,8 @@ def _normalize_transcript_partition(
             "coordinates."
         )
     origin_y, origin_x = tile_origin
-    x = _to_pixel_centers(source_x, tile_width, flip=flip_x)
-    y = _to_pixel_centers(source_y, tile_height, flip=flip_y)
+    x = _to_pixel_corners(source_x, tile_width, flip=flip_x)
+    y = _to_pixel_corners(source_y, tile_height, flip=flip_y)
 
     result = frame.drop(columns=["x", "y"]).rename(columns=_SOURCE_TO_OUTPUT)
     result["gene"] = result["gene"].astype(pd.CategoricalDtype(categories=gene_categories))
@@ -388,13 +389,18 @@ def _normalize_transcript_partition(
     return result[[*_OUTPUT_COLUMNS, *extras]]
 
 
-def _to_pixel_centers(source: np.ndarray, size: int, *, flip: bool) -> np.ndarray:
-    """Convert AtoMx FOV-local coordinates along one axis from pixel corners to Harpy's pixel centers.
+def _to_pixel_corners(source: np.ndarray, size: int, *, flip: bool) -> np.ndarray:
+    """Map AtoMx FOV-local coordinates along one axis to the FOV's pixels, flipped if needed.
 
-    AtoMx measures from pixel corners: pixel ``j`` spans ``[j, j + 1)``, and it assigns a coordinate of
-    exactly ``size`` to the last pixel. Harpy centers pixel ``j`` on ``j``, so the result rounds, with
-    :func:`numpy.rint`, to the pixel AtoMx assigns the point to. With ``flip``, pixel ``j`` becomes
-    ``size - 1 - j``, as the FOV's raster tile is flipped by index.
+    AtoMx measures from pixel corners, as spatialdata and Harpy do: pixel ``j`` spans ``[j, j + 1)``,
+    and AtoMx assigns a coordinate of exactly ``size`` to the last pixel. The result keeps that
+    convention, so its floor is the pixel AtoMx assigns the point to. With ``flip``, pixel ``j``
+    becomes ``size - 1 - j``, as the FOV's raster tile is flipped by index.
     """
-    centers = np.where(source == size, size - 1, source - 0.5 + _TIE_EPSILON)
-    return size - 1 - centers if flip else centers
+    # The edge belongs to the last pixel.
+    inside = np.minimum(source, size - _TIE_EPSILON)
+    if not flip:
+        return inside
+    # Mirroring turns [j, j + 1) into (size - 1 - j, size - j]; the epsilon moves whole-number
+    # coordinates, now on the right boundary, back into the mirrored pixel size - 1 - j.
+    return size - inside - _TIE_EPSILON

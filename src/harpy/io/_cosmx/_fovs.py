@@ -8,9 +8,9 @@ from spatialdata import SpatialData
 from spatialdata.models import TableModel, get_table_keys
 from spatialdata.transformations import get_transformation
 
-from harpy.io._cosmx._constants import _FOV_BOUNDS_KEY, _MOSAIC_KEY, _SAMPLE_ID_KEY
+from harpy.io._cosmx._constants import _FOV_BOUNDS_KEY, _MOSAIC_KEY
 from harpy.metadata._coordinate_systems import _coordinate_system_records, get_element_coordinate_system
-from harpy.metadata._registry import _COORDINATE_SYSTEMS_METADATA_KEY, _HARPY_METADATA_KEY
+from harpy.metadata._registry import _COORDINATE_SYSTEMS_METADATA_KEY, _HARPY_METADATA_KEY, _SAMPLE_ID_KEY
 from harpy.table.canonical_centers import CANONICAL_OBSM_KEY
 
 

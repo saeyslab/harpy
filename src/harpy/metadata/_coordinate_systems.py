@@ -1,16 +1,18 @@
-"""Find the coordinate systems that Harpy records metadata for, and the one of an element."""
+"""Find the coordinate systems with Harpy metadata, the one of an element, and its pixel size."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from copy import deepcopy
+from numbers import Real
 from typing import Any
 
+import numpy as np
 import pandas as pd
 from spatialdata import SpatialData
 from spatialdata.transformations import get_transformation
 
-from harpy.metadata._registry import _COORDINATE_SYSTEMS_METADATA_KEY, _HARPY_METADATA_KEY
+from harpy.metadata._registry import _COORDINATE_SYSTEMS_METADATA_KEY, _HARPY_METADATA_KEY, _MICRONS_PER_UNIT_KEY
 
 # The name of the index of get_coordinate_system_metadata.
 _INDEX_NAME = "coordinate_system"
@@ -139,6 +141,79 @@ def get_element_coordinate_system(sdata: SpatialData, element_name: str) -> str 
     return matches[0] if matches else None
 
 
+def get_element_microns_per_pixel(sdata: SpatialData, element_name: str) -> dict[str, float]:
+    """Return the pixel size of an element in micrometers, along y and x.
+
+    The record of the element's coordinate system, the one that
+    :func:`harpy.get_element_coordinate_system` returns, holds
+    ``microns_per_unit``, the micrometers per unit of that coordinate system.
+    The element's transformation to it gives the units per pixel, and their
+    product is the pixel size. It differs from ``microns_per_unit`` for an
+    element that is not on the coordinate system's pixel grid, such as labels
+    at 1 µm per pixel in a coordinate system in pixels of 0.172 µm::
+
+        labels  s1_cell_labels   {"s1": Scale([5.814, 5.814])}
+        record  "s1"             {"microns_per_unit": 0.172, ...}
+            -> {"y": 1.0, "x": 1.0}
+
+    Parameters
+    ----------
+    sdata
+        SpatialData object with the element.
+    element_name
+        Name of an image, labels, points or shapes element of ``sdata``. For
+        points and shapes, a pixel is a unit of their coordinates.
+
+    Returns
+    -------
+    dict[str, float]
+        The micrometers per pixel along ``"y"`` and ``"x"``, of the
+        full-resolution scale of a multiscale element. A rotation in the
+        transformation does not change them.
+
+    Raises
+    ------
+    ValueError
+        If the element has no transformation to a coordinate system with Harpy
+        metadata, or that metadata has no positive, finite
+        ``microns_per_unit``; and in the cases that
+        :func:`harpy.get_element_coordinate_system` raises.
+
+    Examples
+    --------
+    .. code-block:: python
+
+        hp.get_element_microns_per_pixel(sdata, "s1_cell_labels")  # {"y": 1.0, "x": 1.0}
+    """
+    coordinate_system = get_element_coordinate_system(sdata, element_name)
+    if coordinate_system is None:
+        raise ValueError(
+            f"Element {element_name!r} has no transformation to a coordinate system with Harpy metadata, so its "
+            "pixel size is unknown. Give it the transformations of the element it was derived from, or a "
+            f"transformation to a coordinate system whose Harpy metadata records {_MICRONS_PER_UNIT_KEY!r}."
+        )
+    microns_per_unit = _coordinate_system_records(sdata)[coordinate_system].get(_MICRONS_PER_UNIT_KEY)
+    if (
+        isinstance(microns_per_unit, bool)
+        or not isinstance(microns_per_unit, Real)
+        or not np.isfinite(microns_per_unit)
+        or microns_per_unit <= 0
+    ):
+        raise ValueError(
+            f"The Harpy metadata of coordinate system {coordinate_system!r}, to which element {element_name!r} has "
+            f"a transformation, holds {_MICRONS_PER_UNIT_KEY!r} {microns_per_unit!r}, but the pixel size needs a "
+            f"positive, finite number. Record it in sdata.attrs[{_HARPY_METADATA_KEY!r}]"
+            f"[{_COORDINATE_SYSTEMS_METADATA_KEY!r}][{coordinate_system!r}][{_MICRONS_PER_UNIT_KEY!r}]."
+        )
+    matrix = get_transformation(sdata[element_name], to_coordinate_system=coordinate_system).to_affine_matrix(
+        input_axes=("x", "y"), output_axes=("x", "y")
+    )
+    # Column j of the linear part is the step in the coordinate system of one pixel along axis j of
+    # the element; its length is the units per pixel along that axis, also under a rotation.
+    units_per_pixel_x, units_per_pixel_y = np.linalg.norm(matrix[:2, :2], axis=0)
+    return {"y": float(microns_per_unit * units_per_pixel_y), "x": float(microns_per_unit * units_per_pixel_x)}
+
+
 def validate_coordinate_system_metadata(sdata: SpatialData) -> None:
     """Validate the Harpy metadata of the coordinate systems of ``sdata``, without modifying it.
 
@@ -159,8 +234,11 @@ def validate_coordinate_system_metadata(sdata: SpatialData) -> None:
 
     The fields of the metadata belong to its writer, which validates them:
     :func:`harpy.io.validate_cosmx_store` calls this function, then checks the
-    fields that :func:`harpy.io.cosmx` writes. Without Harpy metadata of
-    coordinate systems, ``sdata`` is valid.
+    fields that :func:`harpy.io.cosmx` writes. One field has a meaning that
+    Harpy defines: a record that gives a pixel size records it as
+    ``microns_per_unit``, the micrometers per unit of its coordinate system,
+    which :func:`harpy.get_element_microns_per_pixel` reads. Without Harpy
+    metadata of coordinate systems, ``sdata`` is valid.
 
     Parameters
     ----------

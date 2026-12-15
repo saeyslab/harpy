@@ -15,6 +15,10 @@ _LABELS_METADATA_KEY = "labels"
 _POINTS_METADATA_KEY = "points"
 _FEATURE_PANELS_METADATA_KEY = "feature_panels"
 _COORDINATE_SYSTEMS_METADATA_KEY = "coordinate_systems"
+# Fields of a coordinate-system record that every reader writes. Harpy reads microns_per_unit
+# itself, in get_element_microns_per_pixel.
+_SAMPLE_ID_KEY = "sample_id"
+_MICRONS_PER_UNIT_KEY = "microns_per_unit"
 _METADATA_REGISTRIES = (
     _IMAGES_METADATA_KEY,
     _LABELS_METADATA_KEY,
