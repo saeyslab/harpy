@@ -1,5 +1,6 @@
 """Read the DRAGEN output of one StrataMap sample into a SpatialData object."""
 
+import glob
 import re
 import warnings
 from pathlib import Path
@@ -22,6 +23,12 @@ from spatialdata.transformations import BaseTransformation
 from harpy import __version__
 from harpy.image._image import add_image, add_labels
 from harpy.image._rasterize import rasterize
+from harpy.io._staging import (
+    _publish_staging_store,
+    _remove_generated_path,
+    _unique_sibling,
+    _validate_replaceable_output,
+)
 from harpy.io._stratamap._contours import read_contours
 from harpy.io._stratamap._coordinates import CoordinateSystems
 from harpy.io._stratamap._counts import parse_cell_ids, read_cell_key, read_counts
@@ -70,6 +77,8 @@ _TRANSCRIPTS_NAME = "transcripts"  # the points, one per UMI, as in Harpy's othe
 _DRAGEN_SPOT_NAME = "raw"
 _DRAGEN_CELL_NAME = "cell_binned"
 _DRAGEN_BIN_NAME = "grid_binned_{bin_size}um"
+# The reader in harpy.provenance of the stores it writes: overwrite replaces only such a store.
+_READER = "stratamap"
 
 
 def stratamap(
@@ -143,11 +152,11 @@ def stratamap(
     spatial_key
         Key of ``.obsm`` with the positions (x, y). Must not be ``X_dragen_umap``.
     output
-        Path of the zarr store that backs the result. If None, all data is held in memory, tens of
-        GB for a whole sample. If given, the tables are lazy; load one with ``AnnData.to_memory``
-        for functions that need it in memory, such as ``hp.tb.bin_counts``.
+        Path of the zarr store that backs the result. If None, all data is held in memory. If
+        given, the tables are lazy. A failed read leaves no store at `output`.
     overwrite
-        If True, overwrite `output` if it exists.
+        If True, replace `output` if it exists and was written by this reader. A failed read keeps
+        it unchanged.
     chunks
         Chunk size along y and x of the images and labels.
     spot_radius
@@ -226,6 +235,66 @@ def stratamap(
     :func:`harpy.get_coordinate_system_metadata` returns the record as a table, and
     :func:`harpy.get_element_coordinate_system` returns ``<dataset_id>`` for every element.
     """
+    staging = None
+    output_exists = False
+    if output is not None:
+        output = Path(output).expanduser().resolve()
+        output_exists = output.exists()
+        if output_exists and not overwrite:
+            raise FileExistsError(f"StrataMap output already exists: {output}. Pass overwrite=True to replace it.")
+        if output_exists:
+            _validate_replaceable_output(output, reader=_READER, reader_name="StrataMap")
+        # Write into a hidden staging store next to `output`, and replace `output` with it only once
+        # the sample is read completely: a failed read then leaves no partial store, and keeps an
+        # existing one.
+        output.parent.mkdir(parents=True, exist_ok=True)
+        staging = _unique_sibling(output, reader=_READER, purpose="staging")
+    try:
+        sdata = _read_stratamap(
+            path,
+            dataset_id=dataset_id,
+            spot_table=spot_table,
+            transcripts=transcripts,
+            cell_table=cell_table,
+            cell_boundaries=cell_boundaries,
+            nucleus_boundaries=nucleus_boundaries,
+            bin_table=bin_table,
+            clusters=clusters,
+            instance_key=instance_key,
+            region_key=region_key,
+            spatial_key=spatial_key,
+            output=staging,
+            chunks=chunks,
+            spot_radius=spot_radius,
+        )
+        if staging is None:
+            return sdata
+        return _publish_staging_store(staging, output, reader=_READER, replace_existing=output_exists)
+    except Exception:
+        if staging is not None:
+            _remove_generated_path(staging)
+        raise
+
+
+def _read_stratamap(
+    path: str | Path,
+    *,
+    dataset_id: str | None,
+    spot_table: bool,
+    transcripts: bool,
+    cell_table: bool,
+    cell_boundaries: bool,
+    nucleus_boundaries: bool,
+    bin_table: bool,
+    clusters: bool,
+    instance_key: str,
+    region_key: str,
+    spatial_key: str,
+    output: Path | None,
+    chunks: int,
+    spot_radius: float,
+) -> SpatialData:
+    """Read the sample as `stratamap` documents it, backed by a new store at `output` if not None."""
     _check_keys(instance_key, region_key, spatial_key)
     if (spot_table or transcripts) and (not np.isfinite(spot_radius) or spot_radius <= 0):
         raise ValueError("spot_radius must be finite and positive")
@@ -257,7 +326,8 @@ def stratamap(
     spot_dir = path / f"{prefix}_{_DRAGEN_SPOT_NAME}"
     cell_dir = path / f"{prefix}_{_DRAGEN_CELL_NAME}"
     nucleus_csv = path / f"{prefix}_nuclei_contour_coords.csv"
-    cell_csvs = sorted(path.glob(f"{prefix}_Expanded_*um_cell_contour_coords.csv"))
+    # The sample ID is escaped, as it can hold characters that glob reads as a pattern, such as '['.
+    cell_csvs = sorted(path.glob(f"{glob.escape(prefix)}_Expanded_*um_cell_contour_coords.csv"))
     bin_dirs = _bin_dirs(path, prefix) if bin_table else {}
     icm_archive = path / f"{prefix}_ICM.tar.gz"
     # DRAGEN clustered the cells and the bins, but not the spots. The ICM archive names the files
@@ -292,7 +362,7 @@ def stratamap(
 
     sdata = SpatialData()
     if output is not None:
-        sdata.write(output, overwrite=overwrite)
+        sdata.write(output)
         sdata = read_zarr(output)
 
     with tifffile.TiffFile(tiff_paths[0]) as tif:
@@ -436,7 +506,7 @@ def stratamap(
         )
 
     # The facts of the sample are recorded once, in the record of its pixel coordinate system.
-    _harpy_metadata(sdata.attrs)[_PROVENANCE_METADATA_KEY] = {"reader": "stratamap", "reader_version": __version__}
+    _harpy_metadata(sdata.attrs)[_PROVENANCE_METADATA_KEY] = {"reader": _READER, "reader_version": __version__}
     _metadata_registry(sdata.attrs, _COORDINATE_SYSTEMS_METADATA_KEY)[dataset_id] = {
         **cs.harpy_metadata(),
         "dragen_prefix": prefix,
@@ -500,7 +570,7 @@ def _check_found(requested: bool, flags: str | tuple[str, ...], found: bool, wha
 def _bin_dirs(path: Path, prefix: str) -> dict[int, Path]:
     """Return the folders '<prefix>_grid_binned_<N>um' in `path`, keyed by bin size N, ascending."""
     bin_dirs = {}
-    for folder in path.glob(f"{prefix}_grid_binned_*um"):
+    for folder in path.glob(f"{glob.escape(prefix)}_grid_binned_*um"):
         match = re.fullmatch(rf"{re.escape(prefix)}_grid_binned_(\d+)um", folder.name)
         if match and folder.is_dir():
             bin_dirs[int(match[1])] = folder
