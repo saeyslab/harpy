@@ -189,8 +189,9 @@ def stratamap(
       ``.obsm["X_dragen_umap"]`` and, in ``.uns["dragen"]["tertiary_args"]``, the parameters.
       Cells and bins that DRAGEN filtered out before clustering have no cluster and a NaN UMAP.
 
-    The images, the spot labels and the cell and nucleus labels are multiscale: each pyramid
-    halves its image until the longest side is at most 1024 pixels. Harpy's image functions need
+    The images, the spot labels and the cell and nucleus labels are multiscale when their longest
+    side exceeds 1024 pixels: each pyramid halves the element until its longest side is at most
+    1024 pixels. The tissue mask and the bin labels are single-scale. Harpy's image functions need
     elements whose transformation is a translation: in ``<dataset_id>`` the full-resolution image
     and the spot labels, in ``<dataset_id>_micron`` the 1 µm image, the tissue mask and the cell
     and nucleus labels.
