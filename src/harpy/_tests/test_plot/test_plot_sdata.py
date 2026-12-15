@@ -39,7 +39,7 @@ def _prep_sdata(
     )
     adata.obs[instance_key] = instances.values
     adata.obs[obs_column] = RNG.choice(["a", "b", "c"], size=adata.n_obs)
-    adata.obs[obs_column][:3] = ["a", "b", "c"]
+    adata.obs.loc[adata.obs_names[:3], obs_column] = ["a", "b", "c"]
     adata.obs[region_key] = labels_name
     table = TableModel.parse(
         adata=adata,
