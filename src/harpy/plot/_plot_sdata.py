@@ -258,7 +258,7 @@ def plot_sdata(
             if (
                 color is not None
                 and color in sdata_to_plot[table_name].obs
-                and pd.api.types.is_categorical_dtype(sdata_to_plot[table_name].obs[color])
+                and isinstance(sdata_to_plot[table_name].obs[color].dtype, pd.CategoricalDtype)
             ):
                 sdata_to_plot[table_name].obs[color] = (
                     sdata_to_plot[table_name].obs[color].cat.remove_unused_categories()

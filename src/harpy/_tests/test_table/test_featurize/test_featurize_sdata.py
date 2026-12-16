@@ -168,7 +168,7 @@ def test_featurize_sdata_blobs(sdata: SpatialData, tmp_path: Path, store_interme
     )
     sdata[table_name].uns.pop(TableModel.ATTRS_KEY)
     sdata[table_name]
-    sdata[table_name].obs.rename(columns={"instance_id": _INSTANCE_KEY, "region": _REGION_KEY}, inplace=True)
+    sdata[table_name].obs = sdata[table_name].obs.rename(columns={"instance_id": _INSTANCE_KEY, "region": _REGION_KEY})
 
     sdata = add_table(
         sdata,

@@ -1,4 +1,5 @@
 import importlib.util
+from contextlib import ExitStack
 
 import dask
 import numpy as np
@@ -21,33 +22,28 @@ def test_flowsom(sdata_blobs, client):
 
     batch_model = fs.models.BatchFlowSOMEstimator
 
-    if client:
-        cluster = LocalCluster(
-            n_workers=1,
-            threads_per_worker=4,
+    with ExitStack() as stack:
+        dask_client = None
+        if client:
+            # Closed when the block ends, also if flowsom raises: otherwise the client stays Dask's default
+            # scheduler for the later tests of this process.
+            cluster = stack.enter_context(LocalCluster(n_workers=1, threads_per_worker=4))
+            dask_client = stack.enter_context(Client(cluster))
+
+        sdata_blobs, fsom, mapping = flowsom(
+            sdata_blobs,
+            image_name=[image_name],
+            output_cluster_labels_name=[f"{image_name}_clusters"],
+            output_metacluster_labels_name=[f"{image_name}_metaclusters"],
+            channels=channels,
+            fraction=fraction,
+            n_clusters=20,
+            random_state=100,
+            chunks=(1, 200, 200),
+            model=batch_model,
+            client=dask_client,
+            overwrite=True,
         )
-
-        client = Client(cluster)
-    else:
-        client = None
-
-    sdata_blobs, fsom, mapping = flowsom(
-        sdata_blobs,
-        image_name=[image_name],
-        output_cluster_labels_name=[f"{image_name}_clusters"],
-        output_metacluster_labels_name=[f"{image_name}_metaclusters"],
-        channels=channels,
-        fraction=fraction,
-        n_clusters=20,
-        random_state=100,
-        chunks=(1, 200, 200),
-        model=batch_model,
-        client=client,
-        overwrite=True,
-    )
-
-    if client is not None:
-        client.close()
 
     assert f"{image_name}_clusters" in sdata_blobs.labels
     assert f"{image_name}_metaclusters" in sdata_blobs.labels

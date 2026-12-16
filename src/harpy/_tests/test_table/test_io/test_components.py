@@ -375,13 +375,13 @@ def test_adapters_share_component_validation(make_table_io_store, backed, proble
     elif problem == "annotation_type":
         table.uns[TableModel.ATTRS_KEY] = []
     elif problem == "missing_identity_column":
-        table.obs.drop(columns="region", inplace=True)
+        table.obs = table.obs.drop(columns="region")
     elif problem == "duplicate_obs_columns":
         # Duplicates outside the identity columns must not disappear unnoticed
         # when preparation selects just the region and instance columns.
         table.obs["extra_a"] = 0
         table.obs["extra_b"] = 1
-        table.obs.rename(columns={"extra_a": "extra", "extra_b": "extra"}, inplace=True)
+        table.obs = table.obs.rename(columns={"extra_a": "extra", "extra_b": "extra"})
     elif problem == "overlap":
         options["delete"] = [("obsm", "new")]
     else:

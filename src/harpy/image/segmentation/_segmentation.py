@@ -204,14 +204,6 @@ def segment(
         from spatialdata import read_zarr
         from dask.distributed import LocalCluster, Client
 
-        cluster = LocalCluster(
-            n_workers=1,
-            threads_per_worker=1,
-        )
-        client = Client(cluster)
-
-        print(client.dashboard_link)
-
         sdata = hp.datasets.resolve_example()
 
         # Write to a Zarr store for optimal performance
@@ -221,18 +213,20 @@ def segment(
         )
         sdata = read_zarr(sdata.path)
 
-        sdata = hp.im.segment(
-            sdata,
-            image_name="raw_image",
-            crd=hp.SpatialBounds(x=(1000, 2000), y=(3000, 4000)),  # only segment a crop
-            output_labels_name="segmentation_mask_computed",
-            output_shapes_name=None,
-            model=hp.im.cellpose_callable,
-            # Keyword arguments passed to the model
-            flow_threshold=0.8,
-        )
+        # The cluster and client are closed when the block ends, also if segmentation raises.
+        with LocalCluster(n_workers=1, threads_per_worker=1) as cluster, Client(cluster) as client:
+            print(client.dashboard_link)
 
-        client.close()
+            sdata = hp.im.segment(
+                sdata,
+                image_name="raw_image",
+                crd=hp.SpatialBounds(x=(1000, 2000), y=(3000, 4000)),  # only segment a crop
+                output_labels_name="segmentation_mask_computed",
+                output_shapes_name=None,
+                model=hp.im.cellpose_callable,
+                # Keyword arguments passed to the model
+                flow_threshold=0.8,
+            )
 
         hp.pl.plot_sdata(
             sdata,

@@ -372,7 +372,8 @@ def merscope(
                 adata = ad.AnnData(data.loc[:, is_gene], dtype=data.values.dtype, obs=obs)
                 adata.obs.index.name = MerscopeKeys.METADATA_CELL_KEY
                 adata.obs.index = adata.obs.index.astype(str)
-                adata.obs.reset_index(inplace=True)
+                # A string index, as AnnData expects: reset_index gives a numeric one.
+                adata.obs = adata.obs.reset_index().rename(index=str)
                 adata.X = csr_matrix(adata.X)
 
                 adata = _merge_adata_and_shapes(adata=adata, shapes=shapes, instance_key=instance_key)
@@ -441,7 +442,8 @@ def merscope(
                     )
                 adata_preprocessed.obs.index.name = MerscopeKeys.METADATA_CELL_KEY
                 adata_preprocessed.obs.index = adata_preprocessed.obs.index.astype(str)
-                adata_preprocessed.obs.reset_index(inplace=True)
+                # A string index, as AnnData expects: reset_index gives a numeric one.
+                adata_preprocessed.obs = adata_preprocessed.obs.reset_index().rename(index=str)
                 # sanity check (we do not want cells in adata_preprocessed that are not in unprocessed adata)
                 missing = adata_preprocessed.obs[MerscopeKeys.METADATA_CELL_KEY][
                     ~adata_preprocessed.obs[MerscopeKeys.METADATA_CELL_KEY].isin(
@@ -568,7 +570,7 @@ def _add_shapes(
             f"Please choose an 'instance_key' that is not one of: {list(gdf.columns)}"
         )
     gdf[instance_key] = range(1, len(gdf) + 1)
-    gdf.set_index(instance_key, inplace=True)
+    gdf = gdf.set_index(instance_key)
 
     if MerscopeKeys.METADATA_CELL_KEY not in gdf.columns:
         raise ValueError(
@@ -649,7 +651,7 @@ def _merge_adata_and_shapes(adata: ad.AnnData, shapes: gpd.GeoDataFrame, instanc
             raise ValueError(
                 f"The name of the index of the polygons should be '{instance_key}', but found '{shapes.index.name}'. Please report this."
             )
-        shapes.reset_index(inplace=True)
+        shapes = shapes.reset_index()
 
     if not shapes[instance_key].is_unique:
         raise ValueError(f"Column of shapes holding the instance key '{instance_key}' should be unique.")

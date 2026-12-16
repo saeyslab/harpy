@@ -4,7 +4,7 @@ requires = [ "hatchling" ]
 
 [project]
 name = "harpy-analysis"
-version = "0.5.4"
+version = "0.6.0"
 description = "single-cell spatial omics analysis that makes you happy."
 readme = "README.md"
 requires-python = ">=3.12,<3.15"
@@ -60,7 +60,8 @@ dependencies = [
     "lazy-loader>=0.4",
     "spatialdata_io>=0.7.0",
     "spatialdata-plot",
-    "flowsom",
+    # 0.2.3 is the first release that works with pandas 3
+    "flowsom>=0.2.3",
     # compiled kernels of the moment aggregation
     "numba>=0.64.0",
     # lock example-dataset downloads shared by parallel processes
@@ -99,8 +100,9 @@ opencv = [
 ]
 # additional UI or CLI interfaces
 spatiato = [
-    "napari[all]>=0.7.1",
-    "spatiato>=0.2.0",
+    "napari[all]>=0.10.0",
+    # 0.4.0 is the first release that allows pandas 3
+    "spatiato>=0.4.0",
 ]
 # Former name of the spatiato extra, kept so that existing installs keep working.
 napari = [

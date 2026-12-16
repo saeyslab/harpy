@@ -87,10 +87,7 @@ def test_add_table_change_region_instance_keys(annotated_sdata: SpatialData, rec
     # test if we can update the name of the instance and region keys.
     new_instance_key = "instance_key_test"
     new_region_key = "region_key_test"
-    adata.obs.rename(
-        columns={_REGION_KEY: new_region_key, _INSTANCE_KEY: new_instance_key},
-        inplace=True,
-    )
+    adata.obs = adata.obs.rename(columns={_REGION_KEY: new_region_key, _INSTANCE_KEY: new_instance_key})
     # need to pop the spatialdata_attrs, otherwise harpy will complain that new region key does not match the old region key
     adata.uns.pop(TableModel.ATTRS_KEY, None)
 
