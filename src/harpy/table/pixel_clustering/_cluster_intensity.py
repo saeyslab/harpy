@@ -162,7 +162,7 @@ def cluster_intensity_SOM(
     df = df.groupby(instance_key).sum()
     df = df.sort_index()
     df_obs = sdata.tables[output_table_name].obs.copy()
-    df_obs = df_obs.groupby(instance_key).sum(instance_size_key)
+    df_obs = df_obs.groupby(instance_key)[[instance_size_key]].sum()
     df_obs = df_obs.sort_index()
     df = df * (100 / df_obs.values)
 
