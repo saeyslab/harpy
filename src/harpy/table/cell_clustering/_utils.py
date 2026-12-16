@@ -29,14 +29,14 @@ def _export_to_ark_format(
     clustering_key = ClusteringKey._CLUSTERING_KEY.value
     metaclustering_key = ClusteringKey._METACLUSTERING_KEY.value
     df_cell_som_cluster_count_avg = sdata.tables[table_name].uns[clustering_key].copy()
-    df_cell_som_cluster_count_avg.reset_index(inplace=True)
+    df_cell_som_cluster_count_avg = df_cell_som_cluster_count_avg.reset_index()
     log.warning(
         "Increasing cell cluster IDs (SOM cluster and meta cluster IDs) with +1 for visualization. The underlying dataframe in the SpatialData object remains unchanges."
     )
     df_cell_som_cluster_count_avg[clustering_key] += 1
     df_cell_som_cluster_count_avg[metaclustering_key] += 1
-    df_cell_som_cluster_count_avg.rename(
-        columns={clustering_key: "cell_som_cluster", metaclustering_key: "cell_meta_cluster"}, inplace=True
+    df_cell_som_cluster_count_avg = df_cell_som_cluster_count_avg.rename(
+        columns={clustering_key: "cell_som_cluster", metaclustering_key: "cell_meta_cluster"}
     )
     if output is not None:
         output_file = os.path.join(output, "cell_som_cluster_count_avg.csv")
@@ -48,7 +48,7 @@ def _export_to_ark_format(
     for _key in [clustering_key, metaclustering_key]:
         if f"{_key}_channels" in sdata.tables[table_name].uns:
             df = sdata.tables[table_name].uns[f"{_key}_channels"].copy()
-            df.reset_index(inplace=True)
+            df = df.reset_index()
             log.warning(
                 "Increasing cell cluster IDs (SOM cluster and meta cluster IDs) with +1 for visualization. The underlying dataframe in the SpatialData object remains unchanges."
             )
@@ -58,8 +58,8 @@ def _export_to_ark_format(
             df[metaclustering_key] = df[metaclustering_key].astype(int)
             df[metaclustering_key] += 1
             if _key == clustering_key:
-                df.rename(columns={clustering_key: "cell_som_cluster"}, inplace=True)
-            df.rename(columns={metaclustering_key: "cell_meta_cluster"}, inplace=True)
+                df = df.rename(columns={clustering_key: "cell_som_cluster"})
+            df = df.rename(columns={metaclustering_key: "cell_meta_cluster"})
             df["cell_meta_cluster_rename"] = df[
                 "cell_meta_cluster"
             ]  # need to add this dummy column otherwise not able to visualize in ark

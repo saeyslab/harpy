@@ -119,8 +119,9 @@ def _plot_snr_ratio(df, ax, color, text_list):
             i_color = color
         ax.scatter(row["signal"], row["snr"], color=i_color)
         # use textalloc to add channel names
-    x = df["signal"]
-    y = df["snr"]
+    # Arrays, as textalloc indexes them by position.
+    x = df["signal"].to_numpy()
+    y = df["snr"].to_numpy()
     ta.allocate(ax, x=x, y=y, text_list=text_list, x_scatter=x, y_scatter=y)
     # ax.set_xlabel("Signal intensity")
     # ax.set_ylabel("Signal-to-noise ratio")

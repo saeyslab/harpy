@@ -342,7 +342,7 @@ def test_backed_update_checks_all_attached_observations_before_staging(regional_
     if change == "unselected_order":
         table.obs.loc[["cell-0", "cell-4"], "instance"] = [2, 1]
     elif change == "keys":
-        table.obs.rename(columns={"region": "sample"}, inplace=True)
+        table.obs = table.obs.rename(columns={"region": "sample"})
         table.uns[TableModel.ATTRS_KEY][TableModel.REGION_KEY_KEY] = "sample"
     else:
         table.uns[TableModel.ATTRS_KEY][TableModel.REGION_KEY] = ["A"]

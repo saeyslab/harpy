@@ -435,6 +435,6 @@ def _mask_to_polygons_skimage(mask: Array, z_slice=None, instance_key: str = _IN
     gdf = GeoDataFrame([_dissolve_on_overlaps(*item) for item in gdf.groupby("label")], columns=["label", "geometry"])
     gdf.index = gdf["label"].astype(mask.dtype)
     gdf.index.name = instance_key
-    gdf.drop("label", axis=1, inplace=True)
+    gdf = gdf.drop("label", axis=1)
 
     return gdf

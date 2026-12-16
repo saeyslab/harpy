@@ -254,7 +254,7 @@ def pixel_clusters_heatmap(
     # metaclusters
     df_metaclusters = sdata.tables[table_name].uns[ClusteringKey._METACLUSTERING_KEY.value].copy()
     df_metaclusters.index = df_metaclusters[ClusteringKey._METACLUSTERING_KEY.value]
-    df_metaclusters.drop(ClusteringKey._METACLUSTERING_KEY.value, axis=1, inplace=True)
+    df_metaclusters = df_metaclusters.drop(ClusteringKey._METACLUSTERING_KEY.value, axis=1)
 
     if z_score:
         df = df.apply(zscore)

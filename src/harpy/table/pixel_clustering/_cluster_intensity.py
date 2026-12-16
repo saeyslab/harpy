@@ -160,10 +160,10 @@ def cluster_intensity_SOM(
     df = pd.DataFrame(array)
     df[instance_key] = sdata.tables[output_table_name].obs[instance_key].values
     df = df.groupby(instance_key).sum()
-    df.sort_index(inplace=True)
+    df = df.sort_index()
     df_obs = sdata.tables[output_table_name].obs.copy()
     df_obs = df_obs.groupby(instance_key).sum(instance_size_key)
-    df_obs.sort_index(inplace=True)
+    df_obs = df_obs.sort_index()
     df = df * (100 / df_obs.values)
 
     var = pd.DataFrame(index=sdata[output_table_name].var_names)

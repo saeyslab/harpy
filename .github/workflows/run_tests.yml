@@ -35,10 +35,10 @@ jobs:
             python: "3.12"
             deps: stable
           - os: ubuntu-latest
-            python: "3.13" # for 3.14 CI wait for https://github.com/saeyslab/harpy/issues/269 (crick)
+            python: "3.14"
             deps: locked
           - os: ubuntu-latest
-            python: "3.13"
+            python: "3.14"
             deps: stable
     runs-on: ${{ matrix.os }}
 
