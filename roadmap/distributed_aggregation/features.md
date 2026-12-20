@@ -15,35 +15,70 @@ relative paths without line numbers, as the code moves while it changes.
 Users get the per-instance median, quantiles, interquartile range (IQR) and median absolute deviation
 (MAD) of image intensities from `hp.tb.add_feature_matrix` and `hp.tb.aggregate_image`. They are
 computed exactly and out of core by `DistributionAggregator`, which becomes public as
-`hp.utils.DistributionAggregator`. With it, `MomentAggregator` ignores NaN pixels, so that every
-intensity statistic of a table treats NaN pixels the same way.
+`hp.utils.DistributionAggregator`. With it, both aggregators and both `hp.tb` functions take a
+`nan_policy`, so that users choose what NaN pixels do, and every intensity statistic of a table
+follows the same policy.
 
 ## Decisions
 
+Statistics and their names:
+
 - [x] `DistributionAggregator` moves from `harpy.experimental` to `harpy.utils`, next to
       `MomentAggregator`, and becomes public API.
-- [x] Users request distribution statistics by name, in `features` and `obs_stats`: `"median"`,
-      `"iqr"`, `"mad"`, and `"q<value>"` for the quantile at a value in `[0, 1]`, for example
-      `"q0.1"`. The `hp.tb` functions get no separate `q` parameter.
-- [x] `hp.tb.aggregate_image` accepts `mode="median"`.
-- [x] The `hp.tb` functions do not expose `depth`. They call `DistributionAggregator` with
-      `depth=None`, so every result is exact.
-- [x] `MomentAggregator` ignores NaN pixels, as `DistributionAggregator` and NumPy's `nan*` functions
-      do. The pixel count (`"count"`, the area) still counts every pixel of an instance.
-- [x] The feature-matrix `schema_version` stays 2. The quantile values are recorded through the
-      canonical names in `features` and `feature_columns`; no metadata field is added.
-- [x] An instance whose pixels in a channel are all NaN gets the values of NumPy's `nan*` functions
-      for that channel: `count` is its number of pixels, `sum` is 0, and every other statistic is
-      NaN: mean, var, skew, kurtosis, min, max, median, quantiles, IQR and MAD.
-      `DistributionAggregator` already gives NaN. Skew and kurtosis are 0 only for zero variance over
-      at least one valid value. Labels absent from the mask, which only an explicit `index` can
-      request, keep their documented fills.
 - [x] `harpy.experimental` is removed, without a shim or deprecation period. It is in the released
       v0.5.4 and v0.6.0, but experimental API carries no stability promise, it was never in the API
       documentation, and `DistributionAggregator` is its only content.
+- [x] Users request distribution statistics by name, in `features` and `obs_stats`: `"median"`,
+      `"iqr"`, `"mad"`, and `"q<value>"` for the quantile at a value in `[0, 1]`, for example
+      `"q0.1"`. The `hp.tb` functions get no separate `q` parameter.
 - [x] `DistributionAggregator.aggregate_stats` keeps its API: `stats_funcs` with `"quantiles"` and
       `q`, as `MomentAggregator` also takes `stats_funcs`. The `hp.tb` functions translate the
       `"q<value>"` names.
+- [x] `hp.tb.aggregate_image` accepts `mode="median"`.
+- [x] The `hp.tb` functions do not expose `depth`. They call `DistributionAggregator` with
+      `depth=None`, so every result is exact.
+
+NaN pixels:
+
+- [x] A `nan_policy` parameter, as in `scipy.stats`, on `MomentAggregator.aggregate_stats`,
+      `DistributionAggregator.aggregate_stats` and `aggregate_stats_lazy`, `hp.tb.aggregate_image` and
+      `hp.tb.add_feature_matrix`. It decides, per instance and channel, the intensity statistics of an
+      instance with NaN pixels in that channel:
+  - `"propagate"`: NaN for every statistic of that channel.
+  - `"omit"`: the statistics over the pixels that are not NaN, as NumPy's `nan*` functions.
+  - `"raise"`: a `ValueError`.
+- [x] The default is `"propagate"`. It never gives values computed over part of an instance without
+      showing it, it is the default of NumPy (`np.mean`, `np.median`) and of `scipy.stats`, and it is
+      closest to what `MomentAggregator` does today. Under it, a warning counts the affected instances
+      per channel and names `nan_policy="omit"`.
+- [x] `count` (the area) and the center of mass come from the labels alone, under every policy: they
+      count every pixel of an instance, NaN or not.
+- [x] One code path: the kernels always leave NaN pixels out and count the valid pixels per instance
+      and channel; the policy is applied to the results. Images whose dtype cannot hold NaN (integer
+      and bool) give the same results under every policy and keep the current code paths.
+- [x] `"raise"` raises after the pass over the image, as NaN pixels are found only while computing.
+      The docstrings say so.
+- [x] Under `"omit"`, an instance whose pixels in a channel are all NaN gets NaN for every statistic
+      of that channel: sum, mean, var, skew, kurtosis, min, max, median, quantiles, IQR and MAD. For
+      `sum`, this departs from `np.nansum`, which gives 0, and follows `min_count=1` of pandas and
+      xarray: a channel without a valid value has no measurement, and a 0 would pass for an instance
+      without signal. The docstrings say that under `"omit"`, `sum` covers only the valid pixels, so
+      an instance with some NaN pixels gets a smaller sum than without them; `mean` does not.
+- [x] Under every policy, skew and kurtosis are 0 only for zero variance over at least one valid value.
+      Today a NaN pixel also gives them 0. Labels absent from the mask, which only an explicit `index`
+      can request, keep their documented fills, with `sum` 0.
+
+Stored results:
+
+- [x] The feature-matrix metadata gains a field `nan_policy`: the policy of the intensity features,
+      `None` without intensity features, as `source_channels`. The quantile values are recorded
+      through the canonical names in `features` and `feature_columns`. `schema_version` stays 2.
+- [x] A regional update of a feature matrix needs the `nan_policy` it was computed with. Metadata
+      without the field, written before this change, is rejected for updates: compute the matrix
+      again. `hp.tb.concat` needs no change: it already rejects tables whose feature-matrix metadata
+      differs in a field other than `regions`, and names the field.
+- [x] `hp.tb.aggregate_image` records no `nan_policy`, as it records no metadata; `append=True` can
+      therefore join rows computed under different policies. This is a [limitation](#limitations).
 
 ## Open
 
@@ -91,6 +126,21 @@ asserts that for min and max. One NaN pixel in an instance gives:
 One table could therefore hold a NaN `mean`, a 0 `skew` and a finite `median` for the same instance
 and channel.
 
+### Where NaN pixels come from
+
+Integer images, which most raw images are, cannot hold NaN. In Harpy, the preprocessing of pixel
+clustering sets pixels to NaN on purpose: those whose sum over the channels is
+[below a percentile](https://github.com/saeyslab/harpy/blob/5759046d8edecf1813c06a9512380940ca1f8e02/src/harpy/image/pixel_clustering/_preprocess.py#L194)
+or
+[zero](https://github.com/saeyslab/harpy/blob/5759046d8edecf1813c06a9512380940ca1f8e02/src/harpy/image/pixel_clustering/_preprocess.py#L199).
+FlowSOM
+[leaves out the pixels with a NaN channel](https://github.com/saeyslab/harpy/blob/5759046d8edecf1813c06a9512380940ca1f8e02/src/harpy/image/pixel_clustering/_clustering.py#L309)
+and
+[gives them label 0](https://github.com/saeyslab/harpy/blob/5759046d8edecf1813c06a9512380940ca1f8e02/src/harpy/image/pixel_clustering/_clustering.py#L341),
+so the cluster instances that `cluster_intensity_SOM` aggregates hold no NaN pixels. Other NaN pixels
+come from float images that users bring, for example NaN padding after registration, or a division
+by zero during normalization.
+
 ## 1. Move `DistributionAggregator` to `harpy.utils`
 
 Files: [`harpy/experimental/`](../../src/harpy/experimental/),
@@ -106,27 +156,37 @@ Files: [`harpy/experimental/`](../../src/harpy/experimental/),
 - [ ] Move the test module to `src/harpy/_tests/test_utils/test_distribution.py`.
 - [ ] Remove `src/harpy/experimental/` and `src/harpy/_tests/test_experimental/`, with no shim.
 
-## 2. `MomentAggregator` ignores NaN pixels
+## 2. `nan_policy` in `MomentAggregator` and `DistributionAggregator`
 
 Files: [`harpy/utils/_moments.py`](../../src/harpy/utils/_moments.py),
-[`test_utils/test_moments.py`](../../src/harpy/_tests/test_utils/test_moments.py).
+[`harpy/utils/_distribution.py`](../../src/harpy/utils/_distribution.py) (after section 1),
+[`test_utils/test_moments.py`](../../src/harpy/_tests/test_utils/test_moments.py),
+[`test_utils/test_distribution.py`](../../src/harpy/_tests/test_utils/test_distribution.py).
 
-Behaviour, per instance and channel, over the pixels whose value is not NaN:
+Behaviour, per instance and channel, for an instance with NaN pixels in that channel:
 
-| Statistic      | After                                                                               |
-| -------------- | ----------------------------------------------------------------------------------- |
-| count          | unchanged: every pixel of the instance, NaN or not; it is the area                  |
-| sum            | `np.nansum`                                                                         |
-| mean, var      | `np.nanmean`, `np.nanvar` (`ddof=0`)                                                |
-| skew, kurtosis | the current formulas over the valid values; 0 with a warning only for zero variance |
-| min, max       | `np.nanmin`, `np.nanmax`                                                            |
-| center of mass | unchanged: computed from the labels alone                                           |
+| `nan_policy`            | Intensity statistics of that channel                                                                                           |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `"propagate"` (default) | NaN, every one; a warning counts the affected instances per channel and names `nan_policy="omit"`                              |
+| `"omit"`                | over the valid pixels, see the table below; an info message counts the affected instances per channel                          |
+| `"raise"`               | a `ValueError` after the pass, naming the channels, the number of instances, examples of their ids, and the other two policies |
 
-Without valid values in a channel, as [decided](#decisions): `sum` is 0 and every other statistic of
-that channel is NaN, min and max included; `count` and the center of mass are unchanged.
+Under `"omit"`, per instance and channel, over the pixels whose value is not NaN:
 
-Design:
+| Statistic                   | Under `"omit"`                                                                      |
+| --------------------------- | ----------------------------------------------------------------------------------- |
+| sum                         | `np.nansum`, but NaN without valid values (`min_count=1` of pandas)                 |
+| mean, var                   | `np.nanmean`, `np.nanvar` (`ddof=0`)                                                |
+| skew, kurtosis              | the current formulas over the valid values; 0 with a warning only for zero variance |
+| min, max                    | `np.nanmin`, `np.nanmax`                                                            |
+| median, quantiles, IQR, MAD | `np.nanquantile` (`method="linear"`), as `DistributionAggregator` computes today    |
 
+Under every policy, `count` and the center of mass are unchanged, and `nan_policy` is validated
+before any computation, with a `ValueError` that names the three policies.
+
+`MomentAggregator`:
+
+- [ ] `aggregate_stats(..., nan_policy="propagate")`.
 - [ ] `_Partial` gets `valid`, shape `(k, c)`: the number of non-NaN values per label and channel.
       It is `None` for images whose dtype cannot hold NaN (integer and bool), where it equals
       `counts`. Those images keep the current code paths: they must not get slower or use more memory.
@@ -139,21 +199,51 @@ Design:
 - [ ] `_merge` and `_merge_numba`: weight each channel by its valid count instead of the pixel count,
       in the mean and in the binomial combination of the centered sums. Without `valid`, use `counts`
       as today. Extremes no longer propagate NaN.
-- [ ] `aggregate_stats`: divide by the valid counts; where no value is valid, `sum` is 0 and min and
-      max are NaN, not the dtype's extremes; `_replace_nan` replaces only the NaN of zero variance.
-- [ ] Docstrings: module docstring, class, and the Returns of `aggregate_stats`.
+- [ ] `aggregate_stats` computes the `"omit"` values: divide by the valid counts; where a label has
+      pixels but no valid value, `sum`, min and max are NaN, not 0 and the dtype's extremes;
+      `_replace_nan` replaces only the NaN of zero variance.
+- [ ] Then it applies the policy where a label has fewer valid values than pixels: `"propagate"` sets
+      every intensity statistic of that channel to NaN, `"raise"` raises. Labels absent from the mask
+      have neither, and keep their fills.
+- [ ] Docstrings: module docstring, class, and `aggregate_stats`: `nan_policy`, its default, that
+      `"raise"` raises after the pass, and that under `"omit"` `sum` covers only the valid pixels.
 - [ ] Time a `float32` and a `uint16` image before and after, with both engines. Report the slowdown
       for `float32`; `uint16` must not regress.
 
+`DistributionAggregator`:
+
+- [ ] `aggregate_stats(..., nan_policy="propagate")` and `aggregate_stats_lazy(..., nan_policy=...)`.
+- [ ] `_tile_statistics` already knows the pixel count (`counts`) and the valid count (`n_valid`) of
+      each instance and channel. It returns the number of NaN pixels per instance and channel next to
+      the statistics, for the policy, the warning and the message of `"raise"`.
+- [ ] `aggregate_stats` computes the `"omit"` values, then applies the policy over all instances at
+      the end, with the same messages as `MomentAggregator`.
+- [ ] `aggregate_stats_lazy` applies the policy per tile, without logging: `"propagate"` sets NaN in
+      the tile's task, and `"raise"` raises from it, naming the instances of that tile.
+- [ ] Docstrings: class, `aggregate_stats` and `aggregate_stats_lazy`. The class docstring says today
+      that NaN pixel values are ignored; that becomes the `"omit"` policy.
+
 Tests:
 
-- [ ] Replace `test_min_max_propagate_nan` with a test that NaN pixels are ignored: both engines,
-      labels split across chunks, every statistic against NumPy's `nan*` functions, count unchanged.
-- [ ] An instance whose pixels are all NaN in one channel and valid in another.
+- [ ] `MomentAggregator`, both engines, labels split across chunks, NaN pixels in some instances of
+      some channels:
+  - `"omit"`: every statistic against NumPy's `nan*` functions, count unchanged.
+  - `"propagate"`, also as the default: NaN for every statistic of exactly the affected instances and
+    channels, skew and kurtosis included; the others unchanged. `test_min_max_propagate_nan` already
+    checks min and max; extend it.
+  - `"raise"`: the message names the channel, the count and an id.
+  - An instance whose pixels are all NaN in one channel and valid in another, under `"omit"`: NaN
+    for every statistic of that channel, `sum` included, unlike `np.nansum`; its count and the other
+    channel unaffected.
+  - An integer image: the same results under every policy.
+- [ ] `DistributionAggregator`: the tests that compare with `np.nanquantile` pass
+      `nan_policy="omit"`; add `"propagate"` (the default) and `"raise"`, eager and lazy.
+- [ ] An invalid `nan_policy`, for both aggregators.
 
 ## 3. `hp.tb.add_feature_matrix`
 
 Files: [`harpy/table/_add_feature_matrix.py`](../../src/harpy/table/_add_feature_matrix.py),
+[`harpy/table/_metadata.py`](../../src/harpy/table/_metadata.py),
 [`docs/development/metadata.md`](../../docs/development/metadata.md).
 
 Feature names:
@@ -173,6 +263,7 @@ Feature names:
 
 Computation:
 
+- [ ] A keyword-only parameter `nan_policy="propagate"`, passed to both aggregators.
 - [ ] `_compute_pair_feature_frame` builds a third frame, next to the `MomentAggregator` frame and the
       regionprops frame, with a new `_compute_distribution_feature_frame`, only when distribution
       features are requested.
@@ -189,27 +280,38 @@ Computation:
 Metadata:
 
 - [ ] `features` holds the canonical names, for example `["mean", "median", "q0.1", "q0.9", "area"]`.
-- [ ] Regional updates need no change: `_merge_feature_matrix_metadata` compares `feature_columns`,
-      which hold the quantile values, so an update with other quantiles is rejected.
-- [ ] `docs/development/metadata.md`: an example with a quantile name.
+- [ ] A new field `nan_policy`, named in `_metadata.py` as `_NAN_POLICY_FIELD`: the policy, or `None`
+      without intensity features.
+- [ ] `_merge_feature_matrix_metadata` also compares `nan_policy`. Its message names the field that
+      differs, with the stored and the requested value, and the fix: pass the stored policy, or remove
+      the matrix and compute it again for every region. Metadata without the field gives `None`, so
+      a matrix with intensity features written before this change is rejected, with the same message.
+- [ ] Quantiles need no change there: `feature_columns` holds their values, so an update with other
+      quantiles is rejected already.
+- [ ] `docs/development/metadata.md`: the field in the layout, and an example with a quantile name.
 
 Docstring:
 
-- [ ] The supported features, the `"q<value>"` rule, and the column names.
-- [ ] Notes: NaN pixels are ignored by every intensity feature. Distribution features read the
-      image a second time. A task reads the bounding boxes of the instances it owns, so labels whose
-      instances cover large parts of the image, such as tissue regions, make one task read those
-      parts whole.
+- [ ] The supported features, the `"q<value>"` rule, the column names, and `nan_policy`.
+- [ ] Notes: what each policy gives, and that under `"omit"` `sum` covers only the valid pixels.
+      Distribution features read the image a second time. A task reads the bounding boxes of the
+      instances it owns, so labels whose instances cover large parts of the image, such as tissue
+      regions, make one task read those parts whole.
 
 Tests, in [`test_add_feature_matrix.py`](../../src/harpy/_tests/test_table/test_add_feature_matrix.py)
 and [`test_add_feature_matrix_storage.py`](../../src/harpy/_tests/test_table/test_add_feature_matrix_storage.py):
 
 - [ ] Distribution features against a NumPy reference, 2D and 3D, several channels, instances
       across chunk borders.
-- [ ] Mixed with moment and morphology features: column order, `features` and `source_channels`.
+- [ ] Mixed with moment and morphology features: column order, `features`, `source_channels` and
+      `nan_policy`.
+- [ ] Moment and distribution features of an image with NaN pixels under each policy.
 - [ ] Canonical `"q<value>"` names, duplicates, and invalid names.
-- [ ] Updating an existing table: the same quantiles succeed, other quantiles are rejected.
+- [ ] Updating an existing table: the same quantiles and policy succeed; other quantiles, another
+      policy, and metadata without `nan_policy` are rejected.
 - [ ] A backed update with distribution features.
+- [ ] `hp.tb.concat` of two tables whose feature matrices differ in `nan_policy` is rejected, naming
+      the field.
 
 ## 4. `hp.tb.aggregate_image`
 
@@ -221,6 +323,7 @@ Files: [`harpy/table/_allocation_intensity.py`](../../src/harpy/table/_allocatio
       They are stored per channel as `f"{stat}_{channel}"`: `median_CD3`, `q0.1_CD3`. Validate
       `obs_stats` before any computation, with an error that lists every accepted name. Today an
       unknown name fails inside `MomentAggregator`, whose message lists only the moment statistics.
+- [ ] A parameter `nan_policy="propagate"`, passed to both aggregators.
 - [ ] Order in `.obs`: the moment statistics as today, with max and min last, then the distribution
       statistics in the order requested. The statistic given as `mode` is not added to `.obs`, as
       today.
@@ -230,25 +333,28 @@ Files: [`harpy/table/_allocation_intensity.py`](../../src/harpy/table/_allocatio
       Today the center of mass is
       [aligned by position](https://github.com/saeyslab/harpy/blob/5759046d8edecf1813c06a9512380940ca1f8e02/src/harpy/table/_allocation_intensity.py#L341)
       with `.X`, which only holds because both come from one `MomentAggregator` call.
-- [ ] Docstring: `mode`, `obs_stats`, the **Writes** block, NaN pixels, and the memory note of
-      section 3.
-- [ ] The pixel-clustering caller (`mode="sum"`) is unchanged.
+- [ ] Docstring: `mode`, `obs_stats`, `nan_policy`, the **Writes** block, and the notes of section 3.
+      `nan_policy` is not recorded, so `append=True` can join rows computed under different policies.
+- [ ] The pixel-clustering caller (`mode="sum"`) keeps the default `"propagate"`. Its cluster
+      instances hold no NaN pixels (see [Background](#where-nan-pixels-come-from)), so its results do
+      not change.
 
 Tests, in [`test_allocation_intensity.py`](../../src/harpy/_tests/test_table/test_allocation_intensity.py):
 
 - [ ] `mode="median"` against a NumPy reference, 2D and 3D, together with the center of mass and
       moment statistics in `obs_stats`.
 - [ ] Distribution statistics in `obs_stats`: names, values and order.
+- [ ] An image with NaN pixels under each policy, for `.X` and `.obs`.
 - [ ] `append=True` with distribution statistics.
 - [ ] Write and read back a Zarr-backed table with a `q0.1_<channel>` column, whose name holds a dot.
-- [ ] Error messages for an invalid `mode` and invalid `obs_stats`.
+- [ ] Error messages for an invalid `mode`, invalid `obs_stats` and an invalid `nan_policy`.
 
 ## Implementation order
 
 In this order, running the focused tests of each step:
 
 1. [ ] Section 1: the move.
-2. [ ] Section 2: NaN pixels in `MomentAggregator`, with the timing.
+2. [ ] Section 2: `nan_policy` in both aggregators, with the timing.
 3. [ ] Section 3: `add_feature_matrix`.
 4. [ ] Section 4: `aggregate_image`.
 5. [ ] A broader run of `src/harpy/_tests/test_table/` and `src/harpy/_tests/test_utils/` at the end,
@@ -265,6 +371,9 @@ In this order, running the focused tests of each step:
   labels whose instances are scattered over the image, such as pixel-cluster labels, that is the
   whole image. This applies only when distribution statistics are requested; pixel clustering uses
   `mode="sum"`.
+- `nan_policy="raise"` raises only after the pass over the image.
+- `hp.tb.aggregate_image` records no `nan_policy`, so `append=True` can join rows computed under
+  different policies in one table.
 
 ## Out of scope
 
@@ -274,6 +383,8 @@ In this order, running the focused tests of each step:
 - A per-task byte budget for `DistributionAggregator`.
 - Pointing the deprecation of `RasterAggregator.aggregate_quantiles` to `DistributionAggregator`, and
   the overlap with `Featurizer.quantiles`.
+- The number of valid pixels as a statistic of its own (`valid_count`), and a policy with a threshold
+  on the fraction of valid pixels. Both can be added later on the valid counts that section 2 adds.
 
 ## Log
 
@@ -281,3 +392,9 @@ In this order, running the focused tests of each step:
 - 2026-12-18: the three open items decided as recommended: NumPy's `nan*` values for instances
   without valid values, `harpy.experimental` removed without a shim, and the API of
   `DistributionAggregator.aggregate_stats` kept. No open items left.
+- 2026-12-18: `sum` of a channel without valid values changed from 0 to NaN, as `min_count=1` of
+  pandas; decisions and section 2 updated.
+- 2026-12-20: NaN pixels are no longer always left out: a `nan_policy` parameter (`"propagate"`,
+  `"omit"`, `"raise"`), default `"propagate"`, on both aggregators and both `hp.tb` functions,
+  recorded in the feature-matrix metadata. Decisions regrouped; Background on where NaN pixels come
+  from added; section 2 rewritten; sections 3 and 4, the tests and the limitations updated.
