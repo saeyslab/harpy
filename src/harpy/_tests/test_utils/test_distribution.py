@@ -1,0 +1,234 @@
+"""
+Contract and component tests of `DistributionAggregator`.
+
+`test_reference.py` compares the values of its statistics with scipy. The tests here compare the
+aggregator with itself, and check its messages, errors and components.
+"""
+
+import re
+
+import dask.array as da
+import numpy as np
+import pandas as pd
+import pytest
+from loguru import logger
+from scipy import ndimage
+
+from harpy.utils import DistributionAggregator
+from harpy.utils._order_statistics import build_stat_spec, segment_quantiles, sort_within_segments
+
+Q = (0.1, 0.25, 0.9)
+STATS = ("median", "quantiles", "iqr", "mad")
+
+
+def _synthetic_mask(shape=(1, 160, 200), n_seeds=150, radius=7, seed=0) -> np.ndarray:
+    """Voronoi-like cells, plus a bar spanning several chunks and a ring whose bounding-box midpoint is outside it."""
+    rng = np.random.default_rng(seed)
+    seeds = np.zeros(shape, dtype=np.int32)
+    idx = tuple(rng.integers(0, s, n_seeds) for s in shape)
+    seeds[idx] = np.arange(1, n_seeds + 1, dtype=np.int32)
+    distance, indices = ndimage.distance_transform_edt(seeds == 0, return_indices=True)
+    mask = seeds[tuple(indices)]
+    mask[distance > radius] = 0
+    z = slice(None)
+    mask[z, 100:103, 5:190] = 1000  # bar crossing many chunks along x
+    yy, xx = np.ogrid[: shape[1], : shape[2]]
+    ring = (np.hypot(yy - 60, xx - 60) >= 25) & (np.hypot(yy - 60, xx - 60) < 28)
+    mask[:, ring] = 2000
+    return mask
+
+
+def _image(mask_shape, n_channels, dtype, seed=1) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    info = np.iinfo(dtype)
+    shape = (n_channels, *mask_shape)
+    return rng.integers(max(info.min, -3000), min(info.max, 3000), size=shape, endpoint=True).astype(dtype)
+
+
+def _logs():
+    records = []
+    sink_id = logger.add(records.append, format="{message}", filter="harpy.utils._nan_policy")
+    return records, sink_id
+
+
+def _computed(aggregator, lazy, **kwargs) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+    """Instance ids and the statistics per name, sorted by id, from `aggregate_stats` or `aggregate_stats_lazy`."""
+    if not lazy:
+        dfs = aggregator.aggregate_stats(**kwargs)
+        ids = next(iter(dfs.values()))["cell_ID"].to_numpy()
+        return ids, {name: df.drop(columns="cell_ID").to_numpy() for name, df in dfs.items()}
+    ids, stats, names = aggregator.aggregate_stats_lazy(**kwargs)
+    assert stats.shape[-1] == len(names)
+    order = np.argsort(ids)
+    stats = stats.compute()[order]
+    return ids[order], {name: stats[:, :, s] for s, name in enumerate(names)}
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_nan_policy(lazy):
+    mask = _synthetic_mask()
+    image = np.random.default_rng(2).normal(100, 30, size=(3, *mask.shape)).astype(np.float32)
+    ids = np.unique(mask)[1:]
+    some, both = ids[0], ids[5]
+    for c, instances in ((0, (some, both)), (2, (both, 1000))):  # 1000: the bar across many chunks
+        for instance in instances:
+            image[c][tuple(np.argwhere(mask == instance)[:3].T)] = np.nan
+    image[1][tuple(np.argwhere(mask == 0)[:5].T)] = np.nan  # background is never returned
+    aggregator = DistributionAggregator(
+        mask_dask_array=da.from_array(mask, chunks=(1, 48, 48)),
+        image_dask_array=da.from_array(image, chunks=(2, 1, 48, 48)),
+    )
+
+    records, sink_id = _logs()
+    try:
+        _computed(aggregator, lazy, stats_funcs=STATS, q=Q, nan_policy="omit")
+        propagated = _computed(aggregator, lazy, stats_funcs=STATS, q=Q, nan_policy="propagate")
+        default = _computed(aggregator, lazy, stats_funcs=STATS, q=Q)
+    finally:
+        logger.remove(sink_id)
+    np.testing.assert_array_equal(default[0], propagated[0])
+    for name in propagated[1]:
+        np.testing.assert_array_equal(default[1][name], propagated[1][name], err_msg=name)
+
+    if lazy:
+        assert records == []  # the lazy graph logs nothing
+    else:
+        assert [r.record["level"].name for r in records] == ["INFO", "WARNING", "WARNING"]
+        assert (
+            records[0]
+            .record["message"]
+            .startswith(
+                "3 instances have NaN pixels (instances per channel, by position along 'c': 0: 2, 2: 2), "
+                f"e.g. ids {[int(some), int(both), 1000]}."
+            )
+        )
+        assert "distribution statistics" in records[0].record["message"]
+        with pytest.raises(ValueError, match=r"3 instances have NaN pixels .* nan_policy='raise' allows no NaN"):
+            aggregator.aggregate_stats(stats_funcs=STATS, q=Q, nan_policy="raise")
+        return
+
+    # lazy "raise" raises from the task of the tile, naming its instances and their channels along 'c'
+    image[0] = np.where(np.isnan(image[0]), 1.0, image[0])
+    image[2] = np.where(np.isnan(image[2]) & (mask != 1000), 1.0, image[2])
+    aggregator = DistributionAggregator(
+        mask_dask_array=da.from_array(mask, chunks=(1, 48, 48)),
+        image_dask_array=da.from_array(image, chunks=(2, 1, 48, 48)),
+    )
+    _, stats, _ = aggregator.aggregate_stats_lazy(stats_funcs=("median",), nan_policy="raise")
+    message = "1 instances have NaN pixels (instances per channel, by position along 'c': 2: 1), e.g. ids [1000]."
+    with pytest.raises(ValueError, match=re.escape(message)):
+        stats.compute()
+
+
+def test_quantile_names():
+    """Names are the shortest decimal that reads back as the quantile, so different quantiles get different names."""
+    q = (1e-5, 0.1234561, 0.1234562, -0.0, 1.0, 0.5)
+    spec = build_stat_spec(("quantiles",), q)
+    assert spec.names == ("q0.00001", "q0.1234561", "q0.1234562", "q0", "q1", "q0.5")
+    assert [float(name[1:]) for name in spec.names] == list(q)
+
+
+def test_depth_cap_truncates_only_large_instances():
+    mask = _synthetic_mask()
+    image = _image(mask.shape, n_channels=2, dtype=np.uint16)
+    mask_da = da.from_array(mask, chunks=(1, 48, 48))
+    image_da = da.from_array(image, chunks=(2, 1, 48, 48))
+    capped = DistributionAggregator(mask_dask_array=mask_da, image_dask_array=image_da, depth=10)
+    table = capped.instance_table
+    truncated = set(table.loc[table["truncated"], "cell_ID"])
+    assert 1000 in truncated  # the bar spans far more than a tile plus 10 px
+    assert truncated <= {1000, 2000}
+
+    exact = DistributionAggregator(mask_dask_array=mask_da, image_dask_array=image_da)
+    assert not exact.instance_table["truncated"].any()
+    actual = capped.aggregate_stats(stats_funcs=("median",))["median"]
+    expected = exact.aggregate_stats(stats_funcs=("median",))["median"]
+    complete = ~actual["cell_ID"].isin(truncated)
+    pd.testing.assert_frame_equal(actual[complete], expected[complete])
+
+
+def test_index_subset_and_lazy_output():
+    mask = _synthetic_mask()
+    image = _image(mask.shape, n_channels=2, dtype=np.uint16)
+    aggregator = DistributionAggregator(
+        mask_dask_array=da.from_array(mask, chunks=(1, 48, 48)),
+        image_dask_array=da.from_array(image, chunks=(1, 1, 48, 48)),
+    )
+    index = np.array([2000, 3, 1000])
+    instance_ids, stats, names = aggregator.aggregate_stats_lazy(stats_funcs=("quantiles",), q=(0.5,), index=index)
+    assert names == ("q0.5",)
+    assert stats.shape == (3, 2, 1)
+    assert sorted(instance_ids.tolist()) == [3, 1000, 2000]
+    computed = stats.compute()
+    everything = aggregator.aggregate_stats(stats_funcs=("quantiles",), q=(0.5,))["q0.5"].set_index("cell_ID")
+    np.testing.assert_array_equal(computed[:, :, 0], everything.loc[instance_ids].to_numpy())
+
+
+def test_invalid_arguments():
+    mask = da.from_array(_synthetic_mask(), chunks=(1, 48, 48))
+    image = da.from_array(_image(mask.shape, n_channels=1, dtype=np.uint8), chunks=(1, 1, 48, 48))
+    with pytest.raises(ValueError, match="integer dtype"):
+        DistributionAggregator(mask.astype(np.float32), image)
+    with pytest.raises(ValueError, match="expected"):
+        DistributionAggregator(mask, image[0])
+    aggregator = DistributionAggregator(mask, image)
+    with pytest.raises(ValueError, match="Unsupported statistic"):
+        aggregator.aggregate_stats(stats_funcs=("mean",))
+    with pytest.raises(ValueError, match="'q' is None"):
+        aggregator.aggregate_stats(stats_funcs=("quantiles",))
+    with pytest.raises(ValueError, match="background"):
+        aggregator.aggregate_stats(index=np.array([0, 1]))
+    with pytest.raises(ValueError, match="not in the mask"):
+        aggregator.aggregate_stats(index=np.array([123456]))
+    for method in (aggregator.aggregate_stats, aggregator.aggregate_stats_lazy):
+        with pytest.raises(ValueError, match="'nan_policy' is 'ignore'; choose 'propagate'"):
+            method(nan_policy="ignore")
+
+
+def test_empty_mask():
+    mask = da.zeros((1, 32, 32), dtype=np.int32, chunks=16)
+    image = da.ones((2, 1, 32, 32), dtype=np.uint16, chunks=16)
+    dfs = DistributionAggregator(mask, image).aggregate_stats(stats_funcs=("median",))
+    assert dfs["median"].shape == (0, 3)
+
+
+@pytest.mark.parametrize("dtype", [np.bool_, np.uint8, np.int8, np.uint16, np.int16, np.uint32, np.int32, np.float16])
+def test_packed_sort_is_exact(dtype):
+    rng = np.random.default_rng(0)
+    segments = rng.integers(0, 50, 5000)
+    if dtype == np.bool_:
+        values = rng.random(5000) < 0.5
+    elif np.issubdtype(dtype, np.integer):
+        info = np.iinfo(dtype)
+        values = rng.integers(info.min, info.max, 5000, endpoint=True, dtype=dtype)
+    else:
+        values = rng.normal(size=5000).astype(dtype)
+    expected = values[np.lexsort((values, segments))]
+    np.testing.assert_array_equal(sort_within_segments(segments, values), expected)
+
+
+def test_packed_sort_float32_special_values():
+    values = np.array([np.nan, -np.inf, np.inf, -0.0, 0.0, -1.5, 1.5, np.nan, -np.nan], dtype=np.float32)
+    segments = np.zeros(values.size, dtype=np.intp)
+    out = sort_within_segments(segments, values)
+    np.testing.assert_array_equal(out[:6], [-np.inf, -1.5, -0.0, 0.0, 1.5, np.inf])
+    assert np.isnan(out[6:]).all()
+
+
+def test_quantiles_of_infinite_values_follow_numpy():
+    """
+    Quantiles at or next to an infinite value equal those of `np.quantile`, NaN included.
+
+    NumPy's interpolation gives NaN there, where the quantile is infinite: ``q0`` and ``q0.1`` of the
+    first segment, ``q0.9`` and ``q1`` of the last. scipy gives the infinite values, except for ``q1``,
+    so `test_reference.py` leaves out the instance with an infinite value.
+    """
+    segments = ([-np.inf, 1.0, 8.0, 9.0], [0.0, 1.0, 8.0, 9.0], [0.0, 1.0, 8.0, np.inf])
+    q = (0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0)
+    sorted_values = np.concatenate(segments)
+    sizes = np.array([len(segment) for segment in segments])
+    with np.errstate(invalid="ignore"):
+        actual = segment_quantiles(sorted_values, np.r_[0, np.cumsum(sizes)[:-1]], sizes, q)
+        expected = np.array([np.quantile(segment, q) for segment in segments])
+    np.testing.assert_array_equal(actual, expected)
+    assert np.isnan(actual[[0, 0, 2, 2], [0, 1, 5, 6]]).all()
