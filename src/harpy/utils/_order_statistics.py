@@ -73,8 +73,16 @@ def sort_within_segments(segments: NDArray[np.integer], values: NDArray) -> NDAr
 def _lerp(a: NDArray, b: NDArray, t: NDArray) -> NDArray:
     # The formula of NumPy's quantile interpolation, so that the results equal np.quantile(method="linear"),
     # also next to an infinite value, where `inf - inf` or `inf * 0` makes the quantile NaN, as the class
-    # docstring of DistributionAggregator says. This silences only NumPy's warning for creating NaN, which
-    # np.quantile does give. The same in `_chunk_image_stats` and `_merge` of `_moments.py`.
+    # docstring of DistributionAggregator says. `segment_quantiles` passes the sorted values `a` and `b`
+    # around the position `(n - 1) * q`; at the last position both are the last value. For [0, 1, 8, inf]:
+    #
+    #   q     position  a, b      computes                       result
+    #   0.75  2.25      8, inf    8 + inf * 0.25                 inf
+    #   0.9   2.7       8, inf    inf - inf * 0.3 = inf - inf    NaN
+    #   1     3         inf, inf  inf + (inf - inf) * 0          NaN
+    #
+    # This silences only NumPy's warning for creating NaN, which np.quantile does give. The same in
+    # `_chunk_image_stats` and `_merge` of `_moments.py`.
     with np.errstate(invalid="ignore"):
         diff = b - a
         out = a + diff * t

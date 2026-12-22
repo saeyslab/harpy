@@ -36,9 +36,11 @@ class DistributionAggregator:
 
     The quantiles interpolate linearly between the sorted values, as :func:`numpy.quantile`
     with ``method="linear"``. NaN pixels are handled as the `nan_policy` of
-    :meth:`aggregate_stats` says, per instance and channel. Infinite values are not NaN: a
-    quantile whose interpolation uses one can be NaN, as in NumPy, for example ``q1`` of an
-    instance whose largest value is ``inf``.
+    :meth:`aggregate_stats` says, per instance and channel. Infinite values are not NaN, so
+    `nan_policy` does not apply to them. A quantile that falls on or next to an infinite value
+    in the sorted values can still be NaN, as with :func:`numpy.quantile`, whose interpolation
+    then computes ``inf - inf`` or ``inf * 0``: for example, ``q1`` of an instance whose
+    largest value is ``inf`` is NaN, not ``inf``.
 
     Parameters
     ----------
