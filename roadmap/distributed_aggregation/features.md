@@ -15,7 +15,8 @@ relative paths without line numbers, as the code moves while it changes.
 Users get the per-instance median, quantiles, interquartile range (IQR) and median absolute deviation
 (MAD) of image intensities from `hp.tb.add_feature_matrix` and `hp.tb.aggregate_image`. They are
 computed exactly and out of core by `DistributionAggregator`, which becomes public as
-`hp.utils.DistributionAggregator`. With it, both aggregators and both `hp.tb` functions take a
+`hp.aggregation.DistributionAggregator`, next to `hp.aggregation.MomentAggregator` in a new
+subpackage. With it, both aggregators and both `hp.tb` functions take a
 `nan_policy`, so that users choose what NaN pixels do, and every intensity statistic of a table
 follows the same policy.
 
@@ -24,7 +25,8 @@ follows the same policy.
 Statistics and their names:
 
 - [x] `DistributionAggregator` moves from `harpy.experimental` to `harpy.utils`, next to
-      `MomentAggregator`, and becomes public API.
+      `MomentAggregator`, and becomes public API. Both then move on to `harpy.aggregation`; see Code
+      layout below.
 - [x] `harpy.experimental` is removed, without a shim or deprecation period. It is in the released
       v0.5.4 and v0.6.0, but experimental API carries no stability promise, it was never in the API
       documentation, and `DistributionAggregator` is its only content.
@@ -98,6 +100,17 @@ Stored results:
 - [x] `hp.tb.aggregate_image` records no `nan_policy`, as it records no metadata; `append=True` can
       therefore join rows computed under different policies. This is a [limitation](#limitations).
 
+Code layout:
+
+- [x] Both aggregators move from `harpy.utils` to a new public subpackage `harpy.aggregation`, with a
+      folder per aggregator, `moments/` and `distribution/`. They are a core part of Harpy, and
+      `utils` holds helpers. `aggregation` rather than `core`, which names no content and, as
+      `pandas.core`, reads as internal. No short alias, as `io`, `qc` and `utils` have none. Users
+      write `hp.aggregation.MomentAggregator` and `hp.aggregation.DistributionAggregator`.
+- [x] No backward compatibility: `hp.utils.MomentAggregator`, released in v0.6.0, is removed without
+      an alias or deprecation period. It is a recent feature, and an alias adds overhead.
+      `hp.utils.DistributionAggregator` was never released.
+
 Tests:
 
 - [x] Only the reference tests of [Tests against scipy](#tests-against-scipy) compare the values of
@@ -141,8 +154,18 @@ Tests:
    match `np.nanquantile`, and the reference stays scipy's apart from one convention.
 
    Decided 2026-12-21: NumPy's values are kept. The class docstring of `DistributionAggregator`
-   says that infinite values are not NaN, and that a quantile whose interpolation uses one can be
-   NaN, as in NumPy; `test_quantiles_of_infinite_values_follow_numpy` checks it.
+   says that infinite values are not NaN, and that a quantile that falls on or next to one can be
+   NaN, as with `numpy.quantile`; `test_quantiles_of_infinite_values_follow_numpy` checks it, and
+   the comment of `_lerp` works through an example.
+
+3. **Splitting the module of `MomentAggregator`.** `utils/_moments.py` (919 lines) holds the class,
+   the per-chunk kernels of both engines and the merge of partial results.
+   [The move to `harpy.aggregation`](#move-the-aggregators-to-harpyaggregation) keeps it whole, as
+   `moments/_aggregator.py`. It could then be split into the class, `_chunk.py` (grouping and the
+   per-chunk kernels, with `_Partial`) and `_merge.py` (the merge and the tree reduction).
+
+   Recommended: decide after the move. A split goes in a commit after the one that moves the files,
+   so that git records the move as renames and `git log --follow` and blame keep working.
 
 Add questions that come up during implementation here.
 
@@ -500,6 +523,83 @@ The three together with `-n auto` take 12.7 s, as each worker computes the scipy
 The reference was also checked against mistakes of its own: without the convention the grid fails on
 skew, and with `stats.tvar(ddof=1)` as the variance it fails on var.
 
+## Move the aggregators to `harpy.aggregation`
+
+Before section 3, which imports both aggregators in `hp.tb`: moving them first writes those imports
+once. See the decisions on the code layout.
+
+Files: [`harpy/utils/`](../../src/harpy/utils/) (`_moments.py`, `_distribution.py`, `_layout.py`,
+`_order_statistics.py`, `_nan_policy.py`, `__init__.pyi`), [`harpy/__init__.py`](../../src/harpy/__init__.py),
+[`docs/api.md`](../../docs/api.md), [`_tests/conftest.py`](../../src/harpy/_tests/conftest.py),
+[`_tests/test_utils/`](../../src/harpy/_tests/test_utils/) (`test_moments.py`,
+`test_distribution.py`, `test_reference.py`), and the callers listed below.
+
+Layout:
+
+```text
+src/harpy/aggregation/
+├── __init__.py              lazy.attach_stub, as the other subpackages
+├── __init__.pyi             MomentAggregator, DistributionAggregator
+├── _nan_policy.py           ← utils/_nan_policy.py, used by both
+├── moments/
+│   ├── __init__.py          empty
+│   └── _aggregator.py       ← utils/_moments.py
+└── distribution/
+    ├── __init__.py          empty
+    ├── _aggregator.py       ← utils/_distribution.py
+    ├── _layout.py           ← utils/_layout.py, used only here
+    └── _order_statistics.py ← utils/_order_statistics.py
+
+src/harpy/_tests/test_aggregation/
+    test_moments.py, test_distribution.py, test_reference.py   ← test_utils/
+```
+
+The public path stays flat, `hp.aggregation.MomentAggregator`; the folders hold private modules, as
+`table/canonical_centers/`. `_keys.py` stays in `utils`: all of Harpy uses `_INSTANCE_KEY`.
+`get_instance_size` and `RasterAggregator` stay in `utils/_aggregate.py`.
+
+- [ ] `git mv` the five modules and the three test modules as in the layout, and change only their
+      imports, so that git records renames. Commit the move apart from any later change to these
+      files.
+- [ ] `harpy/aggregation/__init__.py` with `lazy.attach_stub`, and `__init__.pyi` exporting both
+      aggregators in its `__all__`. Empty `__init__.py` in `moments/` and `distribution/`.
+- [ ] `harpy/__init__.py` imports `aggregation` after `utils` and adds it to `__all__`. `aggregation`
+      imports `utils._keys`, and `utils` (`Featurizer`, `get_instance_size`) imports `aggregation`:
+      check that `import harpy` and the lazy imports raise no circular import.
+- [ ] Remove both aggregators from `harpy/utils/__init__.pyi` and its `__all__`, without an alias.
+- [ ] Imports of the callers: `utils/_aggregate.py`, `utils/_featurize.py`,
+      `table/_add_feature_matrix.py`, `table/_allocation_intensity.py`,
+      `table/canonical_centers/_calculation.py`, `table/pixel_clustering/_neighbors.py`, and
+      `_tests/conftest.py`, which imports `_image_kernel` for its numba cache check.
+- [ ] In the moved tests, the string paths `"harpy.utils._moments._chunk_partial"` (`monkeypatch`)
+      and `"harpy.utils._nan_policy"` (loguru filter).
+- [ ] Docstrings: `harpy.utils.MomentAggregator` and `harpy.utils.DistributionAggregator` become
+      `harpy.aggregation.…`, in the See Also and examples of both classes, in `get_instance_size`,
+      and in `_allocation_intensity.py`.
+- [ ] `docs/api.md`: a section `## Aggregation` with `.. module:: harpy.aggregation`, before
+      `## Utils`, listing `aggregation.MomentAggregator` and `aggregation.DistributionAggregator`;
+      remove both from `## Utils`.
+- [ ] numba: the module path of the kernels changes, so they compile once more, and their cache
+      files of `utils/_moments.py` in `utils/__pycache__` are no longer used. They are git-ignored;
+      delete them.
+- [ ] No `harpy.utils._moments`, `harpy.utils._distribution`, `harpy.utils._layout`,
+      `harpy.utils._order_statistics`, `harpy.utils._nan_policy`, `utils.MomentAggregator` or
+      `utils.DistributionAggregator` left in `src/` and `docs/`, apart from this spec and its
+      permalinks.
+
+Tests:
+
+- [ ] The three moved modules pass, alone and together with `-n auto`, which runs the numba cache
+      check of `conftest.py`.
+- [ ] A fresh `python -c "import harpy"` succeeds, and `hp.aggregation.MomentAggregator` and
+      `hp.aggregation.DistributionAggregator` resolve.
+- [ ] The tests of the callers whose imports change: `test_utils/test_aggregate.py`,
+      `test_utils/test_featurize.py`, `test_table/test_add_feature_matrix.py`,
+      `test_table/test_allocation_intensity.py`, `test_table/test_canonical_centers.py`,
+      `test_table/test_pixel_clustering/test_neighbors.py` and
+      `test_image/test_segmentation/test_filter_masks.py`. These are several modules: ask before
+      running them, with `-n auto`.
+
 ## 3. `hp.tb.add_feature_matrix`
 
 Files: [`harpy/table/_add_feature_matrix.py`](../../src/harpy/table/_add_feature_matrix.py),
@@ -637,10 +737,13 @@ In this order, running the focused tests of each step:
 2. [x] Section 2: `nan_policy` in both aggregators, with the timings, and the float16 check of
        [Open](#open).
 3. [x] [Tests against scipy](#tests-against-scipy), before section 3, whose tests rely on it.
-4. [ ] Section 3: `add_feature_matrix`.
-5. [ ] Section 4: `aggregate_image`.
-6. [ ] A broader run of `src/harpy/_tests/test_table/` and `src/harpy/_tests/test_utils/` at the end,
-       as section 2 changes results of every caller of `MomentAggregator`; ask before running it.
+4. [ ] [Move the aggregators to `harpy.aggregation`](#move-the-aggregators-to-harpyaggregation),
+       before section 3, which imports them.
+5. [ ] Section 3: `add_feature_matrix`.
+6. [ ] Section 4: `aggregate_image`.
+7. [ ] A broader run of `src/harpy/_tests/test_table/`, `src/harpy/_tests/test_utils/` and
+       `src/harpy/_tests/test_aggregation/` at the end, as section 2 changes results of every caller
+       of `MomentAggregator`; ask before running it.
 
 ## Limitations
 
@@ -672,6 +775,7 @@ In this order, running the focused tests of each step:
   the overlap with `Featurizer.quantiles`.
 - The number of valid pixels as a statistic of its own (`valid_count`), and a policy with a threshold
   on the fraction of valid pixels. Both can be added later on the valid counts that section 2 adds.
+- Moving `get_instance_size` and `RasterAggregator` out of `utils/_aggregate.py`.
 
 ## Log
 
@@ -718,3 +822,7 @@ In this order, running the focused tests of each step:
   imports Harpy. numba fixes where a function caches when it is decorated, so Harpy's kernels had
   cached in the shared `__pycache__`, where parallel workers corrupted an entry (a `TypeError` from
   numba for float64 images). `pytest_configure` now checks the kernels' cache directory.
+- 2026-12-22: step added before section 3: both aggregators move from `harpy.utils` to a new public
+  subpackage `harpy.aggregation`, with `moments/` and `distribution/`, and their tests to
+  `test_aggregation/`. `hp.utils.MomentAggregator` is removed without an alias. Open 3 added:
+  splitting the module of `MomentAggregator` after the move.
