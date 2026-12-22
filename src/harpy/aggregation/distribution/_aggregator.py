@@ -79,9 +79,10 @@ class DistributionAggregator:
        it owns. This is a halo of exactly the size those instances need, so instances that
        cross chunk borders are complete without choosing a `depth`.
     3. Per tile and per chunk of channels, one task gathers the pixel values of the owned
-       instances, sorts them per instance in one vectorized sort, and reads the quantiles at
-       their positions. The mask region is grouped once per tile and shared by the channel
-       chunks.
+       instances and sorts them per instance in one vectorized sort. The median, the
+       quantiles and the IQR are read from the sorted values at their positions; the MAD
+       sorts the absolute deviations from the median a second time. The mask region is
+       grouped once per tile and shared by the channel chunks.
 
     Peak memory per task is about one read region of the mask plus one read region of a
     channel chunk, plus about 24 bytes per owned pixel.
@@ -169,8 +170,8 @@ class DistributionAggregator:
         stats_funcs
             Statistics to compute: ``"median"``, ``"quantiles"`` (the quantiles in `q`),
             ``"iqr"`` (interquartile range, ``q0.75 - q0.25``) and ``"mad"`` (median
-            absolute deviation from the median, unscaled). All are computed from one
-            sort per channel.
+            absolute deviation from the median, unscaled). The median, quantiles and IQR
+            come from one sort per channel; ``"mad"`` sorts the deviations a second time.
         q
             Quantiles in ``[0, 1]``, required if `stats_funcs` contains ``"quantiles"``.
         index
