@@ -8,32 +8,38 @@ channel. The steps, in order:
 
 1. `build_stat_spec`, once per graph: which quantiles to read, and how each requested statistic
    derives from them (the median is q0.5, the IQR q0.75 - q0.25, the MAD needs q0.5).
-2. `sort_within_segments`: sorts the pixel values of all owned instances by ``(instance, value)``,
-   in one sort.
-3. `compute_segment_stats`: evaluates the spec on the sorted values. It calls `segment_quantiles`
-   once for all quantiles, subtracts for the IQR, and calls `segment_mad` for the MAD.
+2. `sort_by_instance`: sorts the pixel values of all owned instances by ``(instance, value)``, in
+   one sort.
+3. `compute_instance_stats`: evaluates the spec on the sorted values. It calls
+   `instance_quantiles` once for all quantiles, subtracts for the IQR, and calls `instance_mad` for
+   the MAD.
 
-   - `segment_quantiles` reads each quantile at its position, with NumPy's linear interpolation
+   - `instance_quantiles` reads each quantile at its position, with NumPy's linear interpolation
      (`_lerp`). It does not sort.
-   - `segment_mad` computes the deviations from the median, sorts them with
-     `sort_within_segments` (the second sort) and reads their median with `segment_quantiles`.
+   - `instance_mad` computes the deviations from the median, sorts them with `sort_by_instance`
+     (the second sort) and reads their median with `instance_quantiles`.
 
-Terms shared by the functions here: a segment is one instance owned by the tile, with a dense
-index ``k = 0 .. K-1``. After step 2, the values of segment ``k`` are contiguous and ascending::
+This module never sees the mask: `_group_tile` in `_aggregator.py` has already turned it into the
+instance index of each owned pixel, and `_tile_statistics` has gathered the values of those pixels.
 
-    sorted_values   3  5  9  nan | 1  2 | 4  4  7  8
-    segment         0  0  0  0   | 1  1 | 2  2  2  2
-    position        0  1  2  3   | 4  5 | 6  7  8  9
+Terms shared by the functions here. The instance id of an instance is its label in the mask. Its
+instance index ``k = 0 .. K-1`` is its position among the instances the tile owns, in ascending
+order of their ids, and its row in the output. `instance_index` holds the instance index of each
+pixel. After step 2, the values of instance ``k`` are contiguous and ascending::
 
-    offsets = [0, 4, 6]   position where each segment starts: the cumulative sum of counts
-    counts  = [4, 2, 4]   pixels per segment, NaN included
+    sorted_values    3  5  9  nan | 1  2 | 4  4  7  8
+    instance index   0  0  0  0   | 1  1 | 2  2  2  2
+    position         0  1  2  3   | 4  5 | 6  7  8  9
+
+    offsets = [0, 4, 6]   position where each instance starts: the cumulative sum of counts
+    counts  = [4, 2, 4]   pixels per instance, NaN included
     n_valid = [3, 2, 4]   pixels that are not NaN
 
-NaN sorts last within its segment, so the first ``n_valid[k]`` values are the valid ones, and
-every statistic reads only those, without a Python loop over segments. Applying `nan_policy` is
+NaN sorts last within its instance, so the first ``n_valid[k]`` values are the valid ones, and
+every statistic reads only those, without a Python loop over instances. Applying `nan_policy` is
 the caller's job.
 
-For dtypes of at most 32 bits, the sort packs the segment index and an order-preserving
+For dtypes of at most 32 bits, the sort packs the instance index and an order-preserving
 ``uint32`` encoding of the value into one ``uint64`` key, so that the grouped sort is a plain
 :func:`numpy.sort`, several times faster than :func:`numpy.lexsort`. Wider dtypes use
 :func:`numpy.lexsort`.
@@ -83,30 +89,30 @@ def _from_sortable_uint32(keys: NDArray[np.uint32], dtype: np.dtype) -> NDArray:
     return bits.view(np.float32).astype(dtype)
 
 
-def sort_within_segments(segments: NDArray[np.integer], values: NDArray) -> NDArray:
+def sort_by_instance(instance_index: NDArray[np.integer], values: NDArray) -> NDArray:
     """
-    Sort `values` by ``(segments, values)``.
+    Sort `values` by ``(instance_index, values)``.
 
-    `segments` holds a dense segment index (``0 <= segment < 2**32``) per value, in any order.
-    Returns the values only, grouped by ascending segment index, so segment ``k`` starts at
-    ``offsets[k]``, the sum of the counts of the segments before it: the layout of the module
-    docstring. NaN values sort last within their segment. Exact for every dtype; dtypes of at
+    `instance_index` holds the instance index (``0 <= k < 2**32``) of each value, in any order.
+    Returns the values only, grouped by ascending instance index, so instance ``k`` starts at
+    ``offsets[k]``, the sum of the counts of the instances before it: the layout of the module
+    docstring. NaN values sort last within their instance. Exact for every dtype; dtypes of at
     most 32 bits take the fast packed-key path, wider dtypes fall back to :func:`numpy.lexsort`.
     """
     if values.size == 0:
         return values.copy()
     if _packable(values.dtype):
-        keys = segments.astype(np.uint64) << np.uint64(32)
+        keys = instance_index.astype(np.uint64) << np.uint64(32)
         keys |= _to_sortable_uint32(values).astype(np.uint64)
         keys.sort()
         return _from_sortable_uint32((keys & _LOW_32_BITS).astype(np.uint32), values.dtype)
-    return values[np.lexsort((values, segments))]
+    return values[np.lexsort((values, instance_index))]
 
 
 def _lerp(a: NDArray, b: NDArray, t: NDArray) -> NDArray:
     # The formula of NumPy's quantile interpolation, so that the results equal np.quantile(method="linear"),
     # also next to an infinite value, where `inf - inf` or `inf * 0` makes the quantile NaN, as the class
-    # docstring of DistributionAggregator says. `segment_quantiles` passes the sorted values `a` and `b`
+    # docstring of DistributionAggregator says. `instance_quantiles` passes the sorted values `a` and `b`
     # around the position `(n - 1) * q`; at the last position both are the last value. For [0, 1, 8, inf]:
     #
     #   q     position  a, b      computes                       result
@@ -124,19 +130,19 @@ def _lerp(a: NDArray, b: NDArray, t: NDArray) -> NDArray:
     return out
 
 
-def segment_quantiles(
+def instance_quantiles(
     sorted_values: NDArray,
     offsets: NDArray[np.intp],
     n_valid: NDArray[np.integer],
     q: Sequence[float] | NDArray,
 ) -> NDArray[np.float64]:
     """
-    Quantiles (numpy's default ``"linear"`` method) of every segment of `sorted_values`.
+    Quantiles (numpy's default ``"linear"`` method) of every instance in `sorted_values`.
 
     Does not sort: `sorted_values` has the layout of the module docstring, as
-    :func:`sort_within_segments` returns it. Segment ``k`` starts at ``offsets[k]``; its first
+    :func:`sort_by_instance` returns it. Instance ``k`` starts at ``offsets[k]``; its first
     ``n_valid[k]`` values are used (NaN values are sorted after them). Each quantile is read at
-    its position ``(n_valid[k] - 1) * q``, between the two values around it. Segments without
+    its position ``(n_valid[k] - 1) * q``, between the two values around it. Instances without
     valid values give NaN. Returns shape ``(K, len(q))``.
     """
     q = np.asarray(q, dtype=np.float64)
@@ -155,7 +161,7 @@ def segment_quantiles(
     return out
 
 
-def segment_mad(
+def instance_mad(
     sorted_values: NDArray,
     offsets: NDArray[np.intp],
     counts: NDArray[np.integer],
@@ -163,28 +169,28 @@ def segment_mad(
     median: NDArray[np.float64],
 ) -> NDArray[np.float64]:
     """
-    Median absolute deviation from the median (unscaled) of every segment.
+    Median absolute deviation from the median (unscaled) of every instance.
 
     `sorted_values` has the layout of the module docstring. `median` is the median of each
-    segment, which :func:`compute_segment_stats` has already read with the other quantiles. The
+    instance, which :func:`compute_instance_stats` has already read with the other quantiles. The
     absolute deviations from it are no longer in order, so they are sorted a second time with
-    :func:`sort_within_segments`; their median, read with :func:`segment_quantiles`, is the MAD.
-    As the values are already grouped, the segment index of each value is ``np.repeat`` of the
-    segment indices by `counts`.
+    :func:`sort_by_instance`; their median, read with :func:`instance_quantiles`, is the MAD. As
+    the values are already grouped, the instance index of each value is ``0 .. K-1`` repeated by
+    `counts`.
 
     Integer data of at most 16 bits is exact. Other dtypes sort the deviations as
     ``float32``, which is exact up to float32 rounding (the precision of the output).
     """
-    segments = np.repeat(np.arange(counts.size), counts)
+    instance_index = np.repeat(np.arange(counts.size), counts)
     if sorted_values.dtype.kind in "biu" and sorted_values.dtype.itemsize <= 2:
         # 2 * |x - median| is an integer below 2**18, so uint32 keys are exact
-        deviation = np.abs(2.0 * sorted_values - 2.0 * median[segments]).astype(np.uint32)
+        deviation = np.abs(2.0 * sorted_values - 2.0 * median[instance_index]).astype(np.uint32)
         scale = 0.5
     else:
-        deviation = np.abs(sorted_values.astype(np.float64) - median[segments]).astype(np.float32)
+        deviation = np.abs(sorted_values.astype(np.float64) - median[instance_index]).astype(np.float32)
         scale = 1.0
-    deviation = sort_within_segments(segments, deviation)
-    return segment_quantiles(deviation, offsets, n_valid, [0.5])[:, 0] * scale
+    deviation = sort_by_instance(instance_index, deviation)
+    return instance_quantiles(deviation, offsets, n_valid, [0.5])[:, 0] * scale
 
 
 @dataclass(frozen=True)
@@ -258,7 +264,7 @@ def build_stat_spec(stats_funcs: str | Sequence[str], q: float | Sequence[float]
     return StatSpec(names=tuple(names), quantiles=tuple(quantiles), sources=tuple(sources))
 
 
-def compute_segment_stats(
+def compute_instance_stats(
     sorted_values: NDArray,
     offsets: NDArray[np.intp],
     counts: NDArray[np.integer],
@@ -266,14 +272,13 @@ def compute_segment_stats(
     spec: StatSpec,
 ) -> NDArray[np.float64]:
     """
-    Evaluate `spec` on every segment of `sorted_values`: step 3 of the module docstring.
+    Evaluate `spec` on every instance in `sorted_values`: step 3 of the module docstring.
 
-    The function the statistics task calls after :func:`sort_within_segments`. It reads every
-    quantile of `spec` in one call to :func:`segment_quantiles`, takes the IQR as the difference of
-    two of them, and computes the MAD with :func:`segment_mad`. Returns shape
-    ``(K, len(spec.names))``.
+    The function the statistics task calls after :func:`sort_by_instance`. It reads every quantile
+    of `spec` in one call to :func:`instance_quantiles`, takes the IQR as the difference of two of
+    them, and computes the MAD with :func:`instance_mad`. Returns shape ``(K, len(spec.names))``.
     """
-    table = segment_quantiles(sorted_values, offsets, n_valid, spec.quantiles)
+    table = instance_quantiles(sorted_values, offsets, n_valid, spec.quantiles)
     out = np.empty((counts.size, len(spec.names)), dtype=np.float64)
     for j, (kind, idx) in enumerate(spec.sources):
         if kind == "quantile":
@@ -281,5 +286,5 @@ def compute_segment_stats(
         elif kind == "iqr":
             out[:, j] = table[:, idx[1]] - table[:, idx[0]]
         elif kind == "mad":
-            out[:, j] = segment_mad(sorted_values, offsets, counts, n_valid, table[:, idx[0]])
+            out[:, j] = instance_mad(sorted_values, offsets, counts, n_valid, table[:, idx[0]])
     return out

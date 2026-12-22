@@ -23,8 +23,8 @@ from harpy.aggregation.distribution._layout import (
 from harpy.aggregation.distribution._order_statistics import (
     StatSpec,
     build_stat_spec,
-    compute_segment_stats,
-    sort_within_segments,
+    compute_instance_stats,
+    sort_by_instance,
 )
 from harpy.utils._keys import _INSTANCE_KEY
 
@@ -298,6 +298,8 @@ class DistributionAggregator:
                 owned_ids,
                 *[mask_blocks[block] for block, _, _ in mask_pieces],
             )
+            # the same region as the mask, so that the flat pixel positions of `group` index the image region;
+            # the image may be chunked differently from the mask
             image_pieces = region_pieces(self._image.chunks[1:], plan.region)
             for c, channel_chunk in enumerate(channel_chunks):
                 stats = dask.delayed(_tile_statistics)(
@@ -383,7 +385,21 @@ def _group_tile(
     owned_ids: NDArray,
     *mask_blocks: NDArray,
 ) -> tuple[NDArray[np.intp], NDArray[np.intp], NDArray[np.intp]]:
-    """Pixels (flat index in the region) of the owned instances, their dense instance index, and the count per instance."""
+    """
+    Pixels of the owned instances (flat index in the region), their instance index, and the count per instance.
+
+    The only place where the statistics read the mask. The read region of the mask is flattened with
+    ``reshape(-1)``, row by row (C order: x changes first, then y, then z); `pixels` are the positions
+    of the pixels whose label is in `owned_ids`, and `instance_index` the position of that label in
+    `owned_ids`, as the module docstring of `_order_statistics.py` defines it. Background and
+    instances owned by other tiles drop out. For ``owned_ids = [4, 7]``::
+
+        mask region    flat                  pixels        instance_index   counts
+        4  4  0        [4, 4, 0, 7, 9, 7]    [0, 1, 3, 5]  [0, 0, 1, 1]     [2, 2]
+        7  9  7
+
+    `_tile_statistics` flattens the image region in the same order, so `pixels` index it too.
+    """
     flat = assemble_region(shape, dtype, mask_blocks, placements).reshape(-1)
     n_owned = owned_ids.size
     low = int(owned_ids[0])
@@ -391,18 +407,18 @@ def _group_tile(
     if (dtype.kind == "u" and dtype.itemsize == 8) or span > max(4 * flat.size, 1 << 20):
         position = np.minimum(np.searchsorted(owned_ids, flat), n_owned - 1)
         pixels = np.flatnonzero(owned_ids[position] == flat)
-        segments = position[pixels]
+        instance_index = position[pixels]
     else:
         # dense lookup table over the owned id range: ~3x faster than searchsorted
         lookup = np.full(span, -1, dtype=np.intp)
         lookup[owned_ids.astype(np.int64) - low] = np.arange(n_owned)
         relative = flat.astype(np.int64) - low
         candidates = np.flatnonzero((relative >= 0) & (relative < span))
-        segments = lookup[relative[candidates]]
-        keep = segments >= 0
+        instance_index = lookup[relative[candidates]]
+        keep = instance_index >= 0
         pixels = candidates[keep]
-        segments = segments[keep]
-    return pixels, segments, np.bincount(segments, minlength=n_owned)
+        instance_index = instance_index[keep]
+    return pixels, instance_index, np.bincount(instance_index, minlength=n_owned)
 
 
 def _tile_statistics(
@@ -420,14 +436,14 @@ def _tile_statistics(
     Statistics of shape ``(owned instances, channels in this chunk, len(spec.names))``, after `nan_policy`.
 
     Per channel, it gathers the values of the owned pixels, counts their NaN, sorts them per instance
-    with `sort_within_segments` and reads the statistics with `compute_segment_stats`. The module
+    with `sort_by_instance` and reads the statistics with `compute_instance_stats`. The module
     docstring of `_order_statistics.py` describes these steps and the layout of the sorted values.
 
     With `nan_policy` `None`: the ``"omit"`` values, and one more entry along the last axis with the
     number of NaN pixels. `channel_offset` is the position of the first channel of this chunk along
     ``c``, for the error of ``"raise"``.
     """
-    pixels, segments, counts = group
+    pixels, instance_index, counts = group
     n_channels = shape[0]
     n_stats = len(spec.names)
     out = np.full((counts.size, n_channels, n_stats + (nan_policy is None)), np.nan, dtype=np.float32)
@@ -437,15 +453,18 @@ def _tile_statistics(
         offsets = np.zeros(counts.size, dtype=np.intp)
         np.cumsum(counts[:-1], out=offsets[1:])
         for c in range(n_channels):
+            # `pixels` are flat positions in the read region of the mask (see `_group_tile`). The image region
+            # covers the same pixels and is flattened in the same C order, so this gathers the values of the
+            # owned pixels: value i belongs to instance `instance_index[i]`.
             values = image[c][pixels]
             n_valid = counts
             if values.dtype.kind == "f":
                 is_nan = np.isnan(values)
                 if is_nan.any():
-                    nan_pixels[:, c] = np.bincount(segments[is_nan], minlength=counts.size)
+                    nan_pixels[:, c] = np.bincount(instance_index[is_nan], minlength=counts.size)
                     n_valid = counts - nan_pixels[:, c]
-            sorted_values = sort_within_segments(segments, values)
-            out[:, c, :n_stats] = compute_segment_stats(sorted_values, offsets, counts, n_valid, spec)
+            sorted_values = sort_by_instance(instance_index, values)
+            out[:, c, :n_stats] = compute_instance_stats(sorted_values, offsets, counts, n_valid, spec)
     if nan_policy is None:
         # float32 counts exactly up to 2**24 pixels; the policy only tests for more than 0
         out[:, :, n_stats] = nan_pixels

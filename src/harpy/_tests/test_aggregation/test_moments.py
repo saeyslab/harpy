@@ -222,12 +222,12 @@ def test_index_subset_order_and_missing_labels():
 @pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.uint32, np.int32, np.int64, np.uint64])
 def test_group_labels_matches_unique(dtype, engine):
     block = np.random.default_rng(7).choice(np.array([0, 3, 7, 200], dtype=dtype), size=(2, 30, 40))
-    labels, counts, segments = _group_labels(block, engine)
-    expected_labels, expected_segments, expected_counts = np.unique(block, return_inverse=True, return_counts=True)
+    labels, counts, instance_index = _group_labels(block, engine)
+    expected_labels, expected_index, expected_counts = np.unique(block, return_inverse=True, return_counts=True)
     assert labels.dtype == block.dtype
     np.testing.assert_array_equal(labels, expected_labels)
     np.testing.assert_array_equal(counts, expected_counts)
-    np.testing.assert_array_equal(segments, expected_segments.reshape(-1))
+    np.testing.assert_array_equal(instance_index, expected_index.reshape(-1))
 
 
 def test_channel_batches():

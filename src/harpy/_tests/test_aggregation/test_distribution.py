@@ -15,7 +15,7 @@ from loguru import logger
 from scipy import ndimage
 
 from harpy.aggregation import DistributionAggregator
-from harpy.aggregation.distribution._order_statistics import build_stat_spec, segment_quantiles, sort_within_segments
+from harpy.aggregation.distribution._order_statistics import build_stat_spec, instance_quantiles, sort_by_instance
 
 Q = (0.1, 0.25, 0.9)
 STATS = ("median", "quantiles", "iqr", "mad")
@@ -195,7 +195,7 @@ def test_empty_mask():
 @pytest.mark.parametrize("dtype", [np.bool_, np.uint8, np.int8, np.uint16, np.int16, np.uint32, np.int32, np.float16])
 def test_packed_sort_is_exact(dtype):
     rng = np.random.default_rng(0)
-    segments = rng.integers(0, 50, 5000)
+    instance_index = rng.integers(0, 50, 5000)
     if dtype == np.bool_:
         values = rng.random(5000) < 0.5
     elif np.issubdtype(dtype, np.integer):
@@ -203,14 +203,14 @@ def test_packed_sort_is_exact(dtype):
         values = rng.integers(info.min, info.max, 5000, endpoint=True, dtype=dtype)
     else:
         values = rng.normal(size=5000).astype(dtype)
-    expected = values[np.lexsort((values, segments))]
-    np.testing.assert_array_equal(sort_within_segments(segments, values), expected)
+    expected = values[np.lexsort((values, instance_index))]
+    np.testing.assert_array_equal(sort_by_instance(instance_index, values), expected)
 
 
 def test_packed_sort_float32_special_values():
     values = np.array([np.nan, -np.inf, np.inf, -0.0, 0.0, -1.5, 1.5, np.nan, -np.nan], dtype=np.float32)
-    segments = np.zeros(values.size, dtype=np.intp)
-    out = sort_within_segments(segments, values)
+    instance_index = np.zeros(values.size, dtype=np.intp)
+    out = sort_by_instance(instance_index, values)
     np.testing.assert_array_equal(out[:6], [-np.inf, -1.5, -0.0, 0.0, 1.5, np.inf])
     assert np.isnan(out[6:]).all()
 
@@ -222,15 +222,15 @@ def test_quantiles_of_infinite_values_follow_numpy():
     Quantiles at or next to an infinite value equal those of `np.quantile`, NaN included, without its warning.
 
     NumPy's interpolation gives NaN there, where the quantile is infinite: ``q0`` and ``q0.1`` of the
-    first segment, ``q0.9`` and ``q1`` of the last. scipy gives the infinite values, except for ``q1``,
+    first instance, ``q0.9`` and ``q1`` of the last. scipy gives the infinite values, except for ``q1``,
     so `test_reference.py` leaves out the instance with an infinite value.
     """
-    segments = ([-np.inf, 1.0, 8.0, 9.0], [0.0, 1.0, 8.0, 9.0], [0.0, 1.0, 8.0, np.inf])
+    instances = ([-np.inf, 1.0, 8.0, 9.0], [0.0, 1.0, 8.0, 9.0], [0.0, 1.0, 8.0, np.inf])
     q = (0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0)
-    sorted_values = np.concatenate(segments)
-    sizes = np.array([len(segment) for segment in segments])
-    actual = segment_quantiles(sorted_values, np.r_[0, np.cumsum(sizes)[:-1]], sizes, q)
+    sorted_values = np.concatenate(instances)
+    sizes = np.array([len(instance) for instance in instances])
+    actual = instance_quantiles(sorted_values, np.r_[0, np.cumsum(sizes)[:-1]], sizes, q)
     with np.errstate(invalid="ignore"):  # np.quantile warns for inf - inf
-        expected = np.array([np.quantile(segment, q) for segment in segments])
+        expected = np.array([np.quantile(instance, q) for instance in instances])
     np.testing.assert_array_equal(actual, expected)
     assert np.isnan(actual[[0, 0, 2, 2], [0, 1, 5, 6]]).all()

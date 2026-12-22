@@ -437,7 +437,11 @@ def _channel_batches(channel_chunks: Sequence[int], channel_nbytes: int, budget:
 
 
 def _group_labels(block: NDArray, engine: str = "numba") -> tuple[NDArray, NDArray[np.intp], NDArray[np.intp]]:
-    """Labels present in `block`, their pixel counts, and the dense label index of every pixel (C order)."""
+    """
+    Labels present in `block`, their pixel counts, and the instance index of every pixel (C order).
+
+    The instance index of a pixel is the position of its label among the labels present.
+    """
     flat = block.reshape(-1)
     low, high = int(flat.min()), int(flat.max())
     span = high - low + 1
@@ -451,8 +455,8 @@ def _group_labels(block: NDArray, engine: str = "numba") -> tuple[NDArray, NDArr
         lookup = np.empty(span, dtype=np.intp)
         lookup[present] = np.arange(present.size)
         return (present + low).astype(block.dtype), counts[present], lookup[relative]
-    labels, segments, counts = np.unique(flat, return_inverse=True, return_counts=True)
-    return labels, counts, segments.reshape(-1)
+    labels, instance_index, counts = np.unique(flat, return_inverse=True, return_counts=True)
+    return labels, counts, instance_index.reshape(-1)
 
 
 @numba.njit(nogil=True, cache=True)
@@ -475,10 +479,10 @@ def _lookup_group_kernel(flat, low, span):  # pragma: no cover (compiled)
             labels[k] = j + low
             present[k] = counts[j]
             k += 1
-    segments = np.empty(flat.size, dtype=np.intp)
+    instance_index = np.empty(flat.size, dtype=np.intp)
     for i in range(flat.size):
-        segments[i] = lookup[flat[i] - low]
-    return labels, present, segments
+        instance_index[i] = lookup[flat[i] - low]
+    return labels, present, instance_index
 
 
 def _chunk_partial(
@@ -490,43 +494,43 @@ def _chunk_partial(
 ) -> _Partial:
     """Statistics of one spatial chunk for the channel chunks in `image_blocks`, and its coordinate sums if `offset` is given."""
     group = _group_labels(mask_block, engine)
-    labels, counts, segments = group
+    labels, counts, instance_index = group
     channel_partials = [_chunk_image_stats(group, block, request, engine) for block in image_blocks]
     partial = _join_channels(*channel_partials) if channel_partials else _Partial(labels, counts)
     if offset is not None:
-        partial.coordinate_sum = _coordinate_sums(segments, mask_block.shape, labels.size, engine)
+        partial.coordinate_sum = _coordinate_sums(instance_index, mask_block.shape, labels.size, engine)
         partial.coordinate_sum += counts[:, None] * np.asarray(offset, dtype=np.float64)
     return partial
 
 
 @numba.njit(nogil=True, cache=True)
-def _coordinate_kernel(segments, nz, ny, nx, k):  # pragma: no cover (compiled)
+def _coordinate_kernel(instance_index, nz, ny, nx, k):  # pragma: no cover (compiled)
     out = np.zeros((k, 3))
     i = 0
     for z in range(nz):
         for y in range(ny):
             for x in range(nx):
-                s = segments[i]
-                out[s, 0] += z
-                out[s, 1] += y
-                out[s, 2] += x
+                instance = instance_index[i]
+                out[instance, 0] += z
+                out[instance, 1] += y
+                out[instance, 2] += x
                 i += 1
     return out
 
 
-def _coordinate_sums(segments: NDArray, shape: tuple[int, ...], k: int, engine: str) -> NDArray:
+def _coordinate_sums(instance_index: NDArray, shape: tuple[int, ...], k: int, engine: str) -> NDArray:
     """Sum of the block-local ``z, y, x`` coordinates per label, shape ``(k, 3)``."""
     if engine == "numba":
-        return _coordinate_kernel(segments, *shape, k)
+        return _coordinate_kernel(instance_index, *shape, k)
     out = np.empty((k, 3))
     for axis, coordinate in enumerate(np.indices(shape, sparse=True)):
         weights = np.broadcast_to(coordinate, shape).reshape(-1).astype(np.float64)
-        out[:, axis] = np.bincount(segments, weights=weights, minlength=k)
+        out[:, axis] = np.bincount(instance_index, weights=weights, minlength=k)
     return out
 
 
 @numba.njit(nogil=True, cache=True)
-def _image_kernel(segments, values, k, order, minimum, maximum, bounds):  # pragma: no cover (compiled)
+def _image_kernel(instance_index, values, k, order, minimum, maximum, bounds):  # pragma: no cover (compiled)
     # values: (c, n). Returns mean, M2, M3, M4 of shape (c, k), with moments above `order` zero, and
     # the number of values that are not NaN, shape (c, k). NaN values are left out: `v != v` is true
     # for NaN only, and always false for integers. A label without valid values keeps mean and
@@ -550,21 +554,21 @@ def _image_kernel(segments, values, k, order, minimum, maximum, bounds):  # prag
     if n == 0:
         return mean, m2, m3, m4, valid
     for c in range(n_channels):
-        current = segments[0]
+        current = instance_index[0]
         total = 0.0
         count = 0
         low = highest
         high = lowest
         for i in range(n):
-            s = segments[i]
-            if s != current:
+            instance = instance_index[i]
+            if instance != current:
                 mean[c, current] += total
                 valid[c, current] += count
                 if do_min and low < minimum[c, current]:
                     minimum[c, current] = low
                 if do_max and high > maximum[c, current]:
                     maximum[c, current] = high
-                current = s
+                current = instance
                 total = 0.0
                 count = 0
                 low = highest
@@ -588,22 +592,22 @@ def _image_kernel(segments, values, k, order, minimum, maximum, bounds):  # prag
             if valid[c, j] > 0:
                 mean[c, j] /= valid[c, j]
         if order >= 2:
-            current = segments[0]
+            current = instance_index[0]
             center = mean[c, current]
             s2 = 0.0
             s3 = 0.0
             s4 = 0.0
             for i in range(n):
-                s = segments[i]
-                if s != current:
+                instance = instance_index[i]
+                if instance != current:
                     m2[c, current] += s2
                     m3[c, current] += s3
                     m4[c, current] += s4
                     s2 = 0.0
                     s3 = 0.0
                     s4 = 0.0
-                    current = s
-                    center = mean[c, s]
+                    current = instance
+                    center = mean[c, instance]
                 v = values[c, i]
                 if v != v:
                     continue
@@ -630,7 +634,7 @@ def _chunk_image_stats(
 
     NaN values are left out (see module docstring); `valid` is set where it differs from `counts`.
     """
-    labels, counts, segments = group
+    labels, counts, instance_index = group
     image = image_block.reshape(image_block.shape[0], -1)
     if engine == "numba" and image.dtype == np.float16:
         # numba has no float16; float32 holds every float16 value exactly, so the partial results,
@@ -644,7 +648,7 @@ def _chunk_image_stats(
     can_hold_nan = image.dtype.kind == "f"
     if engine == "numba":
         bounds = np.array([low, high], dtype=image.dtype)
-        mean, *moments, valid = _image_kernel(segments, image, k, request.order, minimum, maximum, bounds)
+        mean, *moments, valid = _image_kernel(instance_index, image, k, request.order, minimum, maximum, bounds)
         if request.order >= 1:
             partial.mean = mean.T
         partial.m2, partial.m3, partial.m4 = (
@@ -659,14 +663,14 @@ def _chunk_image_stats(
         valid = np.broadcast_to(counts[:, None], (k, n_channels))
         for c in range(n_channels):
             if request.minimum:
-                smallest.at(minimum[c], segments, image[c])
+                smallest.at(minimum[c], instance_index, image[c])
             if request.maximum:
-                largest.at(maximum[c], segments, image[c])
+                largest.at(maximum[c], instance_index, image[c])
             is_nan = np.isnan(image[c]) if can_hold_nan else None
             if is_nan is not None and is_nan.any():
                 if partial.valid is None:
                     partial.valid = valid = valid.astype(np.int64)
-                valid[:, c] -= np.bincount(segments[is_nan], minlength=k)
+                valid[:, c] -= np.bincount(instance_index[is_nan], minlength=k)
             else:
                 is_nan = None
             if request.order == 0:
@@ -675,7 +679,7 @@ def _chunk_image_stats(
             if is_nan is not None:
                 values[is_nan] = 0.0
             n = valid[:, c].astype(np.float64)
-            total = np.bincount(segments, weights=values, minlength=k)
+            total = np.bincount(instance_index, weights=values, minlength=k)
             moments["mean"][:, c] = np.divide(total, n, out=np.zeros(k), where=n > 0)
             if request.order >= 2:
                 # An infinite value makes the mean infinite, so its centered value is `inf - inf` and the
@@ -683,15 +687,15 @@ def _chunk_image_stats(
                 # gives for an infinite value. This silences only NumPy's warning for creating NaN; numba
                 # does not warn. The same in `_merge`, and in `_lerp` of `_order_statistics.py`.
                 with np.errstate(invalid="ignore"):
-                    d = values - moments["mean"][segments, c]
+                    d = values - moments["mean"][instance_index, c]
                     if is_nan is not None:
                         d[is_nan] = 0.0
                     d2 = d * d
-                    moments["m2"][:, c] = np.bincount(segments, weights=d2, minlength=k)
+                    moments["m2"][:, c] = np.bincount(instance_index, weights=d2, minlength=k)
                     if request.order >= 3:
-                        moments["m3"][:, c] = np.bincount(segments, weights=d2 * d, minlength=k)
+                        moments["m3"][:, c] = np.bincount(instance_index, weights=d2 * d, minlength=k)
                     if request.order >= 4:
-                        moments["m4"][:, c] = np.bincount(segments, weights=d2 * d2, minlength=k)
+                        moments["m4"][:, c] = np.bincount(instance_index, weights=d2 * d2, minlength=k)
         for name, values in moments.items():
             setattr(partial, name, values)
     if request.minimum:
