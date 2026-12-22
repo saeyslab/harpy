@@ -181,7 +181,6 @@ usage.md
 Tutorials <https://github.com/vibspatial/spatial_multi_omics_training>
 tutorials/general/techno_specific.ipynb
 api.md
-canonical_centers.md
 tutorials/general/benchmark.ipynb
 tutorials/hpc/index.md
 contributing.md

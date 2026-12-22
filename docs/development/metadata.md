@@ -164,7 +164,7 @@ adata.uns = {
 }
 ```
 
-[Canonical-center interoperability](../canonical_centers.md) describes the
+[Canonical-center interoperability](canonical_centers.md) describes the
 entries of `spatial_canonical`.
 
 Each `feature_matrices` record describes the `.obsm` matrix with the same
@@ -199,7 +199,7 @@ Canonical centers use each source labels element's **intrinsic scale-0 pixel
 coordinates**, stored in `(z, y, x)` order, with `z = 0` for 2D. Different regions
 need not share a coordinate frame. Source dimensions distinguish 2D from 3D;
 these centers are not coordinates in a shared global system. See
-[Canonical-center interoperability](../canonical_centers.md).
+[Canonical-center interoperability](canonical_centers.md).
 
 ## The table annotation
 

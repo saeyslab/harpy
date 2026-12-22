@@ -2,8 +2,8 @@
 
 One pass over the labels finds the area and bounding box of every instance. Each instance
 is then owned by exactly one tile (a chunk of the labels array): the tile that contains the
-midpoint of its bounding box. A tile reads the union of the bounding boxes of the instances
-it owns, so every owned instance is complete in the region the tile reads.
+midpoint of its bounding box. A tile reads the smallest box that holds the bounding boxes of
+the instances it owns, its read region, so every owned instance is complete in it.
 """
 
 from __future__ import annotations

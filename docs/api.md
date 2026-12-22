@@ -268,7 +268,7 @@ the table, for example `sdata.tables["table"]`.
 
 Centers of a table's label instances, stored in `obsm["spatial_canonical"]`
 for exchange with downstream packages. `tb.aggregate_points` writes them with
-the table; see [canonical-center interoperability](canonical_centers.md) for
+the table; see [canonical-center interoperability](development/canonical_centers.md) for
 the contract.
 
 ```{eval-rst}

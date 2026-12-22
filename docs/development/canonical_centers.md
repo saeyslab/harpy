@@ -7,7 +7,7 @@ authors. Most Harpy users obtain canonical centers through
 existing table that annotates labels elements with
 {func}`harpy.tb.add_canonical_centers <harpy.tb.add_canonical_centers>`, and do
 not need the validation API, types and constants of
-[`harpy.table.canonical_centers`](api.md#canonical-centers).
+[`harpy.table.canonical_centers`](../api.md#canonical-centers).
 
 Canonical centers are stored as two AnnData components:
 
@@ -145,4 +145,4 @@ rebuild them:
 ## API
 
 The functions, types and constants are listed in the
-[API reference](api.md#canonical-centers).
+[API reference](../api.md#canonical-centers).

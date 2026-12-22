@@ -111,6 +111,29 @@ Code layout:
       an alias or deprecation period. It is a recent feature, and an alias adds overhead.
       `hp.utils.DistributionAggregator` was never released.
 
+Docs:
+
+- [x] How `DistributionAggregator` works is shown on a docs page, `docs/development/aggregation.md`,
+      with two figures, one of the chunks, owner tiles and read regions and one of one task, and a
+      mermaid flowchart of the tasks and how their results are collected. Not in the docstring: an
+      image shows only as a path in the IDE and in `help()`, and image paths from the pages
+      autosummary generates are awkward. The class docstring links to the page.
+- [x] The page is developer documentation: it is listed under Development
+      (`docs/contributing.md`), not in the top-level menu next to the API. The canonical-center page
+      moves there with it, to `docs/development/canonical_centers.md`; its old URL,
+      `/canonical_centers.html`, published since v0.5.0, no longer exists in the latest docs, as no
+      redirect extension is installed.
+- [x] The figure is committed as an SVG, without the script that draws it: the script imports
+      private functions and nothing would run it, so it would break unnoticed. A comment in the page
+      source names the commit the figure was drawn from; when ownership or read regions change, the
+      figure is redrawn by hand.
+- [x] Figures are drawn at the width of the page column, 7.9 inches or about 760 px, with text of at
+      least 9 pt, which shows at 12 px. A figure drawn wider is shrunk to the column, and its text
+      with it: the first draft, 13 inches wide, showed its text at 5 to 7 px.
+- [x] Mermaid diagrams take their own height (`mermaid_height = "auto"` in `docs/conf.py`). The
+      default of `sphinxcontrib-mermaid`, `"500px"`, shrinks a tall diagram until it fits: the
+      flowchart's labels showed at 4 px, those of `docs/development/storage.md` at 2 and 3 px.
+
 Tests:
 
 - [x] Only the reference tests of [Tests against scipy](#tests-against-scipy) compare the values of
@@ -595,12 +618,76 @@ Tests:
       check of `conftest.py`.
 - [x] A fresh `python -c "import harpy"` succeeds, and `hp.aggregation.MomentAggregator` and
       `hp.aggregation.DistributionAggregator` resolve.
-- [ ] The tests of the callers whose imports change: `test_utils/test_aggregate.py`,
+- [x] The tests of the callers whose imports change: `test_utils/test_aggregate.py`,
       `test_utils/test_featurize.py`, `test_table/test_add_feature_matrix.py`,
       `test_table/test_allocation_intensity.py`, `test_table/test_canonical_centers.py`,
       `test_table/test_pixel_clustering/test_neighbors.py` and
       `test_image/test_segmentation/test_filter_masks.py`. These are several modules: ask before
-      running them, with `-n auto`.
+      running them, with `-n auto`. 99 pass; `test_spatial_pixel_neighbors` is skipped, as squidpy
+      is not installed in `.venv`, so `_neighbors.py` is checked only by importing it.
+
+## Docs page: how `DistributionAggregator` works
+
+After the move, as the page names `hp.aggregation`; independent of sections 3 and 4. See the
+decisions on the docs.
+
+Files: [`docs/development/aggregation.md`](../../docs/development/aggregation.md) (new),
+`docs/_static/img/distribution_aggregator_tiles.svg` and
+`docs/_static/img/distribution_aggregator_task.svg` (new),
+[`docs/contributing.md`](../../docs/contributing.md), [`docs/index.md`](../../docs/index.md),
+[`docs/conf.py`](../../docs/conf.py), and for the canonical-center page
+[`docs/development/canonical_centers.md`](../../docs/development/canonical_centers.md) (moved),
+[`docs/api.md`](../../docs/api.md) and
+[`docs/development/metadata.md`](../../docs/development/metadata.md),
+[`harpy/aggregation/distribution/_aggregator.py`](../../src/harpy/aggregation/distribution/_aggregator.py).
+
+The figure and the flowchart were drafted and reviewed on 2026-12-22, and the figure was redrawn the
+same day at the width of the page as two figures:
+
+- The figures: a synthetic mask of 96 × 144 pixels in chunks of 48 × 48, with synthetic pixel
+  values; the owners, read regions, grouping, sorts and quantiles come from
+  `compute_instance_boxes`, `assign_owner_tiles`, `plan_tiles`, `_group_tile`,
+  `sort_within_segments` and `segment_quantiles`. The first figure, under "From chunks to tasks",
+  has three panels in a row: (a) chunks and instances, those that cross a chunk border in dark
+  gray; (b) owner tiles, with the midpoint of each bounding box, colored for tiles (0, 1) and
+  (1, 1); (c) the read regions of those two tiles, with the bounding boxes of their instances and a
+  long instance that stretches one region into both neighbouring chunks. The second, before the
+  paragraph on one task, is (d): one task of tile (0, 1), with the sorted values per instance with
+  q0.25, median and q0.75, and the second sort of the MAD. Each panel has a title and a short key of
+  its marks; the page text explains them.
+- The flowchart: the eager steps (quantiles to read, bounding boxes, owner tiles, read regions),
+  the Dask graph (grouping per tile, statistics per tile and channel chunk, blocks stacked along
+  the instances, channel chunks joined), then `aggregate_stats` (compute, sort by instance id,
+  `nan_policy`, one DataFrame per statistic) and `aggregate_stats_lazy` (ids in tile order, the lazy
+  array, the policy applied per task).
+
+Tasks:
+
+- [x] `docs/development/aggregation.md`: a title and a short text per step, the figures, and the
+      flowchart in a ` ```mermaid ` block, as in `docs/development/storage.md`. The text also says
+      what `index` and `depth` change, which the flowchart leaves out, and links to the API entries
+      of both aggregators. A comment in the page source (`%` in MyST) names the commit the figures were
+      drawn from, and that they were drawn with Harpy's layout and statistics functions on a
+      synthetic mask.
+- [x] `docs/_static/img/distribution_aggregator_tiles.svg` (a to c, 26 KB) and
+      `docs/_static/img/distribution_aggregator_task.svg` (d, 46 KB), which replace the first draft,
+      `distribution_aggregator.svg`. Text is kept as text (`svg.fonttype = "none"`), which makes the
+      files smaller than text drawn as paths. Each has a line saying that the mask or the values
+      are synthetic. The `trailing-whitespace` hook strips spaces at line ends inside their path
+      data, which leaves the paths as they are.
+- [x] `docs/conf.py`: `mermaid_height = "auto"`.
+- [x] `docs/contributing.md`: the page in the Development toctree, after `development/deprecations`
+      and before `development/canonical_centers`, each with a "See …" section; both pages out of the
+      top-level toctree of `docs/index.md`. The figure paths are absolute (`/_static/img/…`), and
+      the links of and to the canonical-center page follow its move: `docs/api.md`,
+      `docs/development/metadata.md` (twice) and its own two links to `api.md`.
+- [x] The Notes of `DistributionAggregator`: one line that links the page, with `:doc:`.
+- [x] Render the flowchart with `mmdc` to check its syntax.
+- [x] Build the docs once to check the page, the figure and the link from the docstring; ask before
+      building, as it takes long. The first build showed the figure and the flowchart too small to
+      read, which led to the redraw and to `mermaid_height`.
+- [x] The title of the flowchart's subgraph, "Dask graph, run when the array is computed", wrapped
+      and its second line ran into the first box. Now "Dask graph (lazy)", on one line.
 
 ## 3. `hp.tb.add_feature_matrix`
 
@@ -739,11 +826,12 @@ In this order, running the focused tests of each step:
 2. [x] Section 2: `nan_policy` in both aggregators, with the timings, and the float16 check of
        [Open](#open).
 3. [x] [Tests against scipy](#tests-against-scipy), before section 3, whose tests rely on it.
-4. [ ] [Move the aggregators to `harpy.aggregation`](#move-the-aggregators-to-harpyaggregation),
+4. [x] [Move the aggregators to `harpy.aggregation`](#move-the-aggregators-to-harpyaggregation),
        before section 3, which imports them.
-5. [ ] Section 3: `add_feature_matrix`.
-6. [ ] Section 4: `aggregate_image`.
-7. [ ] A broader run of `src/harpy/_tests/test_table/`, `src/harpy/_tests/test_utils/` and
+5. [x] [Docs page: how `DistributionAggregator` works](#docs-page-how-distributionaggregator-works).
+6. [ ] Section 3: `add_feature_matrix`.
+7. [ ] Section 4: `aggregate_image`.
+8. [ ] A broader run of `src/harpy/_tests/test_table/`, `src/harpy/_tests/test_utils/` and
        `src/harpy/_tests/test_aggregation/` at the end, as section 2 changes results of every caller
        of `MomentAggregator`; ask before running it.
 
@@ -778,6 +866,9 @@ In this order, running the focused tests of each step:
 - The number of valid pixels as a statistic of its own (`valid_count`), and a policy with a threshold
   on the fraction of valid pixels. Both can be added later on the valid counts that section 2 adds.
 - Moving `get_instance_size` and `RasterAggregator` out of `utils/_aggregate.py`.
+- `MomentAggregator` on the docs page `docs/development/aggregation.md`: its per-chunk partial
+  results and their
+  merge in a tree.
 
 ## Log
 
@@ -832,3 +923,25 @@ In this order, running the focused tests of each step:
   moved file as a rename. `test_reference.py` (96), `test_moments.py` (39) and
   `test_distribution.py` (17) pass, alone and with `-n auto`, with `RuntimeWarning` as an error;
   `import harpy` and the six calling modules import. The tests of the callers are not yet run.
+- 2026-12-22: docstrings of `DistributionAggregator`: the read region defined, the MAD's second sort,
+  and peak memory per task measured with `tracemalloc` (40 to 45 bytes per owned pixel, up to 70 with
+  `"mad"`; the grouping task 35 bytes per pixel of the read region), replacing an unmeasured 24.
+  Step added: a docs page with a figure and a mermaid flowchart, drafted and reviewed; the figure is
+  committed without its script.
+- 2026-12-22: the tests of the callers of the move pass (99, one skipped without squidpy); the move
+  is done. Docs page implemented, uncommitted for review: `docs/aggregation.md`, the SVG figure, the
+  toctree entry and the link from the Notes of `DistributionAggregator`. Its flowchart renders with
+  `mmdc`; the docs are not yet built.
+- 2026-12-22: docs built (40 warnings, none from the page or `harpy.aggregation`; most from stale
+  files in the git-ignored `docs/generated`). On the page the figure showed at 61 % of its size,
+  its text at 5 to 7 px, and the flowchart at 27 %, its labels at 4 px, as `sphinxcontrib-mermaid`
+  fixes diagrams at 500 px high. The figure is redrawn at the page width as two figures, and
+  `mermaid_height = "auto"`. Rebuilt: both figures show at their own size, their text at 12 px or
+  more, and the flowchart's labels at 10.7 px. The subgraph title is shortened to one line; the docs
+  page step is done.
+- 2026-12-22: the docs page and the canonical-center page moved to `docs/development/`, listed under
+  Development rather than in the top-level menu; their links follow.
+- 2026-12-22: the module docstring of `_order_statistics.py` is the map of one task: the steps in
+  order (spec, sort, statistics), which function does what and does not, and the layout of the
+  sorted values (`offsets`, `counts`, `n_valid`) with an example. The docstrings of its functions
+  and of `_tile_statistics` refer to it; the docs page names the three modules.

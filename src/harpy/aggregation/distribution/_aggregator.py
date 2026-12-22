@@ -71,21 +71,26 @@ class DistributionAggregator:
 
     Notes
     -----
-    The computation has three steps:
+    The computation has three steps, drawn on :doc:`/development/aggregation`, with a flowchart of
+    how the results are collected:
 
     1. One pass over the mask computes each instance's area and bounding box.
     2. Each instance is owned by one tile: the chunk of the mask containing the midpoint
-       of its bounding box. A tile reads the union of the bounding boxes of the instances
-       it owns. This is a halo of exactly the size those instances need, so instances that
-       cross chunk borders are complete without choosing a `depth`.
+       of its bounding box. A tile reads the smallest box that holds the bounding boxes of
+       the instances it owns, its read region, from the mask and from the image. The read
+       region extends beyond the chunk exactly as far as those instances do, so instances
+       that cross chunk borders are complete without choosing a `depth`.
     3. Per tile and per chunk of channels, one task gathers the pixel values of the owned
        instances and sorts them per instance in one vectorized sort. The median, the
        quantiles and the IQR are read from the sorted values at their positions; the MAD
-       sorts the absolute deviations from the median a second time. The mask region is
-       grouped once per tile and shared by the channel chunks.
+       sorts the absolute deviations from the median a second time. The read region of the
+       mask is grouped once per tile and shared by the channel chunks.
 
-    Peak memory per task is about one read region of the mask plus one read region of a
-    channel chunk, plus about 24 bytes per owned pixel.
+    Peak memory per task is about the read region of its tile in one channel chunk of the
+    image (its pixels times the channels of the chunk) plus 40 to 45 bytes per owned
+    pixel, or up to 70 with ``"mad"``. The task that groups the mask of a tile, once for
+    all its channel chunks, needs about the read region of the mask plus 35 bytes per
+    pixel of that region.
 
     Examples
     --------
@@ -413,6 +418,10 @@ def _tile_statistics(
 ) -> NDArray[np.float32]:
     """
     Statistics of shape ``(owned instances, channels in this chunk, len(spec.names))``, after `nan_policy`.
+
+    Per channel, it gathers the values of the owned pixels, counts their NaN, sorts them per instance
+    with `sort_within_segments` and reads the statistics with `compute_segment_stats`. The module
+    docstring of `_order_statistics.py` describes these steps and the layout of the sorted values.
 
     With `nan_policy` `None`: the ``"omit"`` values, and one more entry along the last axis with the
     number of NaN pixels. `channel_offset` is the position of the first channel of this chunk along

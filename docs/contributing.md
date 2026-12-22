@@ -14,12 +14,25 @@ responsibilities of writers and the publication layer during recovery.
 See [Deprecating functions and parameters](development/deprecations.md) for
 the warning, message and docstring that every deprecation in Harpy uses.
 
+## Aggregation
+
+See [How `DistributionAggregator` works](development/aggregation.md) for how
+the median, quantiles, IQR and MAD of every instance are computed tile by tile,
+and how the results are collected.
+
+## Canonical centers
+
+See [Canonical-center interoperability](development/canonical_centers.md) for
+the contract for exchanging label-instance centers with downstream packages.
+
 ```{toctree}
 :hidden: true
 
 development/storage
 development/metadata
 development/deprecations
+development/aggregation
+development/canonical_centers
 ```
 
 ## Setting up a development environment
