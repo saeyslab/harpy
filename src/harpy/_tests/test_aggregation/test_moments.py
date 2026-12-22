@@ -15,8 +15,8 @@ import pytest
 from loguru import logger
 from scipy import ndimage
 
-from harpy.utils import MomentAggregator
-from harpy.utils._moments import (
+from harpy.aggregation import MomentAggregator
+from harpy.aggregation.moments._aggregator import (
     _channel_batches,
     _chunk_partial,
     _group_labels,
@@ -46,10 +46,10 @@ def _raise(block: np.ndarray) -> np.ndarray:
 
 
 @contextmanager
-def _utils_logs():
+def _aggregation_logs():
     records = []
     sink_id = logger.add(
-        records.append, format="{message}", filter=lambda record: record["name"].startswith("harpy.utils")
+        records.append, format="{message}", filter=lambda record: record["name"].startswith("harpy.aggregation")
     )
     try:
         yield records
@@ -100,7 +100,7 @@ def test_nan_report(nan_policy, engine):
     aggregator = MomentAggregator(
         da.from_array(mask, chunks=(1, 40, 50)), da.from_array(image, chunks=(2, 1, 40, 50)), engine=engine
     )
-    with _utils_logs() as records:
+    with _aggregation_logs() as records:
         dfs = aggregator.aggregate_stats(IMAGE_STATS, nan_policy=nan_policy)
 
     reports = [r.record for r in records if "have NaN pixels" in r.record["message"]]
@@ -135,7 +135,7 @@ def test_nan_policy_raise(engine):
     image = np.random.default_rng(12).normal(size=(2, *mask.shape)).astype(np.float32)
     image[1][tuple(np.argwhere(mask == 0)[:5].T)] = np.nan
     aggregator = MomentAggregator(mask_da, da.from_array(image, chunks=(1, 1, 40, 50)), engine=engine)
-    with _utils_logs() as records:
+    with _aggregation_logs() as records:
         raised = aggregator.aggregate_stats(IMAGE_STATS, nan_policy="raise")
         propagated = aggregator.aggregate_stats(IMAGE_STATS)
     assert _messages(records) == []
@@ -165,7 +165,7 @@ def test_nan_policy_without_nan(engine):
             da.from_array(mask, chunks=(1, 40, 50)), da.from_array(image, chunks=(1, 1, 40, 50)), engine=engine
         )
         stats_funcs = (*IMAGE_STATS, "count")
-        with _utils_logs() as records:
+        with _aggregation_logs() as records:
             results = [aggregator.aggregate_stats(stats_funcs, nan_policy=p) for p in ("propagate", "omit", "raise")]
         assert not any("NaN pixels" in message for message in _messages(records))
         for dfs in results[1:]:
@@ -251,7 +251,7 @@ def test_channel_batches_follow_max_task_bytes(monkeypatch):
         blocks_per_task.append(len(image_blocks))
         return _chunk_partial(mask_block, offset, request, engine, *image_blocks)
 
-    monkeypatch.setattr("harpy.utils._moments._chunk_partial", record)
+    monkeypatch.setattr("harpy.aggregation.moments._aggregator._chunk_partial", record)
     # one channel of a spatial chunk is 40 * 50 * 2 bytes, so a task gets at most two channel chunks
     actual = MomentAggregator(mask_da, image_da, max_task_bytes="8000B").aggregate_stats(stats)
     assert sorted(blocks_per_task) == [1] * 9 + [2] * 18  # 9 spatial chunks, channel batches [0, 1], [2, 3], [4]

@@ -513,6 +513,22 @@ Plotting functions.
     plot_points_density
 ```
 
+## Aggregation
+
+Per-instance statistics of labels and image intensities, from Dask arrays.
+
+```{eval-rst}
+
+.. module:: harpy.aggregation
+.. currentmodule:: harpy
+
+.. autosummary::
+    :toctree: generated
+
+    aggregation.MomentAggregator
+    aggregation.DistributionAggregator
+```
+
 ## Utils
 
 Utility functions.
@@ -525,8 +541,6 @@ Utility functions.
 .. autosummary::
     :toctree: generated
 
-    utils.MomentAggregator
-    utils.DistributionAggregator
     utils.Featurizer
     utils.kronos_embedding
     utils.bounding_box_query

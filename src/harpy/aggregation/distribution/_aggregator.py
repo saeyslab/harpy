@@ -9,8 +9,8 @@ import pandas as pd
 from loguru import logger as log
 from numpy.typing import NDArray
 
-from harpy.utils._keys import _INSTANCE_KEY
-from harpy.utils._layout import (
+from harpy.aggregation._nan_policy import NanPolicy, check_nan_policy, report_nan_pixels
+from harpy.aggregation.distribution._layout import (
     InstanceBoxes,
     TilePlan,
     assemble_region,
@@ -20,8 +20,13 @@ from harpy.utils._layout import (
     region_pieces,
     required_depth,
 )
-from harpy.utils._nan_policy import NanPolicy, check_nan_policy, report_nan_pixels
-from harpy.utils._order_statistics import StatSpec, build_stat_spec, compute_segment_stats, sort_within_segments
+from harpy.aggregation.distribution._order_statistics import (
+    StatSpec,
+    build_stat_spec,
+    compute_segment_stats,
+    sort_within_segments,
+)
+from harpy.utils._keys import _INSTANCE_KEY
 
 _AXIS_NAMES = ("z", "y", "x")
 
@@ -30,7 +35,7 @@ class DistributionAggregator:
     """
     Per-instance distribution statistics of image intensities (median, quantiles, IQR, MAD), computed out of core.
 
-    Unlike the statistics of :class:`harpy.utils.MomentAggregator`, quantiles cannot be
+    Unlike the statistics of :class:`harpy.aggregation.MomentAggregator`, quantiles cannot be
     combined from per-chunk partial results: they need all pixel values of an instance at
     once. This class computes them tile by tile, with Dask, on the CPU.
 
@@ -61,7 +66,7 @@ class DistributionAggregator:
 
     See Also
     --------
-    harpy.utils.MomentAggregator : count, sum, mean, variance, skewness, kurtosis, minimum,
+    harpy.aggregation.MomentAggregator : count, sum, mean, variance, skewness, kurtosis, minimum,
         maximum and center of mass of every instance, in one pass.
 
     Notes
@@ -91,7 +96,7 @@ class DistributionAggregator:
         image = sdata["raw_image_fov0"].data[:, None, ...]  # (c, z, y, x)
         mask = sdata["label_whole_fov0"].data[None, ...]  # (z, y, x)
 
-        aggregator = hp.utils.DistributionAggregator(mask_dask_array=mask, image_dask_array=image)
+        aggregator = hp.aggregation.DistributionAggregator(mask_dask_array=mask, image_dask_array=image)
         dfs = aggregator.aggregate_stats(stats_funcs=("median", "quantiles", "iqr", "mad"), q=(0.1, 0.9))
         dfs["median"]  # one row per instance, one column per channel
     """

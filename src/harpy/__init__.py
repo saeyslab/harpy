@@ -32,6 +32,7 @@ else:
 # use aliases from more convenient names
 # isort: off
 from harpy import utils  # noqa: E402
+from harpy import aggregation  # noqa: E402
 from harpy import externals  # noqa: E402
 from harpy import io  # noqa: E402
 from harpy import datasets  # noqa: E402
@@ -57,6 +58,7 @@ __all__ = [
     "get_element_microns_per_pixel",
     "validate_coordinate_system_metadata",
     "utils",
+    "aggregation",
     "externals",
     "io",
     "datasets",

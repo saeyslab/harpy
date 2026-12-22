@@ -27,6 +27,7 @@ import pytest
 from spatialdata import read_zarr
 from spatialdata.datasets import blobs
 
+from harpy.aggregation.moments._aggregator import _image_kernel
 from harpy.datasets.cluster_blobs import cluster_blobs
 from harpy.datasets.pixie_example import pixie_example
 from harpy.datasets.proteomics import mibi_example
@@ -37,7 +38,6 @@ from harpy.datasets.transcriptomics import (
     visium_hd_example_custom_binning,
 )
 from harpy.table._allocation_intensity import aggregate_image
-from harpy.utils._moments import _image_kernel
 
 
 def pytest_configure(config):

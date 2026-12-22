@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 from scipy import ndimage, stats
 
-from harpy.utils import DistributionAggregator, MomentAggregator
+from harpy.aggregation import DistributionAggregator, MomentAggregator
 
 QUANTILES = {"q0": 0.0, "q0.1": 0.1, "q0.25": 0.25, "q0.9": 0.9, "q1": 1.0}
 

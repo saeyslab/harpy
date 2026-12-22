@@ -14,6 +14,7 @@ from spatialdata import SpatialData
 from spatialdata.models import TableModel
 
 from harpy._storage._anndata import _matrix_format, _MissingAnnDataElement, _read_anndata_element
+from harpy.aggregation.moments._aggregator import MomentAggregator
 from harpy.image._image import _get_translation, _precondition, _resolve_channels, get_dataarray
 from harpy.table._metadata import (
     _ADD_FEATURE_MATRIX_SOURCE_KIND,
@@ -36,7 +37,6 @@ from harpy.table.io._components import _check_in_memory_versus_storage_axes, _co
 from harpy.table.io._components_by_region import add_table_components_by_region
 from harpy.table.io._write_validation import _validated_observation_pairs
 from harpy.utils._keys import _CELL_INDEX, _INSTANCE_KEY, _REGION_KEY
-from harpy.utils._moments import MomentAggregator
 from harpy.utils.utils import _make_list
 
 _INTENSITY_FEATURES = ("sum", "mean", "var", "min", "max", "kurtosis", "skew")

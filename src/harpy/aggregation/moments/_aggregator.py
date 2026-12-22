@@ -44,8 +44,8 @@ from dask.utils import parse_bytes
 from loguru import logger as log
 from numpy.typing import NDArray
 
+from harpy.aggregation._nan_policy import NanPolicy, check_nan_policy, report_nan_pixels
 from harpy.utils._keys import _INSTANCE_KEY
-from harpy.utils._nan_policy import NanPolicy, check_nan_policy, report_nan_pixels
 
 _MOMENT_ORDER = {"count": 0, "sum": 1, "mean": 1, "var": 2, "skew": 3, "kurtosis": 4}
 SUPPORTED_STATS = (*_MOMENT_ORDER, "min", "max", "center_of_mass")
@@ -144,7 +144,7 @@ class MomentAggregator:
 
     See Also
     --------
-    harpy.utils.DistributionAggregator : median, quantiles, interquartile range and median
+    harpy.aggregation.DistributionAggregator : median, quantiles, interquartile range and median
         absolute deviation of every instance, which cannot be merged from per-chunk results.
 
     Notes
@@ -167,7 +167,7 @@ class MomentAggregator:
         image = hp.im.get_dataarray(sdata, element_name="raw_image_fov0").data[:, None]  # ('c', 'z', 'y', 'x')
         labels = hp.im.get_dataarray(sdata, element_name="label_whole_fov0").data[None]  # ('z', 'y', 'x')
 
-        aggregator = hp.utils.MomentAggregator(
+        aggregator = hp.aggregation.MomentAggregator(
             mask_dask_array=labels.rechunk(image.chunks[1:]),  # same spatial chunks as the image
             image_dask_array=image,
         )

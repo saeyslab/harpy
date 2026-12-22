@@ -14,8 +14,8 @@ import pytest
 from loguru import logger
 from scipy import ndimage
 
-from harpy.utils import DistributionAggregator
-from harpy.utils._order_statistics import build_stat_spec, segment_quantiles, sort_within_segments
+from harpy.aggregation import DistributionAggregator
+from harpy.aggregation.distribution._order_statistics import build_stat_spec, segment_quantiles, sort_within_segments
 
 Q = (0.1, 0.25, 0.9)
 STATS = ("median", "quantiles", "iqr", "mad")
@@ -47,7 +47,7 @@ def _image(mask_shape, n_channels, dtype, seed=1) -> np.ndarray:
 
 def _logs():
     records = []
-    sink_id = logger.add(records.append, format="{message}", filter="harpy.utils._nan_policy")
+    sink_id = logger.add(records.append, format="{message}", filter="harpy.aggregation._nan_policy")
     return records, sink_id
 
 

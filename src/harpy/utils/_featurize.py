@@ -22,9 +22,9 @@ from loguru import logger as log
 from numpy.typing import NDArray
 from sklearn.decomposition import PCA
 
+from harpy.aggregation.moments._aggregator import MomentAggregator
 from harpy.image.segmentation._utils import _rechunk_overlap
 from harpy.utils._keys import _INSTANCE_KEY
-from harpy.utils._moments import MomentAggregator
 from harpy.utils.utils import (
     _da_unique,
     _dummy_embedding,

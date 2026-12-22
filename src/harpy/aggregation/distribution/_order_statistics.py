@@ -82,7 +82,7 @@ def _lerp(a: NDArray, b: NDArray, t: NDArray) -> NDArray:
     #   1     3         inf, inf  inf + (inf - inf) * 0          NaN
     #
     # This silences only NumPy's warning for creating NaN, which np.quantile does give. The same in
-    # `_chunk_image_stats` and `_merge` of `_moments.py`.
+    # `_chunk_image_stats` and `_merge` of `moments/_aggregator.py`.
     with np.errstate(invalid="ignore"):
         diff = b - a
         out = a + diff * t
