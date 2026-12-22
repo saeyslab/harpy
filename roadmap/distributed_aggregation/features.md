@@ -98,6 +98,15 @@ Stored results:
 - [x] `hp.tb.aggregate_image` records no `nan_policy`, as it records no metadata; `append=True` can
       therefore join rows computed under different policies. This is a [limitation](#limitations).
 
+Tests:
+
+- [x] Only the reference tests of [Tests against scipy](#tests-against-scipy) compare the values of
+      the statistics with another implementation: scipy, for both aggregators, in one module whose
+      parameters show every dtype, policy, engine and mask they cover. Other tests compare an
+      aggregator with itself, check messages, errors and metadata, or test a component. scipy
+      rather than scikit-image, whose `regionprops` has no skew, kurtosis, quantiles, IQR, MAD or
+      `nan_policy`.
+
 ## Open
 
 1. **float16 images.** The default numba engine of `MomentAggregator` probably fails on them today:
@@ -105,6 +114,35 @@ Stored results:
    0.68.1. This predates the change; distribution features would work on them. Settle it with one
    `MomentAggregator` call on a float16 image during section 2. If it fails, decide between casting
    float16 to float32 for the kernels and leaving it out of scope.
+
+   Checked during section 2: `MomentAggregator(..., engine="numba")` raises
+   `NotImplementedError: float16` on a float16 image, before the change (HEAD 4aca0b5a) and after it.
+   `engine="numpy"` and `DistributionAggregator` work on it, NaN pixels included.
+
+   Decided 2026-12-21: the numba engine converts float16 image blocks to float32 per task, in
+   `_chunk_image_stats`. float32 holds every float16 value exactly, so the statistics equal those of
+   the numpy engine; `aggregate_stats` casts min and max back to float16. The copy needs twice the
+   size of the blocks in extra memory, which the `engine` docstring says.
+
+2. **Quantiles at or next to an infinite pixel value.** `_lerp` in `_order_statistics.py` copies
+   NumPy's interpolation, so that the quantiles equal `np.quantile`. That formula gives NaN for a
+   quantile at or next to an infinite value: for the values `[-inf, 1, 8, inf]`, `q0`, `q0.1`,
+   `q0.9` and `q1` are NaN, where they are `-inf`, `-inf`, `inf` and `inf`, as the min and max of
+   `MomentAggregator` give. scipy gives these, except NaN for `q1`. This predates the change; found
+   while choosing scipy as the reference for [Tests against scipy](#tests-against-scipy). Options:
+
+   - Keep NumPy's values and say so in the docstrings. The reference test of
+     `DistributionAggregator` leaves out the instance with the infinite value, and a component test
+     compares `segment_quantiles` with `np.quantile` on infinite values.
+   - Give the infinite values, `q1` included. The reference then needs a second convention, for
+     `q1`, where scipy gives NaN.
+
+   Recommended: the first. Infinite pixel values are rare, the docstrings say that the results
+   match `np.nanquantile`, and the reference stays scipy's apart from one convention.
+
+   Decided 2026-12-21: NumPy's values are kept. The class docstring of `DistributionAggregator`
+   says that infinite values are not NaN, and that a quantile whose interpolation uses one can be
+   NaN, as in NumPy; `test_quantiles_of_infinite_values_follow_numpy` checks it.
 
 Add questions that come up during implementation here.
 
@@ -176,14 +214,14 @@ Files: [`harpy/experimental/`](../../src/harpy/experimental/),
 [`harpy/utils/__init__.pyi`](../../src/harpy/utils/__init__.pyi), [`docs/api.md`](../../docs/api.md),
 [`test_experimental/test_distribution.py`](../../src/harpy/_tests/test_experimental/test_distribution.py).
 
-- [ ] `git mv` `_distribution.py`, `_order_statistics.py` and `_layout.py` to `src/harpy/utils/`, and
+- [x] `git mv` `_distribution.py`, `_order_statistics.py` and `_layout.py` to `src/harpy/utils/`, and
       update their imports. No module of these names exists there yet.
-- [ ] Export `DistributionAggregator` in `harpy/utils/__init__.pyi` and its `__all__`.
-- [ ] Add `utils.DistributionAggregator` after `utils.MomentAggregator` in `docs/api.md`.
-- [ ] Docstring: the example imports it as `hp.utils.DistributionAggregator`; add a See Also between
+- [x] Export `DistributionAggregator` in `harpy/utils/__init__.pyi` and its `__all__`.
+- [x] Add `utils.DistributionAggregator` after `utils.MomentAggregator` in `docs/api.md`.
+- [x] Docstring: the example imports it as `hp.utils.DistributionAggregator`; add a See Also between
       the two aggregators.
-- [ ] Move the test module to `src/harpy/_tests/test_utils/test_distribution.py`.
-- [ ] Remove `src/harpy/experimental/` and `src/harpy/_tests/test_experimental/`, with no shim.
+- [x] Move the test module to `src/harpy/_tests/test_utils/test_distribution.py`.
+- [x] Remove `src/harpy/experimental/` and `src/harpy/_tests/test_experimental/`, with no shim.
 
 ## 2. `nan_policy` in `MomentAggregator` and `DistributionAggregator`
 
@@ -219,77 +257,100 @@ aggregators logs one message per aggregator.
 
 `MomentAggregator`:
 
-- [ ] `aggregate_stats(..., nan_policy="propagate")`.
-- [ ] `_Partial` gets `valid`, shape `(k, c)`, int64: the number of non-NaN values per label and
+- [x] `aggregate_stats(..., nan_policy="propagate")`.
+- [x] `_Partial` gets `valid`, shape `(k, c)`, int64: the number of non-NaN values per label and
       channel. int32 is not enough: the background of an image of more than 2^31 pixels, about
       46,000 × 46,000, has more. `valid` is `None` wherever it would equal `counts`: for images whose
       dtype cannot hold NaN (integer and bool), and for a partial whose chunk has no NaN pixel in its
       channels. Integer images, and float images without NaN pixels, keep the current code paths and
       memory.
-- [ ] `_image_kernel` (numba): skip NaN values in the sums, the extremes and the centered sums, and
+- [x] `_image_kernel` (numba): skip NaN values in the sums, the extremes and the centered sums, and
       count the valid values per run of equal labels. Divide by the valid count only where it is above
       0; where it is 0, store mean and centered sums as 0. Numba's default error model raises
       `ZeroDivisionError` on a float division by zero, so a label whose pixels in a chunk are all NaN,
       such as the background of a NaN-padded chunk, would otherwise crash the kernel. Start each run's
       extremes from the dtype's extremes, not from its first value, which may be NaN.
-- [ ] NumPy engine in `_chunk_image_stats`: `np.fmin.at` and `np.fmax.at` for the extremes; NaN
+- [x] NumPy engine in `_chunk_image_stats`: `np.fmin.at` and `np.fmax.at` for the extremes; NaN
       weights set to 0; the valid count from `np.bincount` of the non-NaN pixels; the same division
       rule as the numba kernel.
-- [ ] `_join_channels`: `valid` is a channel field, concatenated with the others; a batch without
+- [x] `_join_channels`: `valid` is a channel field, concatenated with the others; a batch without
       `valid` contributes its `counts` for its channels.
-- [ ] `_merge` and `_merge_numba`: weight each channel by its valid count instead of the pixel count,
+- [x] `_merge` and `_merge_numba`: weight each channel by its valid count instead of the pixel count,
       in the mean and in the binomial combination of the centered sums; a partial without `valid` uses
       its `counts`. A partial whose valid count is 0 contributes nothing: its weight is 0, and its mean
       and centered sums are 0, not NaN, so `0 * NaN` never arises. Divide the merged mean only where
       the merged valid count is above 0. The merged `valid` is `None` only if every partial's is.
       Extremes no longer propagate NaN.
-- [ ] `aggregate_stats` computes the `"omit"` values. Where a label has pixels but no valid value,
+- [x] `aggregate_stats` computes the `"omit"` values. Where a label has pixels but no valid value,
       every intensity statistic is NaN, `sum`, min and max included, not 0 and the dtype's extremes.
       `_replace_nan` sets skew and kurtosis to 0 where the variance is 0 over at least one valid
       value, selected by that condition rather than by `isnan`, so that it never replaces a NaN that
-      the policy sets.
-- [ ] Then it applies the policy where a label has fewer valid values than pixels: `"propagate"` sets
+      the policy sets. Done in `aggregate_stats` itself; `_replace_nan` became `_warn_zero_variance`,
+      which only warns.
+- [x] Then it applies the policy where a label has fewer valid values than pixels: `"propagate"` sets
       every intensity statistic of that channel to NaN, `"raise"` raises. Label 0 as
       [decided](#decisions): its values follow the policy, `"propagate"`'s under `"raise"`, and it is
       in no message. Labels absent from the mask have neither, and keep their fills. The zero-variance
       warning counts only the instances whose values the policy keeps.
-- [ ] Docstrings: module docstring, class, and `aggregate_stats`: `nan_policy`, its default, label 0,
+- [x] Docstrings: module docstring, class, and `aggregate_stats`: `nan_policy`, its default, label 0,
       that `"raise"` raises after the pass, that under `"omit"` `sum` covers only the valid pixels, and
       infinite values.
-- [ ] Time and peak memory, both engines, before and after: a `uint16` image, a `float32` image
+- [x] Time and peak memory, both engines, before and after: a `uint16` image, a `float32` image
       without NaN pixels, and a `float32` image with NaN pixels. The first two may not be more than 5%
-      slower than today, nor use more peak memory; report the third.
+      slower than today, nor use more peak memory; report the third. Results below.
+
+Timings of `MomentAggregator.aggregate_stats`, all statistics but the center of mass, on a mask of
+4096 × 4096 with about 60,000 labels, 8 channels, chunks of 1024 × 1024. Best of 5 single-threaded
+runs, two runs per version, before (HEAD 4aca0b5a) → after; peak RSS of the process, which holds the
+mask and the image:
+
+| Image                    | numba                 | numpy               | Peak RSS, numba      | Peak RSS, numpy           |
+| ------------------------ | --------------------- | ------------------- | -------------------- | ------------------------- |
+| `uint16`                 | 0.476 → 0.486 s (+2%) | 3.40 → 3.41 s (0%)  | 1078–1084 → 1083 MiB | 1130–1132 → 1119–1141 MiB |
+| `float32`, no NaN        | 0.714 → 0.686 s (−4%) | 3.86 → 3.81 s (−1%) | 1619–1621 → 1621 MiB | 1665–1666 → 1674–1675 MiB |
+| `float32`, 1% NaN pixels | 0.724 → 0.705 s (−3%) | 3.86 → 3.95 s (+2%) | 1603–1625 → 1640 MiB | 1664–1668 → 1711–1712 MiB |
+
+Peak RSS varies by about ±10 MiB between runs of the same code. The numpy engine on `float32`
+without NaN pixels measured about 9 MiB more in both runs, under 1% of the process; its kernels add
+one boolean array per channel of a chunk, 1 MiB here. With threads (16 chunks, best of 15), numba on
+`uint16` took 0.090 → 0.093–0.095 s. Counting NaN values instead of valid values per pixel in the
+numba kernel made `float32` 3% slower than before, and `uint16` no faster, so the kernel counts valid
+values.
 
 `DistributionAggregator`:
 
-- [ ] `aggregate_stats(..., nan_policy="propagate")` and `aggregate_stats_lazy(..., nan_policy="propagate")`.
-- [ ] One private graph builder for both methods. Each `_tile_statistics` task returns, after the
+- [x] `aggregate_stats(..., nan_policy="propagate")` and `aggregate_stats_lazy(..., nan_policy="propagate")`.
+- [x] One private graph builder for both methods. Each `_tile_statistics` task returns, after the
       statistics, one trailing slot: the number of NaN pixels per instance and channel, as float32. It
       is exact up to 2^24 pixels; the policy only tests whether it is above 0.
-- [ ] `aggregate_stats` builds the graph with the `"omit"` values and the slot, computes it, then
+- [x] `aggregate_stats` builds the graph with the `"omit"` values and the slot, computes it, then
       applies the policy over all instances, with the messages of `MomentAggregator`. It never returns
       label 0, so it has no background to leave out.
-- [ ] `aggregate_stats_lazy` applies the policy inside each task and strips the slot, so it returns
+- [x] `aggregate_stats_lazy` applies the policy inside each task and strips the slot, so it returns
       what it returns today. It logs nothing, as nothing is computed when it returns. `"raise"` raises
       from the task, naming the instances of that tile, and can leave a partial result behind when the
       array is written with `dask.array.to_zarr`. Its docstring says both.
-- [ ] A helper `_quantile_name(value)` in `_order_statistics.py` gives the canonical name of the
+- [x] A helper `_quantile_name(value)` in `_order_statistics.py` gives the canonical name of the
       [decision](#decisions), for `build_stat_spec` and for section 3. Names now collide only for equal
       values.
-- [ ] Docstrings: class, `aggregate_stats` and `aggregate_stats_lazy`. The class docstring says today
+- [x] Docstrings: class, `aggregate_stats` and `aggregate_stats_lazy`. The class docstring says today
       that NaN pixel values are ignored; that becomes the `"omit"` policy.
-- [ ] Time graph construction and the run on an image with more than 1,000 tiles. The graph holds one
+- [x] Time graph construction and the run on an image with more than 1,000 tiles. The graph holds one
       `delayed` and one `from_delayed` per tile and channel chunk, and the `hp.tb` functions now run it
-      whenever distribution statistics are requested.
+      whenever distribution statistics are requested. On the mask above in tiles of 100 × 100 (1,681
+      tiles), 4 `float32` channels with NaN pixels in chunks of 2 (3,362 tasks), median, two quantiles,
+      IQR and MAD, best of 3 with threads, before → after: building the graph 2.12–2.20 → 2.14–2.15 s,
+      `aggregate_stats` with the graph 8.56–8.70 → 8.57–8.60 s, peak RSS 1370 → 1370 MiB. Building
+      the graph is a quarter of the run.
 
-Tests:
+Tests (their value checks move to [Tests against scipy](#tests-against-scipy)):
 
-- [ ] `MomentAggregator`, both engines, labels split across chunks, NaN pixels in some instances of
+- [x] `MomentAggregator`, both engines, labels split across chunks, NaN pixels in some instances of
       some channels:
   - `"omit"`: every statistic against NumPy's `nan*` functions, count unchanged.
   - `"propagate"`, also as the default: NaN for every statistic of exactly the affected instances and
     channels, skew and kurtosis included; the others unchanged. `test_min_max_propagate_nan` already
-    checks min and max; extend it.
+    checks min and max; extend it. Extended and renamed `test_nan_propagates_by_default`.
   - `"raise"`: the message names the channel, the count and an id.
   - An instance whose pixels are all NaN in one channel and valid in another, under `"omit"`: NaN
     for every statistic of that channel, `sum` included, unlike `np.nansum`; its count and the other
@@ -299,15 +360,145 @@ Tests:
   - NaN pixels only in label 0: `"raise"` succeeds and `"propagate"` logs nothing; label 0's values
     follow the policy.
   - An integer image: the same results under every policy. A float image without NaN pixels: the
-    merged partial has no `valid`.
+    merged partial has no `valid`. Tested on the partial of a chunk, and through equal results under
+    every policy.
   - Infinite pixel values: infinite mean, NaN variance, skew and kurtosis, under every policy.
-- [ ] `_merge` and `_merge_numba` agree on partials with rows whose valid count is 0, and on a mix of
+- [x] `_merge` and `_merge_numba` agree on partials with rows whose valid count is 0, and on a mix of
       partials with and without `valid`. `test_merge_engines_agree` puts NaN in the extremes of
       partials and asserts that the merge keeps it; change it to the new rule.
-- [ ] `DistributionAggregator`: the tests that compare with `np.nanquantile` pass
+- [x] `DistributionAggregator`: the tests that compare with `np.nanquantile` pass
       `nan_policy="omit"`; add `"propagate"` (the default) and `"raise"`, eager and lazy. A quantile
       name for `q=1e-5` (`"q0.00001"`) and for two values that `:g` would merge.
-- [ ] An invalid `nan_policy`, for both aggregators.
+- [x] An invalid `nan_policy`, for both aggregators.
+
+## Tests against scipy
+
+Files: [`test_utils/test_reference.py`](../../src/harpy/_tests/test_utils/test_reference.py) (new),
+[`test_utils/test_moments.py`](../../src/harpy/_tests/test_utils/test_moments.py),
+[`test_utils/test_distribution.py`](../../src/harpy/_tests/test_utils/test_distribution.py).
+
+After section 2, many tests check the values of the statistics, each against its own reference and
+under its own mix of dtypes, policies, engines and masks:
+
+- `test_moments.py`: two hand-written NumPy references, one of which applies the policies itself,
+  `RasterAggregator`, and the other engine.
+- `test_distribution.py`: `np.nanquantile` and `np.quantile`; its `"propagate"` values are the
+  `"omit"` values that the test sets to NaN.
+- The `hp.tb` tests: `scipy.ndimage`; sections 3 and 4 planned NumPy references of their own.
+
+No place shows what is covered, and some cases are not: `DistributionAggregator` on float16 images,
+and `MomentAggregator` on float64 images with NaN pixels or on 3D masks with NaN pixels. The two
+modules use different masks, so the bar and the ring of `test_distribution.py` never reach
+`MomentAggregator`.
+
+Each kind of test compares with one thing:
+
+| Tests     | Module                                    | Compared with                                                                                                                                                                                                                                                                                                 |
+| --------- | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Reference | `test_reference.py`                       | scipy, and nothing else                                                                                                                                                                                                                                                                                       |
+| Contract  | `test_moments.py`, `test_distribution.py` | the aggregator itself: a subset of statistics against all of them, an `index` against all rows, `max_task_bytes` against the default, lazy against eager, the default policy against `"propagate"`, without an image against with one, a `depth` against none. Also messages, errors, dtypes and fill values. |
+| Component | `test_moments.py`, `test_distribution.py` | NumPy primitives (`np.unique`, `np.lexsort`), or another implementation of the component (`_merge` against `_merge_numba`)                                                                                                                                                                                    |
+| `hp.tb`   | `test_table/`                             | the output of the aggregators for the same arguments: columns, names, order, metadata, and the policy that reaches the aggregators                                                                                                                                                                            |
+
+Only reference tests compare values with another implementation. The `hp.tb` tests that compare
+with `scipy.ndimage` today stay: they check where a few statistics land.
+
+Reference values, per instance and channel, from the values of the instance along `axis=1`, under
+the `nan_policy` of the test case:
+
+| Statistic             | scipy                                                                                                                                                  |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| sum                   | `stats.tmean` times the number of non-NaN values, as `scipy.stats` has no sum. NaN for a channel without valid values under both policies, as in Harpy |
+| mean                  | `stats.tmean`                                                                                                                                          |
+| var                   | `stats.moment(order=2)`; `stats.tvar(ddof=0)` gives `inf` for an infinite value, where Harpy and `np.var` give NaN                                     |
+| skew, kurtosis        | `stats.skew(bias=True)`, `stats.kurtosis(fisher=True, bias=True)`                                                                                      |
+| min, max              | `stats.tmin`, `stats.tmax` on the values in the image dtype, which they keep; compared exactly, dtype included                                         |
+| median, `q<value>`    | `stats.quantile`, whose default `method="linear"` is NumPy's                                                                                           |
+| IQR, MAD              | `stats.iqr`, `stats.median_abs_deviation`, whose default `scale=1.0` is Harpy's MAD                                                                    |
+| count, center of mass | `ndimage.sum_labels` and `ndimage.center_of_mass` of an image of ones over the mask                                                                    |
+
+Harpy differs from scipy in one convention, which one function of the module applies to the scipy
+values: skew and kurtosis are 0 where the variance is 0 over at least one valid value; scipy gives
+NaN. `"raise"` is left out of the grid, as scipy raises for any NaN value, while Harpy leaves label
+0 out and raises after the pass; contract tests cover it. Quantiles at or next to an infinite value:
+see [Open](#open) 2. Checked with scipy 1.18.1, the version in `uv.lock`.
+
+Dataset, one for both aggregators:
+
+- A mask in 2D and in 3D, chunked so that instances cross chunk borders, along z too in 3D. It holds
+  cells, a bar across many chunks along x, a ring whose bounding-box midpoint lies outside it, an
+  instance of one pixel, a region where the label changes at every pixel (runs of one pixel in the
+  numba kernel), and a region of stripes (runs across rows). In 3D, `DistributionAggregator` gets
+  image chunks other than those of the mask, which `MomentAggregator` does not accept.
+- Images of 3 channels: uint8, uint16, int16, int32, float16, float32, float32 offset by 1e5 (the
+  numerical stability of the moments) and float64, with negative values where the dtype allows them.
+- Float images also hold: NaN pixels in some instances of a channel; a channel whose pixels are all
+  NaN in one instance; a constant channel with one NaN pixel, whose variance is 0 only under
+  `"omit"`; NaN pixels in one chunk only of an instance across a chunk border; an infinite pixel
+  value; and NaN pixels in the background.
+
+Two tests, whose parameters are the grid:
+
+| Test                                         | Parameters                                                                 |
+| -------------------------------------------- | -------------------------------------------------------------------------- |
+| `test_moment_aggregator_matches_scipy`       | mask (2D, 3D) × image × `engine` (`"numba"`, `"numpy"`)                    |
+| `test_distribution_aggregator_matches_scipy` | mask (2D, 3D) × image × method (`aggregate_stats`, `aggregate_stats_lazy`) |
+
+The integer images run under `"propagate"` only, as every policy gives them the same values, which a
+contract test checks; the float images under `"propagate"` and `"omit"`: 12 images, 48 cases per
+test. Each case requests every statistic of its aggregator, with quantiles at 0, 0.1, 0.25, 0.9 and
+1, and compares every row: for `MomentAggregator` with `index=None`, label 0 included, whose values
+follow the policy. Tolerances are set in one place, per statistic and aggregator: count, min and max
+exact. The scipy values take about 0.3 s per mask, image and policy (150 instances, 9 functions), so
+they are computed once and shared by both tests.
+
+- [x] `test_reference.py`: the scipy functions of the table, the convention, the dataset and the two
+      tests.
+- [x] `test_moments.py`: remove `_reference` and `_nan_reference`, and the tests that only compare
+      values: `test_matches_numpy`, `test_min_max_center_of_mass_match_numpy`,
+      `test_infinite_values`, `test_engines_agree_on_short_and_long_runs` and
+      `test_matches_raster_aggregator`. Contract tests:
+  - `test_nan_policy_matches_numpy` and `test_nan_propagates_by_default` become one test of the NaN
+    report: its level per policy, the instance counts per channel, label 0 left out, no report for an
+    infinite value, the zero-variance warning only where the policy keeps the values, and the
+    default equal to `"propagate"`. Named `test_nan_report`.
+  - `test_lower_orders_match_numpy`, renamed `test_subset_of_statistics`: each subset of statistics
+    equals the same frames of a request for all of them.
+  - `test_index_subset_order_and_missing_labels`: its rows equal those of the result without
+    `index`; absent labels get the documented fills, which `test_matches_raster_aggregator` compared
+    with `RasterAggregator`.
+  - `test_mask_statistics_skip_image_and_validation` and `test_mask_only`: count and center of mass
+    without an image equal those with one.
+  - Unchanged: `test_nan_policy_raise`, `test_nan_policy_without_nan`, `test_channel_batches`,
+    `test_channel_batches_follow_max_task_bytes`, `test_merge_engines_agree` and
+    `test_group_labels_matches_unique`. `test_nan_policy_raise` gains that an infinite value does not
+    raise, which `test_infinite_values` checked.
+- [x] `test_distribution.py`: remove `_reference`, and `test_matches_numpy_across_chunk_borders`,
+      `test_3d_chunked_in_z_and_image_chunks_differ_from_mask` and `test_2d_mask`. Contract tests:
+  - `test_nan_policy`: the messages and their levels, the default equal to `"propagate"`, and
+    `"raise"` eager and lazy; no values.
+  - `test_depth_cap_truncates_only_large_instances`: the complete instances equal the result without
+    a cap, and without a cap no instance is truncated, which
+    `test_matches_numpy_across_chunk_borders` checked.
+  - `test_index_subset_and_lazy_output`: its rows equal those of the eager result without `index`.
+  - Unchanged: `test_quantile_names`, `test_invalid_arguments`, `test_empty_mask`,
+    `test_packed_sort_is_exact` and `test_packed_sort_float32_special_values`.
+  - New, for [Open](#open) 2: `test_quantiles_of_infinite_values_follow_numpy`.
+- [x] Every item of the tests of section 2 is still covered, by the grid or by a contract test.
+- [x] The three modules pass; report their number of tests and their run time, before and after.
+
+Results, each module run alone, single process:
+
+| Module                 | Before            | After             |
+| ---------------------- | ----------------- | ----------------- |
+| `test_moments.py`      | 77 tests, 2.46 s  | 39 tests, 0.87 s  |
+| `test_distribution.py` | 24 tests, 2.08 s  | 17 tests, 0.67 s  |
+| `test_reference.py`    | –                 | 96 tests, 8.00 s  |
+| Total                  | 101 tests, 4.54 s | 152 tests, 9.54 s |
+
+The three together with `-n auto` take 12.7 s, as each worker computes the scipy values again.
+The reference was also checked against mistakes of its own: without the convention the grid fails on
+skew, and with `stats.tvar(ddof=1)` as the variance it fails on var.
 
 ## 3. `hp.tb.add_feature_matrix`
 
@@ -376,12 +567,13 @@ Docstring:
 Tests, in [`test_add_feature_matrix.py`](../../src/harpy/_tests/test_table/test_add_feature_matrix.py)
 and [`test_add_feature_matrix_storage.py`](../../src/harpy/_tests/test_table/test_add_feature_matrix_storage.py):
 
-- [ ] Distribution features against a NumPy reference, 2D and 3D, several channels, instances
-      across chunk borders.
+- [ ] Distribution features, 2D and 3D, several channels: the columns equal the output of
+      `DistributionAggregator` for the same labels, channels and statistics.
+      [Tests against scipy](#tests-against-scipy) checks the values.
 - [ ] Mixed with moment and morphology features: column order, `features`, `source_channels` and
       `nan_policy`. The test that asserts the exact set of metadata fields gets `nan_policy`.
-- [ ] Moment and distribution features of an image with NaN pixels under each policy, with NaN pixels
-      in the background as well.
+- [ ] An image with NaN pixels, also in the background, under each policy: moment and distribution
+      features equal the output of both aggregators under that policy.
 - [ ] `"area"` with only distribution features equals `"area"` from `MomentAggregator`.
 - [ ] Canonical `"q<value>"` names, duplicates, and invalid names.
 - [ ] Updating an existing table: the same quantiles and policy succeed; other quantiles and another
@@ -424,13 +616,15 @@ Files: [`harpy/table/_allocation_intensity.py`](../../src/harpy/table/_allocatio
 
 Tests, in [`test_allocation_intensity.py`](../../src/harpy/_tests/test_table/test_allocation_intensity.py):
 
-- [ ] `mode="median"` against a NumPy reference, 2D and 3D, together with the center of mass and
-      moment statistics in `obs_stats`.
-- [ ] Distribution statistics in `obs_stats`: names, values and order.
+- [ ] `mode="median"`, 2D and 3D, with the center of mass and moment statistics in `obs_stats`:
+      `.X`, `.obs` and the center of mass equal the output of the aggregators, per instance.
+      [Tests against scipy](#tests-against-scipy) checks the values.
+- [ ] Distribution statistics in `obs_stats`: names and order, and values equal to the output of
+      `DistributionAggregator`.
 - [ ] `mode="median"` with `obs_stats="count"` only: `count` equals that of `MomentAggregator`, and no
       `MomentAggregator` pass runs.
-- [ ] An image with NaN pixels under each policy, for `.X` and `.obs`, with NaN pixels in the
-      background as well.
+- [ ] An image with NaN pixels, also in the background, under each policy: `.X` and `.obs` equal the
+      output of both aggregators under that policy.
 - [ ] `append=True` with distribution statistics.
 - [ ] Write and read back a Zarr-backed table with a `q0.1_<channel>` column, whose name holds a dot.
 - [ ] Error messages for an invalid `mode`, invalid `obs_stats` and an invalid `nan_policy`.
@@ -439,12 +633,13 @@ Tests, in [`test_allocation_intensity.py`](../../src/harpy/_tests/test_table/tes
 
 In this order, running the focused tests of each step:
 
-1. [ ] Section 1: the move.
-2. [ ] Section 2: `nan_policy` in both aggregators, with the timings, and the float16 check of
+1. [x] Section 1: the move.
+2. [x] Section 2: `nan_policy` in both aggregators, with the timings, and the float16 check of
        [Open](#open).
-3. [ ] Section 3: `add_feature_matrix`.
-4. [ ] Section 4: `aggregate_image`.
-5. [ ] A broader run of `src/harpy/_tests/test_table/` and `src/harpy/_tests/test_utils/` at the end,
+3. [x] [Tests against scipy](#tests-against-scipy), before section 3, whose tests rely on it.
+4. [ ] Section 3: `add_feature_matrix`.
+5. [ ] Section 4: `aggregate_image`.
+6. [ ] A broader run of `src/harpy/_tests/test_table/` and `src/harpy/_tests/test_utils/` at the end,
        as section 2 changes results of every caller of `MomentAggregator`; ask before running it.
 
 ## Limitations
@@ -498,3 +693,28 @@ In this order, running the focused tests of each step:
   and memory criteria. Also: area and count from `instance_table`, the policy checked before
   computing, the order of `_replace_nan` and the policy, infinite values, and smaller fixes in
   sections 3 and 4. float16 images left open.
+- 2026-12-20: sections 1 and 2 implemented, uncommitted for review. `test_utils/test_moments.py`
+  (69), `test_utils/test_distribution.py` (24), and `test_add_feature_matrix.py`,
+  `test_allocation_intensity.py` and `test_cluster_intensity.py` (36) pass. Timings in section 2:
+  within the criteria except about 9 MiB more peak RSS for the numpy engine on `float32` without NaN
+  pixels, under 1% and near the noise. float16 checked: the numba engine fails before and after;
+  decision open.
+- 2026-12-21: the extra 9 MiB peak RSS of the numpy engine on `float32` accepted. float16 decided:
+  the numba engine converts float16 blocks to float32 (see [Open](#open)); float16 added to
+  `test_matches_numpy`, `test_min_max_center_of_mass_match_numpy` and
+  `test_nan_policy_matches_numpy`. No open items left.
+- 2026-12-21: test plan added in [Tests against scipy](#tests-against-scipy): the values of both
+  aggregators against scipy in one module, with engines and eager and lazy in its grid; other tests
+  compare an aggregator with itself. The tests of sections 3 and 4 compare with the aggregators.
+  Open 2 added: quantiles at or next to an infinite value, where Harpy gives NumPy's NaN.
+- 2026-12-21: Open 2 decided: NumPy's values kept, and documented. Tests against scipy implemented,
+  uncommitted for review: `test_reference.py` (96), `test_moments.py` (39) and
+  `test_distribution.py` (17) pass. No open items left.
+- 2026-12-21: the `RuntimeWarning`s of NumPy for `inf - inf` and `inf * 0` silenced with
+  `np.errstate(invalid="ignore")` in the numpy engine of `MomentAggregator` (per chunk and merge)
+  and in `_lerp`; the NaN values they come with are intended. `test_nan_report` and
+  `test_quantiles_of_infinite_values_follow_numpy` turn them into errors.
+- 2026-12-22: `conftest.py` sets the numba cache directory of each pytest-xdist worker before it
+  imports Harpy. numba fixes where a function caches when it is decorated, so Harpy's kernels had
+  cached in the shared `__pycache__`, where parallel workers corrupted an entry (a `TypeError` from
+  numba for float64 images). `pytest_configure` now checks the kernels' cache directory.
