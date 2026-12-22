@@ -558,40 +558,42 @@ The public path stays flat, `hp.aggregation.MomentAggregator`; the folders hold 
 `table/canonical_centers/`. `_keys.py` stays in `utils`: all of Harpy uses `_INSTANCE_KEY`.
 `get_instance_size` and `RasterAggregator` stay in `utils/_aggregate.py`.
 
-- [ ] `git mv` the five modules and the three test modules as in the layout, and change only their
+- [x] `git mv` the five modules and the three test modules as in the layout, and change only their
       imports, so that git records renames. Commit the move apart from any later change to these
       files.
-- [ ] `harpy/aggregation/__init__.py` with `lazy.attach_stub`, and `__init__.pyi` exporting both
+- [x] `harpy/aggregation/__init__.py` with `lazy.attach_stub`, and `__init__.pyi` exporting both
       aggregators in its `__all__`. Empty `__init__.py` in `moments/` and `distribution/`.
-- [ ] `harpy/__init__.py` imports `aggregation` after `utils` and adds it to `__all__`. `aggregation`
+- [x] `harpy/__init__.py` imports `aggregation` after `utils` and adds it to `__all__`. `aggregation`
       imports `utils._keys`, and `utils` (`Featurizer`, `get_instance_size`) imports `aggregation`:
       check that `import harpy` and the lazy imports raise no circular import.
-- [ ] Remove both aggregators from `harpy/utils/__init__.pyi` and its `__all__`, without an alias.
-- [ ] Imports of the callers: `utils/_aggregate.py`, `utils/_featurize.py`,
+- [x] Remove both aggregators from `harpy/utils/__init__.pyi` and its `__all__`, without an alias.
+- [x] Imports of the callers: `utils/_aggregate.py`, `utils/_featurize.py`,
       `table/_add_feature_matrix.py`, `table/_allocation_intensity.py`,
       `table/canonical_centers/_calculation.py`, `table/pixel_clustering/_neighbors.py`, and
       `_tests/conftest.py`, which imports `_image_kernel` for its numba cache check.
-- [ ] In the moved tests, the string paths `"harpy.utils._moments._chunk_partial"` (`monkeypatch`)
-      and `"harpy.utils._nan_policy"` (loguru filter).
-- [ ] Docstrings: `harpy.utils.MomentAggregator` and `harpy.utils.DistributionAggregator` become
+- [x] In the moved tests, the string paths `"harpy.utils._moments._chunk_partial"` (`monkeypatch`)
+      and `"harpy.utils._nan_policy"` (loguru filter). Also the loguru filter of `test_moments.py`,
+      which kept the records whose logger name starts with `"harpy.utils"`; its helper `_utils_logs`
+      is now `_aggregation_logs`.
+- [x] Docstrings: `harpy.utils.MomentAggregator` and `harpy.utils.DistributionAggregator` become
       `harpy.aggregation.…`, in the See Also and examples of both classes, in `get_instance_size`,
-      and in `_allocation_intensity.py`.
-- [ ] `docs/api.md`: a section `## Aggregation` with `.. module:: harpy.aggregation`, before
+      and in `_allocation_intensity.py`. The comment of `_lerp` names `moments/_aggregator.py`.
+- [x] `docs/api.md`: a section `## Aggregation` with `.. module:: harpy.aggregation`, before
       `## Utils`, listing `aggregation.MomentAggregator` and `aggregation.DistributionAggregator`;
       remove both from `## Utils`.
-- [ ] numba: the module path of the kernels changes, so they compile once more, and their cache
+- [x] numba: the module path of the kernels changes, so they compile once more, and their cache
       files of `utils/_moments.py` in `utils/__pycache__` are no longer used. They are git-ignored;
       delete them.
-- [ ] No `harpy.utils._moments`, `harpy.utils._distribution`, `harpy.utils._layout`,
+- [x] No `harpy.utils._moments`, `harpy.utils._distribution`, `harpy.utils._layout`,
       `harpy.utils._order_statistics`, `harpy.utils._nan_policy`, `utils.MomentAggregator` or
       `utils.DistributionAggregator` left in `src/` and `docs/`, apart from this spec and its
       permalinks.
 
 Tests:
 
-- [ ] The three moved modules pass, alone and together with `-n auto`, which runs the numba cache
+- [x] The three moved modules pass, alone and together with `-n auto`, which runs the numba cache
       check of `conftest.py`.
-- [ ] A fresh `python -c "import harpy"` succeeds, and `hp.aggregation.MomentAggregator` and
+- [x] A fresh `python -c "import harpy"` succeeds, and `hp.aggregation.MomentAggregator` and
       `hp.aggregation.DistributionAggregator` resolve.
 - [ ] The tests of the callers whose imports change: `test_utils/test_aggregate.py`,
       `test_utils/test_featurize.py`, `test_table/test_add_feature_matrix.py`,
@@ -826,3 +828,7 @@ In this order, running the focused tests of each step:
   subpackage `harpy.aggregation`, with `moments/` and `distribution/`, and their tests to
   `test_aggregation/`. `hp.utils.MomentAggregator` is removed without an alias. Open 3 added:
   splitting the module of `MomentAggregator` after the move.
+- 2026-12-22: the move to `harpy.aggregation` implemented, uncommitted for review; git records every
+  moved file as a rename. `test_reference.py` (96), `test_moments.py` (39) and
+  `test_distribution.py` (17) pass, alone and with `-n auto`, with `RuntimeWarning` as an error;
+  `import harpy` and the six calling modules import. The tests of the callers are not yet run.
