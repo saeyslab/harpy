@@ -169,7 +169,7 @@ Tests:
 
    - Keep NumPy's values and say so in the docstrings. The reference test of
      `DistributionAggregator` leaves out the instance with the infinite value, and a component test
-     compares `segment_quantiles` with `np.quantile` on infinite values.
+     compares `instance_quantiles` with `np.quantile` on infinite values.
    - Give the infinite values, `q1` included. The reference then needs a second convention, for
      `q1`, where scipy gives NaN.
 
@@ -647,7 +647,7 @@ same day at the width of the page as two figures:
 - The figures: a synthetic mask of 96 × 144 pixels in chunks of 48 × 48, with synthetic pixel
   values; the owners, read regions, grouping, sorts and quantiles come from
   `compute_instance_boxes`, `assign_owner_tiles`, `plan_tiles`, `_group_tile`,
-  `sort_within_segments` and `segment_quantiles`. The first figure, under "From chunks to tasks",
+  `sort_by_instance` and `instance_quantiles`. The first figure, under "From chunks to tasks",
   has three panels in a row: (a) chunks and instances, those that cross a chunk border in dark
   gray; (b) owner tiles, with the midpoint of each bounding box, colored for tiles (0, 1) and
   (1, 1); (c) the read regions of those two tiles, with the bounding boxes of their instances and a
@@ -945,3 +945,10 @@ In this order, running the focused tests of each step:
   order (spec, sort, statistics), which function does what and does not, and the layout of the
   sorted values (`offsets`, `counts`, `n_valid`) with an example. The docstrings of its functions
   and of `_tile_statistics` refer to it; the docs page names the three modules.
+- 2026-12-22: "segment" renamed to "instance" in both aggregators: it clashed with segmentation, and
+  named both the per-pixel index and the runs after the sort. `sort_within_segments`,
+  `segment_quantiles`, `segment_mad` and `compute_segment_stats` are now `sort_by_instance`,
+  `instance_quantiles`, `instance_mad` and `compute_instance_stats`; the per-pixel `segments` of
+  both aggregators is `instance_index`. The module docstring of `_order_statistics.py` defines the
+  instance id (the label in the mask) and the instance index (its position among the instances of
+  the tile or block).

@@ -2,7 +2,7 @@
 
 % The two figures below were drawn on 2026-12-22 from the code at commit 3af6e874, with Harpy's
 % own layout and statistics functions (compute_instance_boxes, assign_owner_tiles, plan_tiles,
-% _group_tile, sort_within_segments, segment_quantiles) on a synthetic mask and synthetic pixel
+% _group_tile, sort_by_instance, instance_quantiles) on a synthetic mask and synthetic pixel
 % values. They are 7.9 inches wide, the width of the page column, with text of at least 9 pt, so
 % that it shows at 12 px. No script in the repository draws them: redraw them by hand when the
 % ownership of instances, the read regions or the sort per instance change.
