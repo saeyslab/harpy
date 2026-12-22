@@ -15,6 +15,7 @@ from loguru import logger
 from scipy import ndimage
 
 from harpy.aggregation import DistributionAggregator
+from harpy.aggregation.distribution._aggregator import _group_tile
 from harpy.aggregation.distribution._order_statistics import build_stat_spec, instance_quantiles, sort_by_instance
 
 Q = (0.1, 0.25, 0.9)
@@ -190,6 +191,29 @@ def test_empty_mask():
     image = da.ones((2, 1, 32, 32), dtype=np.uint16, chunks=16)
     dfs = DistributionAggregator(mask, image).aggregate_stats(stats_funcs=("median",))
     assert dfs["median"].shape == (0, 3)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "largest_id"),
+    [
+        (np.int32, 12),  # a lookup table over the owned id range
+        (np.uint64, 12),  # searchsorted: uint64 ids may not fit the int64 arithmetic of the lookup table
+        (np.int64, 5_000_000),  # searchsorted: the owned id range is too sparse for a lookup table
+    ],
+    ids=["lookup", "uint64", "sparse ids"],
+)
+def test_group_tile_finds_the_owned_pixels(dtype, largest_id):
+    """Both branches of `_group_tile` return the positions, instance index and count of the owned pixels."""
+    rng = np.random.default_rng(0)
+    mask = rng.choice(np.array([0, 3, 7, 9, largest_id]), size=(20, 30)).astype(dtype)
+    owned_ids = np.array([3, 9, largest_id], dtype=dtype)  # 0 is background, 7 belongs to another tile
+    region = (slice(0, 20), slice(0, 30))
+    pixel_positions, instance_index, counts = _group_tile([(region, region)], mask.shape, mask.dtype, owned_ids, mask)
+    flat = mask.reshape(-1)
+    expected_positions = np.flatnonzero(np.isin(flat, owned_ids))
+    np.testing.assert_array_equal(pixel_positions, expected_positions)
+    np.testing.assert_array_equal(instance_index, np.searchsorted(owned_ids, flat[expected_positions]))
+    np.testing.assert_array_equal(counts, [(flat == label).sum() for label in owned_ids])
 
 
 @pytest.mark.parametrize("dtype", [np.bool_, np.uint8, np.int8, np.uint16, np.int16, np.uint32, np.int32, np.float16])

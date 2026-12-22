@@ -386,39 +386,40 @@ def _group_tile(
     *mask_blocks: NDArray,
 ) -> tuple[NDArray[np.intp], NDArray[np.intp], NDArray[np.intp]]:
     """
-    Pixels of the owned instances (flat index in the region), their instance index, and the count per instance.
+    Flat positions of the owned pixels in the read region, their instance index, and the count per instance.
 
     The only place where the statistics read the mask. The read region of the mask is flattened with
-    ``reshape(-1)``, row by row (C order: x changes first, then y, then z); `pixels` are the positions
-    of the pixels whose label is in `owned_ids`, and `instance_index` the position of that label in
-    `owned_ids`, as the module docstring of `_order_statistics.py` defines it. Background and
-    instances owned by other tiles drop out. For ``owned_ids = [4, 7]``::
+    ``reshape(-1)``, row by row (C order: x changes first, then y, then z); `pixel_positions` are the
+    positions in `flat` of the pixels whose label is in `owned_ids`, and `instance_index` the
+    position of that label in `owned_ids`, as the module docstring of `_order_statistics.py` defines
+    it. Background and instances owned by other tiles drop out. For ``owned_ids = [4, 7]``::
 
-        mask region    flat                  pixels        instance_index   counts
-        4  4  0        [4, 4, 0, 7, 9, 7]    [0, 1, 3, 5]  [0, 0, 1, 1]     [2, 2]
+        mask region    flat                  pixel_positions   instance_index   counts
+        4  4  0        [4, 4, 0, 7, 9, 7]    [0, 1, 3, 5]      [0, 0, 1, 1]     [2, 2]
         7  9  7
 
-    `_tile_statistics` flattens the image region in the same order, so `pixels` index it too.
+    `_tile_statistics` flattens the image region in the same order, so `pixel_positions` index it
+    too.
     """
     flat = assemble_region(shape, dtype, mask_blocks, placements).reshape(-1)
     n_owned = owned_ids.size
     low = int(owned_ids[0])
     span = int(owned_ids[-1]) - low + 1
     if (dtype.kind == "u" and dtype.itemsize == 8) or span > max(4 * flat.size, 1 << 20):
-        position = np.minimum(np.searchsorted(owned_ids, flat), n_owned - 1)
-        pixels = np.flatnonzero(owned_ids[position] == flat)
-        instance_index = position[pixels]
+        candidate_index = np.minimum(np.searchsorted(owned_ids, flat), n_owned - 1)
+        pixel_positions = np.flatnonzero(owned_ids[candidate_index] == flat)
+        instance_index = candidate_index[pixel_positions]
     else:
         # dense lookup table over the owned id range: ~3x faster than searchsorted
         lookup = np.full(span, -1, dtype=np.intp)
         lookup[owned_ids.astype(np.int64) - low] = np.arange(n_owned)
         relative = flat.astype(np.int64) - low
-        candidates = np.flatnonzero((relative >= 0) & (relative < span))
-        instance_index = lookup[relative[candidates]]
+        candidate_positions = np.flatnonzero((relative >= 0) & (relative < span))
+        instance_index = lookup[relative[candidate_positions]]
         keep = instance_index >= 0
-        pixels = candidates[keep]
+        pixel_positions = candidate_positions[keep]
         instance_index = instance_index[keep]
-    return pixels, instance_index, np.bincount(instance_index, minlength=n_owned)
+    return pixel_positions, instance_index, np.bincount(instance_index, minlength=n_owned)
 
 
 def _tile_statistics(
@@ -443,20 +444,20 @@ def _tile_statistics(
     number of NaN pixels. `channel_offset` is the position of the first channel of this chunk along
     ``c``, for the error of ``"raise"``.
     """
-    pixels, instance_index, counts = group
+    pixel_positions, instance_index, counts = group
     n_channels = shape[0]
     n_stats = len(spec.names)
     out = np.full((counts.size, n_channels, n_stats + (nan_policy is None)), np.nan, dtype=np.float32)
     nan_pixels = np.zeros((counts.size, n_channels), dtype=np.int64)
-    if pixels.size > 0:
+    if pixel_positions.size > 0:
         image = assemble_region(shape, dtype, image_blocks, placements).reshape(n_channels, -1)
         offsets = np.zeros(counts.size, dtype=np.intp)
         np.cumsum(counts[:-1], out=offsets[1:])
         for c in range(n_channels):
-            # `pixels` are flat positions in the read region of the mask (see `_group_tile`). The image region
-            # covers the same pixels and is flattened in the same C order, so this gathers the values of the
-            # owned pixels: value i belongs to instance `instance_index[i]`.
-            values = image[c][pixels]
+            # `pixel_positions` are flat positions in the read region of the mask (see `_group_tile`). The
+            # image region covers the same pixels and is flattened in the same C order, so this gathers the
+            # values of the owned pixels: value i belongs to instance `instance_index[i]`.
+            values = image[c][pixel_positions]
             n_valid = counts
             if values.dtype.kind == "f":
                 is_nan = np.isnan(values)
