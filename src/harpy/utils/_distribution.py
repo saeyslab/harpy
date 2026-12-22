@@ -9,7 +9,8 @@ import pandas as pd
 from loguru import logger as log
 from numpy.typing import NDArray
 
-from harpy.experimental._layout import (
+from harpy.utils._keys import _INSTANCE_KEY
+from harpy.utils._layout import (
     InstanceBoxes,
     TilePlan,
     assemble_region,
@@ -19,8 +20,8 @@ from harpy.experimental._layout import (
     region_pieces,
     required_depth,
 )
-from harpy.experimental._order_statistics import StatSpec, build_stat_spec, compute_segment_stats, sort_within_segments
-from harpy.utils._keys import _INSTANCE_KEY
+from harpy.utils._nan_policy import NanPolicy, check_nan_policy, report_nan_pixels
+from harpy.utils._order_statistics import StatSpec, build_stat_spec, compute_segment_stats, sort_within_segments
 
 _AXIS_NAMES = ("z", "y", "x")
 
@@ -31,7 +32,13 @@ class DistributionAggregator:
 
     Unlike the statistics of :class:`harpy.utils.MomentAggregator`, quantiles cannot be
     combined from per-chunk partial results: they need all pixel values of an instance at
-    once. This class computes them tile by tile, without extracting instance windows first.
+    once. This class computes them tile by tile, with Dask, on the CPU.
+
+    The quantiles interpolate linearly between the sorted values, as :func:`numpy.quantile`
+    with ``method="linear"``. NaN pixels are handled as the `nan_policy` of
+    :meth:`aggregate_stats` says, per instance and channel. Infinite values are not NaN: a
+    quantile whose interpolation uses one can be NaN, as in NumPy, for example ``q1`` of an
+    instance whose largest value is ``inf``.
 
     Parameters
     ----------
@@ -50,6 +57,11 @@ class DistributionAggregator:
     instance_key
         Name of the instance id column in the returned DataFrames.
 
+    See Also
+    --------
+    harpy.utils.MomentAggregator : count, sum, mean, variance, skewness, kurtosis, minimum,
+        maximum and center of mass of every instance, in one pass.
+
     Notes
     -----
     The computation has three steps:
@@ -65,23 +77,19 @@ class DistributionAggregator:
        chunks.
 
     Peak memory per task is about one read region of the mask plus one read region of a
-    channel chunk, plus about 24 bytes per owned pixel. Results match
-    :func:`numpy.nanquantile` (``method="linear"``): NaN pixel values are ignored.
-
-    Runs on CPU (NumPy).
+    channel chunk, plus about 24 bytes per owned pixel.
 
     Examples
     --------
     .. code-block:: python
 
         import harpy as hp
-        from harpy.experimental import DistributionAggregator
 
         sdata = hp.datasets.pixie_example()
         image = sdata["raw_image_fov0"].data[:, None, ...]  # (c, z, y, x)
         mask = sdata["label_whole_fov0"].data[None, ...]  # (z, y, x)
 
-        aggregator = DistributionAggregator(mask_dask_array=mask, image_dask_array=image)
+        aggregator = hp.utils.DistributionAggregator(mask_dask_array=mask, image_dask_array=image)
         dfs = aggregator.aggregate_stats(stats_funcs=("median", "quantiles", "iqr", "mad"), q=(0.1, 0.9))
         dfs["median"]  # one row per instance, one column per channel
     """
@@ -144,6 +152,7 @@ class DistributionAggregator:
         stats_funcs: str | Sequence[str] = ("median",),
         q: float | Sequence[float] | None = None,
         index: NDArray | None = None,
+        nan_policy: NanPolicy = "propagate",
     ) -> dict[str, pd.DataFrame]:
         """
         Compute distribution statistics for every instance and channel.
@@ -159,18 +168,36 @@ class DistributionAggregator:
             Quantiles in ``[0, 1]``, required if `stats_funcs` contains ``"quantiles"``.
         index
             Instance ids to compute. If `None`, all non-zero instances in the mask.
+        nan_policy
+            What NaN pixels do to the statistics of an instance, per channel:
+
+            - ``"propagate"`` (default): every statistic of a channel in which the instance has
+              a NaN pixel is NaN. A warning reports the instances.
+            - ``"omit"``: the statistics over the values that are not NaN, as
+              :func:`numpy.nanquantile` (``method="linear"``). An instance whose values in a
+              channel are all NaN gets NaN there. An info message reports the instances.
+            - ``"raise"``: a ``ValueError``. It is raised after the computation, which is what
+              finds the NaN pixels.
 
         Returns
         -------
         A dict mapping each statistic name (``"median"``, ``"q0.1"``, ``"iqr"``, ``"mad"``, ...)
         to a DataFrame with one row per instance, sorted by instance id, one column per
-        channel, and a column `instance_key`.
+        channel, and a column `instance_key`. A quantile is named by the shortest decimal that
+        reads back as its value, e.g. ``"q0.1"`` or ``"q0.00001"``.
         """
-        instance_ids, stats, names = self.aggregate_stats_lazy(stats_funcs=stats_funcs, q=q, index=index)
+        check_nan_policy(nan_policy)
+        # the graph computes the "omit" values and the number of NaN pixels per instance and channel
+        instance_ids, stats, names = self._build_graph(stats_funcs, q, index, nan_policy=None)
         stats = stats.compute()
         order = np.argsort(instance_ids, kind="stable")
         instance_ids = instance_ids[order]
         stats = stats[order]
+        has_nan = stats[:, :, -1] > 0
+        stats = stats[:, :, :-1]
+        report_nan_pixels(has_nan, instance_ids, nan_policy, "distribution statistics")
+        if nan_policy == "propagate":
+            stats[has_nan] = np.nan
         dfs = {}
         for s, name in enumerate(names):
             df = pd.DataFrame(stats[:, :, s])
@@ -183,6 +210,7 @@ class DistributionAggregator:
         stats_funcs: str | Sequence[str] = ("median",),
         q: float | Sequence[float] | None = None,
         index: NDArray | None = None,
+        nan_policy: NanPolicy = "propagate",
     ) -> tuple[NDArray, da.Array, tuple[str, ...]]:
         """
         Build the Dask graph for :meth:`aggregate_stats` without computing it.
@@ -190,13 +218,41 @@ class DistributionAggregator:
         Use this to write large results to disk, e.g. with :func:`dask.array.to_zarr` after a
         rechunk to regular chunks. The bounding-box pass (step 1) is computed eagerly.
 
+        Parameters
+        ----------
+        stats_funcs, q, index
+            As in :meth:`aggregate_stats`.
+        nan_policy
+            As in :meth:`aggregate_stats`, but applied by each task, when the array is
+            computed. Nothing is logged, as nothing is computed when this method returns.
+            ``"raise"`` raises from the task of a tile whose instances have NaN pixels, naming
+            those instances; when the array is written with :func:`dask.array.to_zarr`, the
+            chunks written before the error stay behind.
+
         Returns
         -------
         A 3-tuple ``(instance_ids, stats, names)``: instance ids of shape ``(i,)`` in tile order
         (not sorted), a lazy float32 array of shape ``(i, c, len(names))``, and the statistic
         name of each entry along the last axis.
         """
+        check_nan_policy(nan_policy)
+        return self._build_graph(stats_funcs, q, index, nan_policy=nan_policy)
+
+    def _build_graph(
+        self,
+        stats_funcs: str | Sequence[str],
+        q: float | Sequence[float] | None,
+        index: NDArray | None,
+        nan_policy: NanPolicy | None,
+    ) -> tuple[NDArray, da.Array, tuple[str, ...]]:
+        """
+        The graph of :meth:`aggregate_stats_lazy`, whose tasks apply `nan_policy`.
+
+        With `nan_policy` `None`, the tasks compute the ``"omit"`` values and add one entry along
+        the last axis, after those of `names`: the number of NaN pixels per instance and channel.
+        """
         spec = build_stat_spec(stats_funcs, q)
+        n_out = len(spec.names) + (nan_policy is None)
         boxes = self._instance_boxes()
         owner = assign_owner_tiles(boxes, self._mask.chunks)
         rows = self._rows_for_index(boxes, index)
@@ -207,13 +263,14 @@ class DistributionAggregator:
         if not plans:
             return (
                 np.empty(0, dtype=self._mask.dtype),
-                da.zeros((0, n_channels, len(spec.names)), dtype=np.float32),
+                da.zeros((0, n_channels, n_out), dtype=np.float32),
                 spec.names,
             )
 
         mask_blocks = self._mask.to_delayed()
         image_blocks = self._image.to_delayed()
         channel_chunks = self._image.chunks[0]
+        channel_starts = np.cumsum((0, *channel_chunks[:-1]))
         parts: list[list[da.Array]] = [[] for _ in channel_chunks]
         for plan in plans:
             owned_ids = boxes.ids[plan.rows]
@@ -236,11 +293,12 @@ class DistributionAggregator:
                     (channel_chunk, *shape),
                     self._image.dtype,
                     spec,
+                    owned_ids,
+                    nan_policy,
+                    int(channel_starts[c]),
                     *[image_blocks[(c, *block)] for block, _, _ in image_pieces],
                 )
-                parts[c].append(
-                    da.from_delayed(stats, shape=(owned_ids.size, channel_chunk, len(spec.names)), dtype=np.float32)
-                )
+                parts[c].append(da.from_delayed(stats, shape=(owned_ids.size, channel_chunk, n_out), dtype=np.float32))
 
         instance_ids = np.concatenate([boxes.ids[plan.rows] for plan in plans])
         stats = da.concatenate([da.concatenate(p, axis=0) for p in parts], axis=1)
@@ -340,24 +398,43 @@ def _tile_statistics(
     shape: tuple[int, ...],
     dtype: np.dtype,
     spec: StatSpec,
+    owned_ids: NDArray,
+    nan_policy: NanPolicy | None,
+    channel_offset: int,
     *image_blocks: NDArray,
 ) -> NDArray[np.float32]:
-    """Statistics of shape ``(owned instances, channels in this chunk, len(spec.names))``."""
+    """
+    Statistics of shape ``(owned instances, channels in this chunk, len(spec.names))``, after `nan_policy`.
+
+    With `nan_policy` `None`: the ``"omit"`` values, and one more entry along the last axis with the
+    number of NaN pixels. `channel_offset` is the position of the first channel of this chunk along
+    ``c``, for the error of ``"raise"``.
+    """
     pixels, segments, counts = group
     n_channels = shape[0]
-    out = np.full((counts.size, n_channels, len(spec.names)), np.nan, dtype=np.float32)
-    if pixels.size == 0:
-        return out
-    image = assemble_region(shape, dtype, image_blocks, placements).reshape(n_channels, -1)
-    offsets = np.zeros(counts.size, dtype=np.intp)
-    np.cumsum(counts[:-1], out=offsets[1:])
-    for c in range(n_channels):
-        values = image[c][pixels]
-        n_valid = counts
-        if values.dtype.kind == "f":
-            is_nan = np.isnan(values)
-            if is_nan.any():
-                n_valid = counts - np.bincount(segments[is_nan], minlength=counts.size)
-        sorted_values = sort_within_segments(segments, values)
-        out[:, c, :] = compute_segment_stats(sorted_values, offsets, counts, n_valid, spec)
+    n_stats = len(spec.names)
+    out = np.full((counts.size, n_channels, n_stats + (nan_policy is None)), np.nan, dtype=np.float32)
+    nan_pixels = np.zeros((counts.size, n_channels), dtype=np.int64)
+    if pixels.size > 0:
+        image = assemble_region(shape, dtype, image_blocks, placements).reshape(n_channels, -1)
+        offsets = np.zeros(counts.size, dtype=np.intp)
+        np.cumsum(counts[:-1], out=offsets[1:])
+        for c in range(n_channels):
+            values = image[c][pixels]
+            n_valid = counts
+            if values.dtype.kind == "f":
+                is_nan = np.isnan(values)
+                if is_nan.any():
+                    nan_pixels[:, c] = np.bincount(segments[is_nan], minlength=counts.size)
+                    n_valid = counts - nan_pixels[:, c]
+            sorted_values = sort_within_segments(segments, values)
+            out[:, c, :n_stats] = compute_segment_stats(sorted_values, offsets, counts, n_valid, spec)
+    if nan_policy is None:
+        # float32 counts exactly up to 2**24 pixels; the policy only tests for more than 0
+        out[:, :, n_stats] = nan_pixels
+    elif nan_policy != "omit":
+        has_nan = nan_pixels > 0
+        if nan_policy == "raise":
+            report_nan_pixels(has_nan, owned_ids, nan_policy, "distribution statistics", channel_offset)
+        out[has_nan] = np.nan
     return out

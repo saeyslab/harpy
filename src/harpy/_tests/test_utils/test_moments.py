@@ -1,11 +1,21 @@
+"""
+Contract and component tests of `MomentAggregator`.
+
+`test_reference.py` compares the values of its statistics with scipy. The tests here compare the
+aggregator with itself, and check its messages, errors and components.
+"""
+
+import re
+from contextlib import contextmanager
+
 import dask.array as da
 import numpy as np
 import pandas as pd
 import pytest
+from loguru import logger
 from scipy import ndimage
 
 from harpy.utils import MomentAggregator
-from harpy.utils._aggregate import RasterAggregator
 from harpy.utils._moments import (
     _channel_batches,
     _chunk_partial,
@@ -13,9 +23,12 @@ from harpy.utils._moments import (
     _merge,
     _merge_numba,
     _Partial,
+    _Request,
 )
 
 STATS = ("sum", "mean", "count", "var", "kurtosis", "skew")
+IMAGE_STATS = ("sum", "mean", "var", "skew", "kurtosis", "min", "max")  # the statistics nan_policy applies to
+ALL_STATS = (*STATS, "min", "max", "center_of_mass")
 
 
 def _mask(shape=(1, 120, 150), n_seeds=120, radius=6, seed=0) -> np.ndarray:
@@ -28,137 +41,155 @@ def _mask(shape=(1, 120, 150), n_seeds=120, radius=6, seed=0) -> np.ndarray:
     return mask
 
 
-def _reference(mask: np.ndarray, image: np.ndarray, ids: np.ndarray) -> dict[str, np.ndarray]:
-    n_channels = image.shape[0]
-    out = {name: np.zeros((ids.size, n_channels)) for name in STATS}
-    out["min"] = np.zeros((ids.size, n_channels), dtype=image.dtype)
-    out["max"] = np.zeros((ids.size, n_channels), dtype=image.dtype)
-    out["center_of_mass"] = np.zeros((ids.size, 3))
-    for i, label in enumerate(ids):
-        values = image[:, mask == label].astype(np.float64)
-        n = values.shape[1]
-        mean = values.mean(axis=1)
-        d = values - mean[:, None]
-        m2, m3, m4 = ((d**p).mean(axis=1) for p in (2, 3, 4))
-        with np.errstate(divide="ignore", invalid="ignore"):
-            out["skew"][i] = np.nan_to_num(m3 / m2**1.5, nan=0)
-            out["kurtosis"][i] = np.nan_to_num(m4 / m2**2 - 3, nan=0)
-        out["sum"][i], out["mean"][i], out["count"][i], out["var"][i] = values.sum(axis=1), mean, n, m2
-        out["min"][i], out["max"][i] = image[:, mask == label].min(axis=1), image[:, mask == label].max(axis=1)
-        out["center_of_mass"][i] = np.argwhere(mask == label).mean(axis=0)
-    out["count"] = out["count"][:, :1]
-    return out
-
-
 def _raise(block: np.ndarray) -> np.ndarray:
     raise RuntimeError("the image was read")
 
 
-def _check(dfs, expected, stats_funcs, ids, rtol=1e-5):
-    assert len(dfs) == len(stats_funcs)
-    for df, name in zip(dfs, stats_funcs, strict=True):
-        np.testing.assert_array_equal(df["cell_ID"].to_numpy(), ids)
-        np.testing.assert_allclose(
-            df.drop(columns="cell_ID").to_numpy(), expected[name], rtol=rtol, atol=1e-4, err_msg=name
+@contextmanager
+def _utils_logs():
+    records = []
+    sink_id = logger.add(
+        records.append, format="{message}", filter=lambda record: record["name"].startswith("harpy.utils")
+    )
+    try:
+        yield records
+    finally:
+        logger.remove(sink_id)
+
+
+def _messages(records) -> list[str]:
+    return [record.record["message"] for record in records]
+
+
+def _nan_image(mask: np.ndarray) -> tuple[np.ndarray, dict[str, int]]:
+    """A float32 image of 3 channels with NaN pixels in some labels, for chunks of ``(1, 40, 50)``."""
+    image = (np.random.default_rng(11).normal(size=(3, *mask.shape)) + 10).astype(np.float32)
+    ids = np.unique(mask)[1:]
+    # on both sides of the chunk border y = 40: channel 1 is all NaN in the upper chunk only
+    across = next(label for label in ids if (mask[0, :40] == label).any() and (mask[0, 40:] == label).any())
+    others = ids[ids != across]
+    labels = {
+        "across": across,
+        "some_nan": others[0],  # channel 0: two NaN pixels
+        "all_nan": others[1],  # channel 2: all pixels NaN
+        "constant": others[2],  # channel 0: constant, with one NaN pixel
+    }
+    upper = mask == labels["across"]
+    upper[:, 40:] = False
+    image[1][upper] = np.nan
+    image[0][tuple(np.argwhere(mask == labels["some_nan"])[:2].T)] = np.nan
+    image[2][mask == labels["all_nan"]] = np.nan
+    image[0][mask == labels["constant"]] = 5.0
+    image[0][tuple(np.argwhere(mask == labels["constant"])[0])] = np.nan
+    image[1][tuple(np.argwhere(mask == 0)[:5].T)] = np.nan  # background
+    return image, labels
+
+
+# the infinite value must not make NumPy warn; see `_chunk_image_stats` and `_merge`
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+@pytest.mark.parametrize("engine", ["numba", "numpy"])
+@pytest.mark.parametrize("nan_policy", ["propagate", "omit"])
+def test_nan_report(nan_policy, engine):
+    mask = _mask()
+    image, labels = _nan_image(mask)
+    # an infinite value is not NaN, so its label is not reported; on both sides of the chunk border x = 50,
+    # so that the merge meets the infinite mean
+    others = np.setdiff1d(np.unique(mask)[1:], list(labels.values()))
+    infinite = next(label for label in others if (mask[0, :, :50] == label).any() and (mask[0, :, 50:] == label).any())
+    image[2][tuple(np.argwhere(mask == infinite)[0])] = np.inf
+    aggregator = MomentAggregator(
+        da.from_array(mask, chunks=(1, 40, 50)), da.from_array(image, chunks=(2, 1, 40, 50)), engine=engine
+    )
+    with _utils_logs() as records:
+        dfs = aggregator.aggregate_stats(IMAGE_STATS, nan_policy=nan_policy)
+
+    reports = [r.record for r in records if "have NaN pixels" in r.record["message"]]
+    assert len(reports) == 1
+    assert reports[0]["level"].name == ("WARNING" if nan_policy == "propagate" else "INFO")
+    # background is not reported; channel 0: some_nan and constant, 1: across, 2: all_nan
+    assert reports[0]["message"].startswith(
+        "4 instances have NaN pixels (instances per channel, by position along 'c': 0: 2, 1: 1, 2: 1), "
+        f"e.g. ids {sorted(int(label) for label in labels.values())}."
+    )
+    assert "moment statistics" in reports[0]["message"]
+    # the constant channel has a NaN pixel: its variance is 0 only when NaN pixels are left out
+    assert any("variance 0" in message for message in _messages(records)) == (nan_policy == "omit")
+
+    if nan_policy == "propagate":  # the default
+        for default, propagated, name in zip(aggregator.aggregate_stats(IMAGE_STATS), dfs, IMAGE_STATS, strict=True):
+            pd.testing.assert_frame_equal(default, propagated, obj=name)
+
+
+@pytest.mark.parametrize("engine", ["numba", "numpy"])
+def test_nan_policy_raise(engine):
+    mask = _mask()
+    image, labels = _nan_image(mask)
+    mask_da = da.from_array(mask, chunks=(1, 40, 50))
+    aggregator = MomentAggregator(mask_da, da.from_array(image, chunks=(2, 1, 40, 50)), engine=engine)
+    with pytest.raises(ValueError, match=r"4 instances have NaN pixels .* nan_policy='raise' allows no NaN pixels"):
+        aggregator.aggregate_stats(("mean", "count"), nan_policy="raise")
+    with pytest.raises(ValueError, match=re.escape(f"e.g. ids {sorted(int(label) for label in labels.values())}.")):
+        aggregator.aggregate_stats(("mean", "count"), nan_policy="raise")
+
+    # NaN pixels in the background only: no error and no message; background gets the statistics of "propagate"
+    image = np.random.default_rng(12).normal(size=(2, *mask.shape)).astype(np.float32)
+    image[1][tuple(np.argwhere(mask == 0)[:5].T)] = np.nan
+    aggregator = MomentAggregator(mask_da, da.from_array(image, chunks=(1, 1, 40, 50)), engine=engine)
+    with _utils_logs() as records:
+        raised = aggregator.aggregate_stats(IMAGE_STATS, nan_policy="raise")
+        propagated = aggregator.aggregate_stats(IMAGE_STATS)
+    assert _messages(records) == []
+    for r, p, name in zip(raised, propagated, IMAGE_STATS, strict=True):
+        pd.testing.assert_frame_equal(r, p, obj=name)
+        assert np.isnan(r.iloc[0, 1]) and not np.isnan(r.drop(index=0).drop(columns="cell_ID").to_numpy()).any()
+
+    # an infinite value is not NaN: no error
+    image[0][tuple(np.argwhere(mask == np.unique(mask)[1])[0])] = np.inf
+    aggregator = MomentAggregator(mask_da, da.from_array(image, chunks=(1, 1, 40, 50)), engine=engine)
+    aggregator.aggregate_stats(("mean",), nan_policy="raise")
+
+    with pytest.raises(ValueError, match="'nan_policy' is 'ignore'; choose 'propagate'"):
+        aggregator.aggregate_stats(("mean",), nan_policy="ignore")
+
+
+@pytest.mark.parametrize("engine", ["numba", "numpy"])
+def test_nan_policy_without_nan(engine):
+    """Images without NaN, integer or float, give the same statistics under every policy and store no valid counts."""
+    mask = _mask()
+    rng = np.random.default_rng(13)
+    for image in (
+        rng.integers(0, 1000, size=(2, *mask.shape)).astype(np.uint16),
+        rng.normal(size=(2, *mask.shape)).astype(np.float32),
+    ):
+        aggregator = MomentAggregator(
+            da.from_array(mask, chunks=(1, 40, 50)), da.from_array(image, chunks=(1, 1, 40, 50)), engine=engine
         )
+        stats_funcs = (*IMAGE_STATS, "count")
+        with _utils_logs() as records:
+            results = [aggregator.aggregate_stats(stats_funcs, nan_policy=p) for p in ("propagate", "omit", "raise")]
+        assert not any("NaN pixels" in message for message in _messages(records))
+        for dfs in results[1:]:
+            for actual, expected, name in zip(dfs, results[0], stats_funcs, strict=True):
+                pd.testing.assert_frame_equal(actual, expected, obj=name)
+        partial = _chunk_partial(
+            mask[:, :40, :50], None, _Request.from_stats(stats_funcs), engine, image[:, :, :40, :50]
+        )
+        assert partial.valid is None
+    image[1, 0, 0, 0] = np.nan
+    partial = _chunk_partial(mask[:, :40, :50], None, _Request.from_stats(stats_funcs), engine, image[:, :, :40, :50])
+    np.testing.assert_array_equal(partial.valid[:, 0], partial.counts)
+    assert partial.valid[:, 1].sum() == partial.counts.sum() - 1
 
 
-@pytest.mark.parametrize("engine", ["numba", "numpy"])
-@pytest.mark.parametrize(
-    ("dtype", "offset"), [(np.uint8, 0), (np.uint16, 0), (np.int16, 0), (np.float32, 0), (np.float32, 1e5)]
-)
-def test_matches_numpy(dtype, offset, engine):
-    mask = _mask()
-    rng = np.random.default_rng(1)
-    image = (rng.integers(0, 200, size=(3, *mask.shape)) + offset).astype(dtype)
-    if np.issubdtype(dtype, np.floating):
-        image += rng.normal(size=image.shape).astype(dtype)
-    aggregator = MomentAggregator(
-        mask_dask_array=da.from_array(mask, chunks=(1, 40, 50)),
-        image_dask_array=da.from_array(image, chunks=(2, 1, 40, 50)),
-        engine=engine,
-    )
-    ids = np.unique(mask)
-    _check(aggregator.aggregate_stats(STATS), _reference(mask, image, ids), STATS, ids)
-
-
-@pytest.mark.parametrize("engine", ["numba", "numpy"])
-@pytest.mark.parametrize("dtype", [np.uint8, np.int16, np.int32, np.float32, np.float64])
-def test_min_max_center_of_mass_match_numpy(dtype, engine):
-    mask = _mask(shape=(3, 70, 90))
-    rng = np.random.default_rng(5)
-    image = rng.integers(-100 if np.dtype(dtype).kind != "u" else 0, 200, size=(3, *mask.shape)).astype(dtype)
-    if np.issubdtype(dtype, np.floating):
-        image += rng.normal(size=image.shape).astype(dtype)
-    aggregator = MomentAggregator(
-        da.from_array(mask, chunks=(2, 30, 40)), da.from_array(image, chunks=(2, 2, 30, 40)), engine=engine
-    )
-    ids = np.unique(mask)
-    expected = _reference(mask, image, ids)
-    stats_funcs = ("max", "mean", "center_of_mass", "min")
-    df_max, df_mean, df_com, df_min = aggregator.aggregate_stats(stats_funcs)
-    for df, name in ((df_min, "min"), (df_max, "max")):
-        values = df.drop(columns="cell_ID").to_numpy()
-        assert values.dtype == image.dtype
-        np.testing.assert_array_equal(values, expected[name], err_msg=name)
-    assert list(df_com.columns) == [0, 1, 2, "cell_ID"]
-    np.testing.assert_allclose(df_com.drop(columns="cell_ID").to_numpy(), expected["center_of_mass"], rtol=1e-12)
-    np.testing.assert_allclose(df_mean.drop(columns="cell_ID").to_numpy(), expected["mean"], rtol=1e-5)
-
-
-@pytest.mark.parametrize("engine", ["numba", "numpy"])
-def test_min_max_propagate_nan(engine):
-    mask = _mask()
-    image = np.random.default_rng(6).normal(size=(2, *mask.shape)).astype(np.float32)
-    label = mask[0, 60, 75]
-    first, second = np.argwhere(mask[0] == label)[[0, -1]]
-    image[0, 0, *first] = np.nan  # channel 0: NaN on the first pixel of the label
-    image[1, 0, *second] = np.nan  # channel 1: NaN on the last pixel of the label
-    aggregator = MomentAggregator(
-        da.from_array(mask, chunks=(1, 40, 50)), da.from_array(image, chunks=(1, 1, 40, 50)), engine=engine
-    )
-    df_min, df_max = aggregator.aggregate_stats(("min", "max"))
-    row = np.flatnonzero(df_min["cell_ID"].to_numpy() == label)[0]
-    for df in (df_min, df_max):
-        assert np.isnan(df.iloc[row, :2].to_numpy(dtype=np.float32)).all()
-        assert not np.isnan(df.drop(index=row).drop(columns="cell_ID").to_numpy()).any()
-
-
-@pytest.mark.parametrize("stats_funcs", [("mean",), ("sum", "var"), ("skew", "count")])
-def test_lower_orders_match_numpy(stats_funcs):
+@pytest.mark.parametrize("stats_funcs", [("mean",), ("sum", "var"), ("skew", "count"), ("max", "center_of_mass")])
+def test_subset_of_statistics(stats_funcs):
+    """A request for some statistics, which computes fewer moments, gives the values of a request for all of them."""
     mask = _mask()
     image = np.random.default_rng(4).integers(0, 500, size=(2, *mask.shape)).astype(np.uint16)
     aggregator = MomentAggregator(da.from_array(mask, chunks=(1, 40, 50)), da.from_array(image, chunks=(2, 1, 40, 50)))
-    ids = np.unique(mask)
-    _check(aggregator.aggregate_stats(stats_funcs), _reference(mask, image, ids), stats_funcs, ids)
-
-
-def test_matches_raster_aggregator():
-    mask = _mask(shape=(4, 80, 90))
-    image = np.random.default_rng(2).integers(0, 4000, size=(5, *mask.shape)).astype(np.uint16)
-    mask_da = da.from_array(mask, chunks=(2, 32, 32))
-    image_da = da.from_array(image, chunks=(2, 2, 32, 32))
-    index = np.unique(mask)
-    raster = RasterAggregator(mask_da, image_da, run_on_gpu=False)
-    expected = raster.aggregate_stats(STATS, index=index)
-    actual = MomentAggregator(mask_da, image_da).aggregate_stats(STATS, index=index)
-    for e, a, name in zip(expected, actual, STATS, strict=True):
-        np.testing.assert_array_equal(a["cell_ID"].to_numpy(), e["cell_ID"].to_numpy())
-        # RasterAggregator accumulates per-chunk sums in float32, so near-zero skew/kurtosis differ by ~1e-7
-        np.testing.assert_allclose(
-            a.drop(columns="cell_ID"), e.drop(columns="cell_ID"), rtol=1e-5, atol=1e-6, err_msg=name
-        )
-
-    # a subset with a label absent from the mask: both fill min/max with the dtype extremes and the center with NaN
-    index = np.r_[index[::3], mask.max() + 1]
-    expected = [
-        raster.aggregate_min(index=index),
-        raster.aggregate_max(index=index),
-        raster.center_of_mass(index=index),
-    ]
-    actual = MomentAggregator(mask_da, image_da).aggregate_stats(("min", "max", "center_of_mass"), index=index)
-    for e, a, name in zip(expected, actual, ("min", "max", "center_of_mass"), strict=True):
-        pd.testing.assert_frame_equal(a, e, check_dtype=name != "center_of_mass", obj=name)
+    everything = dict(zip(ALL_STATS, aggregator.aggregate_stats(ALL_STATS), strict=True))
+    for name, df in zip(stats_funcs, aggregator.aggregate_stats(stats_funcs), strict=True):
+        pd.testing.assert_frame_equal(df, everything[name], check_exact=False, rtol=1e-6, obj=name)
 
 
 def test_index_subset_order_and_missing_labels():
@@ -168,13 +199,23 @@ def test_index_subset_order_and_missing_labels():
     present = np.unique(mask)[1:4]
     missing = mask.max() + 1
     index = np.array([present[2], 0, missing, present[0]])
-    df_mean, df_count, df_sum = aggregator.aggregate_stats(("mean", "count", "sum"), index=index)
-    np.testing.assert_array_equal(df_mean["cell_ID"].to_numpy(), index)
-    assert np.isnan(df_mean.iloc[2, :2]).all()
-    assert df_count.iloc[2, 0] == 0
-    assert (df_sum.iloc[2, :2] == 0).all()
-    expected = _reference(mask, image, index[[0, 1, 3]])
-    np.testing.assert_allclose(df_mean.drop(columns="cell_ID").to_numpy()[[0, 1, 3]], expected["mean"], rtol=1e-6)
+    everything = aggregator.aggregate_stats(ALL_STATS)
+    subset = aggregator.aggregate_stats(ALL_STATS, index=index)
+
+    found = [0, 1, 3]
+    rows = np.searchsorted(everything[0]["cell_ID"].to_numpy(), index[found])
+    # a label absent from the mask gets the documented fills
+    info = np.iinfo(image.dtype)
+    fills = {"sum": 0, "mean": np.nan, "count": 0, "var": np.nan, "kurtosis": 0, "skew": 0}
+    fills |= {"min": info.max, "max": info.min, "center_of_mass": np.nan}
+    for name, df, df_all in zip(ALL_STATS, subset, everything, strict=True):
+        np.testing.assert_array_equal(df["cell_ID"].to_numpy(), index, err_msg=name)
+        # the ids keep the dtype of `index`
+        values, values_all = df.drop(columns="cell_ID"), df_all.drop(columns="cell_ID")
+        pd.testing.assert_frame_equal(
+            values.iloc[found].reset_index(drop=True), values_all.iloc[rows].reset_index(drop=True), obj=name
+        )
+        np.testing.assert_array_equal(values.iloc[2].to_numpy(np.float64), fills[name], name)
 
 
 @pytest.mark.parametrize("engine", ["numba", "numpy"])
@@ -187,27 +228,6 @@ def test_group_labels_matches_unique(dtype, engine):
     np.testing.assert_array_equal(labels, expected_labels)
     np.testing.assert_array_equal(counts, expected_counts)
     np.testing.assert_array_equal(segments, expected_segments.reshape(-1))
-
-
-@pytest.mark.parametrize("layout", ["noise", "stripes"])
-def test_engines_agree_on_short_and_long_runs(layout):
-    # the numba kernel accumulates over runs of equal labels: check runs of one pixel and runs spanning rows
-    rng = np.random.default_rng(8)
-    shape = (2, 40, 50)
-    if layout == "noise":
-        mask = rng.integers(0, 30, size=shape).astype(np.int32)
-    else:
-        mask = np.repeat(np.arange(shape[0] * shape[1] // 4), 4 * shape[2]).reshape(shape).astype(np.int32)
-    image = rng.integers(0, 1000, size=(3, *shape)).astype(np.uint16)
-    stats = (*STATS, "min", "max", "center_of_mass")
-    results = [
-        MomentAggregator(
-            da.from_array(mask, chunks=(1, 20, 25)), da.from_array(image, chunks=(2, 1, 20, 25)), engine=engine
-        ).aggregate_stats(stats)
-        for engine in ("numba", "numpy")
-    ]
-    for numba_df, numpy_df, name in zip(*results, stats, strict=True):
-        pd.testing.assert_frame_equal(numba_df, numpy_df, check_exact=False, rtol=1e-5, atol=1e-6, obj=name)
 
 
 def test_channel_batches():
@@ -252,22 +272,35 @@ def test_channel_batches_follow_max_task_bytes(monkeypatch):
 @pytest.mark.parametrize("dtype", [np.uint16, np.float32])
 def test_merge_engines_agree(fields, dtype):
     rng = np.random.default_rng(10)
+    # float partials hold NaN pixels: every other one stores valid counts, as the kernels do
+    with_valid = np.issubdtype(dtype, np.floating) and bool(set(fields) - {"coordinate_sum"})
     partials = []
-    for _ in range(5):
+    expected_valid = np.zeros((200, 3), dtype=np.int64)
+    for i in range(5):
         # 80 of 200 labels per partial, so most labels occur in several partials
         labels = np.sort(rng.choice(200, 80, replace=False)).astype(np.uint32)
         k = labels.size
+        counts = rng.integers(1, 50, k)
         values = {name: rng.normal(size=(k, 3)) for name in ("mean", "m2", "m3", "m4")}
         values["coordinate_sum"] = rng.random((k, 3))
         values["minimum"], values["maximum"] = rng.integers(0, 1000, size=(2, k, 3)).astype(dtype)
-        if np.issubdtype(dtype, np.floating):
-            values["minimum"][:2, 0] = values["maximum"][:2, 0] = np.nan
-        partials.append(_Partial(labels, rng.integers(1, 50, k), **{name: values[name] for name in fields}))
+        valid = None
+        if with_valid and i % 2 == 0:
+            valid = rng.integers(0, counts[:, None] + 1, size=(k, 3))
+            valid[:2, 0] = 0
+            # what the kernels give a label without valid values in a chunk
+            for name in ("mean", "m2", "m3", "m4"):
+                values[name][valid == 0] = 0.0
+            values["minimum"][valid == 0], values["maximum"][valid == 0] = np.inf, -np.inf
+        np.add.at(expected_valid, labels, np.broadcast_to(counts[:, None], (k, 3)) if valid is None else valid)
+        partials.append(_Partial(labels, counts, valid=valid, **{name: values[name] for name in fields}))
     expected, actual = _merge(*partials), _merge_numba(*partials)
-    for name in ("labels", "counts", "minimum", "maximum"):
-        np.testing.assert_array_equal(getattr(actual, name), getattr(expected, name), err_msg=name)
-    if np.issubdtype(dtype, np.floating) and "maximum" in fields:
-        assert np.isnan(actual.maximum[:, 0]).any()
+    for name in ("labels", "counts", "valid", "minimum", "maximum"):
+        e, a = getattr(expected, name), getattr(actual, name)
+        assert (a is None) == (e is None), name
+        np.testing.assert_array_equal(a, e, err_msg=name)
+    if with_valid:
+        np.testing.assert_array_equal(actual.valid, expected_valid[actual.labels])
     for name in ("mean", "m2", "m3", "m4", "coordinate_sum"):
         e, a = getattr(expected, name), getattr(actual, name)
         assert (a is None) == (e is None), name
@@ -279,12 +312,12 @@ def test_mask_statistics_skip_image_and_validation():
     mask = _mask()
     image = da.zeros((1, *mask.shape), dtype=np.uint8, chunks=(1, 1, 40, 50)).map_blocks(_raise, dtype=np.uint8)
     mask_da = da.from_array(mask, chunks=(1, 40, 50))
-    df_count, df_com = MomentAggregator(mask_da, image).aggregate_stats(("count", "center_of_mass"))
-    ids, counts = np.unique(mask, return_counts=True)
-    np.testing.assert_array_equal(df_count[0].to_numpy(), counts)
-    np.testing.assert_array_equal(df_count["cell_ID"].to_numpy(), ids)
-    expected = _reference(mask, np.zeros((1, *mask.shape)), ids)["center_of_mass"]
-    np.testing.assert_allclose(df_com.drop(columns="cell_ID").to_numpy(), expected, rtol=1e-12)
+    actual = MomentAggregator(mask_da, image).aggregate_stats(("count", "center_of_mass"))
+    # the same as from a request that reads the image
+    ones = da.ones((1, *mask.shape), dtype=np.uint8, chunks=(1, 1, 40, 50))
+    expected = MomentAggregator(mask_da, ones).aggregate_stats(("count", "center_of_mass", "mean"))[:2]
+    for a, e, name in zip(actual, expected, ("count", "center_of_mass"), strict=True):
+        pd.testing.assert_frame_equal(a, e, obj=name)
     with pytest.raises(ValueError, match="Unsupported statistic"):
         MomentAggregator(mask_da, image).aggregate_stats(("median",))
     with pytest.raises(ValueError, match="different spatial chunk sizes"):
@@ -301,10 +334,12 @@ def test_mask_only():
     mask_da = da.from_array(mask, chunks=(1, 40, 50))
     aggregator = MomentAggregator(mask_da)
     index = np.r_[np.unique(mask)[::2], mask.max() + 1]
-    df_com, df_count = aggregator.aggregate_stats(("center_of_mass", "count"), index=index)
-    expected = RasterAggregator(mask_da, run_on_gpu=False).center_of_mass(index=index)
-    pd.testing.assert_frame_equal(df_com, expected, check_dtype=False)
-    np.testing.assert_array_equal(df_count[0].to_numpy(), [(mask == label).sum() for label in index])
+    actual = aggregator.aggregate_stats(("center_of_mass", "count"), index=index)
+    # the same as with an image, also for a label absent from the mask
+    ones = da.ones((1, *mask.shape), dtype=np.uint8, chunks=(1, 1, 40, 50))
+    expected = MomentAggregator(mask_da, ones).aggregate_stats(("center_of_mass", "count", "mean"), index=index)[:2]
+    for a, e, name in zip(actual, expected, ("center_of_mass", "count"), strict=True):
+        pd.testing.assert_frame_equal(a, e, obj=name)
 
     with pytest.raises(ValueError, match=r"\['mean', 'max'\] in 'stats_funcs' need an image"):
         aggregator.aggregate_stats(("count", "mean", "max"))

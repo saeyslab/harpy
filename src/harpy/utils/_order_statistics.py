@@ -71,11 +71,15 @@ def sort_within_segments(segments: NDArray[np.integer], values: NDArray) -> NDAr
 
 
 def _lerp(a: NDArray, b: NDArray, t: NDArray) -> NDArray:
-    # same formula as numpy's quantile interpolation, so results match np.quantile(method="linear")
-    diff = b - a
-    out = a + diff * t
-    upper = t >= 0.5
-    out[upper] = (b - diff * (1 - t))[upper]
+    # The formula of NumPy's quantile interpolation, so that the results equal np.quantile(method="linear"),
+    # also next to an infinite value, where `inf - inf` or `inf * 0` makes the quantile NaN, as the class
+    # docstring of DistributionAggregator says. This silences only NumPy's warning for creating NaN, which
+    # np.quantile does give. The same in `_chunk_image_stats` and `_merge` of `_moments.py`.
+    with np.errstate(invalid="ignore"):
+        diff = b - a
+        out = a + diff * t
+        upper = t >= 0.5
+        out[upper] = (b - diff * (1 - t))[upper]
     return out
 
 
@@ -142,6 +146,12 @@ class StatSpec:
     sources: tuple[tuple[str, tuple[int, ...]], ...]
 
 
+def _quantile_name(value: float) -> str:
+    """Name of the quantile `value`, e.g. ``"q0.1"``, unique per value: the shortest decimal that reads back as it."""
+    # + 0.0 turns -0.0 into 0.0
+    return f"q{np.format_float_positional(float(value) + 0.0, trim='-')}"
+
+
 def build_stat_spec(stats_funcs: str | Sequence[str], q: float | Sequence[float] | None = None) -> StatSpec:
     """Validate the requested statistics and collect every quantile they need."""
     if isinstance(stats_funcs, str):
@@ -179,7 +189,7 @@ def build_stat_spec(stats_funcs: str | Sequence[str], q: float | Sequence[float]
             sources.append(("quantile", (index_of(0.5),)))
         elif stat == "quantiles":
             for value in q:
-                names.append(f"q{value:g}")
+                names.append(_quantile_name(value))
                 sources.append(("quantile", (index_of(value),)))
         elif stat == "iqr":
             names.append("iqr")

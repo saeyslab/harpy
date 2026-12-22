@@ -215,9 +215,11 @@ def test_packed_sort_float32_special_values():
     assert np.isnan(out[6:]).all()
 
 
+# the infinite values must not make NumPy warn; see `_lerp`
+@pytest.mark.filterwarnings("error::RuntimeWarning")
 def test_quantiles_of_infinite_values_follow_numpy():
     """
-    Quantiles at or next to an infinite value equal those of `np.quantile`, NaN included.
+    Quantiles at or next to an infinite value equal those of `np.quantile`, NaN included, without its warning.
 
     NumPy's interpolation gives NaN there, where the quantile is infinite: ``q0`` and ``q0.1`` of the
     first segment, ``q0.9`` and ``q1`` of the last. scipy gives the infinite values, except for ``q1``,
@@ -227,8 +229,8 @@ def test_quantiles_of_infinite_values_follow_numpy():
     q = (0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0)
     sorted_values = np.concatenate(segments)
     sizes = np.array([len(segment) for segment in segments])
-    with np.errstate(invalid="ignore"):
-        actual = segment_quantiles(sorted_values, np.r_[0, np.cumsum(sizes)[:-1]], sizes, q)
+    actual = segment_quantiles(sorted_values, np.r_[0, np.cumsum(sizes)[:-1]], sizes, q)
+    with np.errstate(invalid="ignore"):  # np.quantile warns for inf - inf
         expected = np.array([np.quantile(segment, q) for segment in segments])
     np.testing.assert_array_equal(actual, expected)
     assert np.isnan(actual[[0, 0, 2, 2], [0, 1, 5, 6]]).all()

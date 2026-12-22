@@ -1,6 +1,6 @@
 """Per-label statistics of an image and a labels mask in one pass: :class:`MomentAggregator`.
 
-Two design choices keep this fast and its memory low:
+The first two design choices keep this fast and its memory low; the third handles NaN values:
 
 1. All statistics in one pass. Each chunk returns, per label present in it, the count, the
    mean and the centered sums ``M2, M3, M4`` of every channel, plus the minimum, the maximum
@@ -21,6 +21,12 @@ Two design choices keep this fast and its memory low:
    chunk and as many of its channel chunks as fit in ``max_task_bytes``. The per-pixel kernels
    and the merge of partial results are compiled loops that release the GIL; the merge adds
    every partial straight into the output arrays, without temporaries of the output size.
+3. One code path for every ``nan_policy``. The kernels leave NaN values out and count the
+   values that are not NaN per label and channel; the moments above are taken over those
+   values, and ``n_i`` is their number. A label without valid values in a chunk gets mean and
+   centered sums 0 there, so that it adds nothing to the merge. The policy is applied to the
+   merged result. Where the valid count equals the pixel count, which is always the case for
+   images whose dtype cannot hold NaN, it is not stored.
 """
 
 from __future__ import annotations
@@ -39,6 +45,7 @@ from loguru import logger as log
 from numpy.typing import NDArray
 
 from harpy.utils._keys import _INSTANCE_KEY
+from harpy.utils._nan_policy import NanPolicy, check_nan_policy, report_nan_pixels
 
 _MOMENT_ORDER = {"count": 0, "sum": 1, "mean": 1, "var": 2, "skew": 3, "kurtosis": 4}
 SUPPORTED_STATS = (*_MOMENT_ORDER, "min", "max", "center_of_mass")
@@ -74,16 +81,19 @@ class _Partial:
 
     labels: NDArray
     counts: NDArray
-    mean: NDArray | None = None  # (k, c), float64
+    # (k, c), int64: the values that are not NaN; None where it equals `counts` for every channel
+    valid: NDArray | None = None
+    mean: NDArray | None = None  # (k, c), float64; 0 where no value is valid
     m2: NDArray | None = None  # centered sums of powers, (k, c), float64
     m3: NDArray | None = None
     m4: NDArray | None = None
-    minimum: NDArray | None = None  # (k, c), image dtype
+    minimum: NDArray | None = None  # (k, c), image dtype; float32 for float16 under numba
     maximum: NDArray | None = None
     coordinate_sum: NDArray | None = None  # (k, 3): sum of global z, y, x, float64
 
 
 _CHANNEL_FIELDS = ("mean", "m2", "m3", "m4", "minimum", "maximum")
+_IMAGE_STATS = ("sum", "mean", "var", "skew", "kurtosis", "min", "max")  # statistics `nan_policy` applies to
 
 
 class MomentAggregator:
@@ -95,6 +105,12 @@ class MomentAggregator:
     :meth:`aggregate_stats` call requests come from one pass over the image and the labels, with
     Dask, on the CPU. Without an image, only the mask statistics ``"count"`` and
     ``"center_of_mass"`` are available.
+
+    NaN pixels are handled as the `nan_policy` of :meth:`aggregate_stats` says, per label and
+    channel. The count and the center of mass come from the mask alone and include them. Label 0
+    is background: its statistics follow the policy, but it is never reported, and
+    ``nan_policy="raise"`` does not raise for it. Infinite values are not NaN: a label with one
+    gets an infinite mean and a NaN variance, skewness and kurtosis.
 
     Each task reads the mask of one spatial chunk and at most `max_task_bytes` of image data:
     the channel chunks of a spatial chunk are split into batches of consecutive chunks, and
@@ -115,7 +131,9 @@ class MomentAggregator:
         Number of partial results merged per task in the tree reduction.
     engine
         Per-chunk kernels and merge of partial results. ``"numba"`` (default) runs compiled
-        loops that release the GIL, so Dask threads run them in parallel. ``"numpy"`` uses
+        loops that release the GIL, so Dask threads run them in parallel. numba has no float16,
+        so a task copies the float16 image blocks it reads to float32, which needs twice their
+        size in extra memory; the statistics are the same. ``"numpy"`` uses
         :func:`numpy.bincount` and :func:`numpy.minimum.at`, which hold the GIL and allocate
         temporaries per channel, and merges with numpy expressions, which allocate temporaries
         of the size of the merged result.
@@ -123,6 +141,11 @@ class MomentAggregator:
         Most image data one task reads, as a number of bytes or a string such as ``"256MiB"``.
         Smaller values lower the memory per task when a spatial chunk holds many channels, but
         every extra batch groups the labels of the spatial chunk again, which costs time.
+
+    See Also
+    --------
+    harpy.utils.DistributionAggregator : median, quantiles, interquartile range and median
+        absolute deviation of every instance, which cannot be merged from per-chunk results.
 
     Notes
     -----
@@ -185,6 +208,7 @@ class MomentAggregator:
         self,
         stats_funcs: str | Sequence[str] = ("sum", "mean", "count", "var", "kurtosis", "skew"),
         index: NDArray | None = None,
+        nan_policy: NanPolicy = "propagate",
     ) -> list[pd.DataFrame]:
         """
         Compute the requested statistics for every label in one pass over the image.
@@ -196,6 +220,22 @@ class MomentAggregator:
             ``"min"``, ``"max"`` and ``"center_of_mass"``.
         index
             Labels to return. If `None`, every label in the mask, including background.
+        nan_policy
+            What NaN pixels do to the statistics of a label, per channel:
+
+            - ``"propagate"`` (default): every statistic of a channel in which the label has a
+              NaN pixel is NaN. A warning reports the labels.
+            - ``"omit"``: the statistics over the values that are not NaN, as NumPy's ``nan*``
+              functions, so ``"sum"`` covers only those values. A label whose values in a
+              channel are all NaN gets NaN for every statistic there, ``"sum"`` included. An info
+              message reports the labels.
+            - ``"raise"``: a ``ValueError``. It is raised after the pass over the image, which is
+              what finds the NaN pixels.
+
+            Label 0, the background, follows ``"propagate"`` and ``"omit"`` but is never
+            reported; under ``"raise"`` it gets the statistics of ``"propagate"``. ``"count"`` and
+            ``"center_of_mass"`` include NaN pixels under every policy. Images whose dtype cannot
+            hold NaN give the same statistics under every policy.
 
         Returns
         -------
@@ -205,8 +245,8 @@ class MomentAggregator:
         - ``"sum"``, ``"mean"``, ``"var"``, ``"skew"`` and ``"kurtosis"``: one float32 column per
           channel, ``0, 1, ...``. With ``m_p`` the ``p``-th central moment of a label, the
           variance is ``m_2``, the skewness ``m_3 / m_2**1.5`` and the kurtosis the excess
-          kurtosis ``m_4 / m_2**2 - 3``. A label with zero variance gets skewness and kurtosis
-          0, with a warning.
+          kurtosis ``m_4 / m_2**2 - 3``. A label with zero variance over at least one value gets
+          skewness and kurtosis 0, with a warning.
         - ``"count"``: one float32 column ``0`` with the number of pixels.
         - ``"min"`` and ``"max"``: one column per channel, in the image dtype.
         - ``"center_of_mass"``: columns ``0, 1, 2`` with the mean ``z, y, x`` pixel coordinate,
@@ -216,6 +256,7 @@ class MomentAggregator:
         variance and center of mass, 0 for skewness and kurtosis, and the largest (``"min"``)
         or smallest (``"max"``) value of the image dtype.
         """
+        check_nan_policy(nan_policy)
         if isinstance(stats_funcs, str):
             stats_funcs = (stats_funcs,)
         invalid = [s for s in stats_funcs if s not in SUPPORTED_STATS]
@@ -274,25 +315,61 @@ class MomentAggregator:
         def take(values: NDArray, fill: float | int) -> NDArray:
             return np.where(found[:, None], values[position], np.asarray(fill, dtype=values.dtype))
 
+        # The merged result holds the statistics of the values that are not NaN ("omit"), and their
+        # number per label and channel, `valid`, unless it equals the pixel count everywhere.
+        valid = n if result.valid is None else take(result.valid, 0).astype(np.float64)
+        zero_variance = np.zeros((index.size, 0), dtype=bool)
+        # Labels without valid values give `0 / 0` in the variance, skewness and kurtosis, which stay
+        # NaN, and zero variance divides by 0 in the skewness and kurtosis, which are set to 0 below.
+        # This silences only NumPy's warnings for these divisions.
         with np.errstate(divide="ignore", invalid="ignore"):
             out = {"count": n}
             if request.order >= 1:
                 mean = take(result.mean, np.nan)
+                if result.valid is not None:
+                    mean[valid == 0] = np.nan
                 out["mean"] = mean
-                out["sum"] = np.where(n > 0, mean * n, 0.0)
+                # 0 for a label absent from the mask, NaN for one whose values are all NaN
+                out["sum"] = np.where(n > 0, mean * valid, 0.0)
             if request.order >= 2:
-                var = take(result.m2, np.nan) / n
+                var = take(result.m2, np.nan) / valid
                 out["var"] = var
+                zero_variance = (var == 0) & (valid > 0)
+                # skewness and kurtosis are 0 for zero variance, and for a label absent from the mask
+                zero = zero_variance | (n == 0)
             if request.order >= 3:
-                out["skew"] = _replace_nan(take(result.m3, np.nan) / n / var**1.5, "skew")
+                out["skew"] = take(result.m3, np.nan) / valid / var**1.5
+                out["skew"][zero] = 0.0
             if request.order >= 4:
-                out["kurtosis"] = _replace_nan(take(result.m4, np.nan) / n / var**2 - 3, "kurtosis")
+                out["kurtosis"] = take(result.m4, np.nan) / valid / var**2 - 3
+                out["kurtosis"][zero] = 0.0
+            # the numba engine keeps the extremes of a float16 image in float32; the cast back is exact
             if request.minimum:
-                out["min"] = take(result.minimum, _dtype_extremes(self._image.dtype)[1])
+                out["min"] = take(result.minimum, _dtype_extremes(self._image.dtype)[1]).astype(
+                    self._image.dtype, copy=False
+                )
             if request.maximum:
-                out["max"] = take(result.maximum, _dtype_extremes(self._image.dtype)[0])
+                out["max"] = take(result.maximum, _dtype_extremes(self._image.dtype)[0]).astype(
+                    self._image.dtype, copy=False
+                )
             if request.center_of_mass:
                 out["center_of_mass"] = take(result.coordinate_sum, np.nan) / n
+
+        has_nan = np.zeros(zero_variance.shape, dtype=bool)
+        if result.valid is not None:
+            # only images that can hold NaN get here, so min and max are floats
+            has_nan = valid < n
+            no_valid = (valid == 0) & (n > 0)
+            for stat in ("min", "max"):
+                if stat in out:
+                    out[stat][no_valid] = np.nan
+            if nan_policy != "omit":
+                for stat in _IMAGE_STATS:
+                    if stat in out:
+                        out[stat][has_nan] = np.nan
+            report_nan_pixels(has_nan & (index != 0)[:, None], index, nan_policy, "moment statistics")
+        if request.order >= 3:
+            _warn_zero_variance(zero_variance & ~has_nan if nan_policy != "omit" else zero_variance, stats_funcs)
 
         dfs = []
         for stat in stats_funcs:
@@ -305,12 +382,14 @@ class MomentAggregator:
         return dfs
 
 
-def _replace_nan(values: NDArray, name: str) -> NDArray:
-    # zero variance, or a label absent from the mask, gives NaN, which is replaced by 0
-    if np.isnan(values).any():
-        log.warning(f"Replacing NaN values in '{name}' with 0 for affected instances.")
-        values = np.nan_to_num(values, nan=0)
-    return values
+def _warn_zero_variance(zero_variance: NDArray[np.bool_], stats_funcs: Sequence[str]) -> None:
+    """Warn for the labels whose skewness and kurtosis are 0 because their variance is 0 in a channel."""
+    names = [name for name in ("skew", "kurtosis") if name in stats_funcs]
+    if names and zero_variance.any():
+        log.warning(
+            f"{int(zero_variance.any(axis=1).sum())} labels have variance 0 in at least one channel; their "
+            f"{' and '.join(names)} in those channels are set to 0."
+        )
 
 
 def _check_image(image: da.Array, mask: da.Array) -> None:
@@ -447,54 +526,67 @@ def _coordinate_sums(segments: NDArray, shape: tuple[int, ...], k: int, engine: 
 
 
 @numba.njit(nogil=True, cache=True)
-def _image_kernel(segments, values, counts, order, minimum, maximum):  # pragma: no cover (compiled)
-    # values: (c, n). Returns mean, M2, M3, M4 of shape (c, k); moments above `order` stay zero.
+def _image_kernel(segments, values, k, order, minimum, maximum, bounds):  # pragma: no cover (compiled)
+    # values: (c, n). Returns mean, M2, M3, M4 of shape (c, k), with moments above `order` zero, and
+    # the number of values that are not NaN, shape (c, k). NaN values are left out: `v != v` is true
+    # for NaN only, and always false for integers. A label without valid values keeps mean and
+    # centered sums 0: dividing by its count of 0 would raise ZeroDivisionError under numba.
     # `minimum` and `maximum` have shape (c, k) and are updated in place; pass shape (0, k) to skip.
+    # `bounds` holds the lowest and the highest value of the dtype, which start the extremes of a run.
     #
-    # Neighbouring pixels mostly share a label, so sums, minima and maxima are accumulated in
+    # Neighbouring pixels mostly share a label, so sums, counts, minima and maxima are accumulated in
     # registers over each run of equal labels and written once per run. Updating `mean[c, s]` for
     # every pixel would make each pixel wait for the store of the previous one to the same address.
-    # `v != v` is true for NaN only: NaN propagates into minimum and maximum, as in np.minimum.
     n_channels, n = values.shape
-    k = counts.size
     do_min = minimum.shape[0] > 0
     do_max = maximum.shape[0] > 0
+    lowest = bounds[0]
+    highest = bounds[1]
     mean = np.zeros((n_channels, k))
     m2 = np.zeros((n_channels, k))
     m3 = np.zeros((n_channels, k))
     m4 = np.zeros((n_channels, k))
+    valid = np.zeros((n_channels, k), dtype=np.int64)
     if n == 0:
-        return mean, m2, m3, m4
+        return mean, m2, m3, m4, valid
     for c in range(n_channels):
         current = segments[0]
         total = 0.0
-        low = values[c, 0]
-        high = values[c, 0]
+        count = 0
+        low = highest
+        high = lowest
         for i in range(n):
             s = segments[i]
-            v = values[c, i]
             if s != current:
                 mean[c, current] += total
-                if do_min and (low < minimum[c, current] or low != low):
+                valid[c, current] += count
+                if do_min and low < minimum[c, current]:
                     minimum[c, current] = low
-                if do_max and (high > maximum[c, current] or high != high):
+                if do_max and high > maximum[c, current]:
                     maximum[c, current] = high
                 current = s
                 total = 0.0
-                low = v
-                high = v
+                count = 0
+                low = highest
+                high = lowest
+            v = values[c, i]
+            if v != v:
+                continue
             total += v
-            if do_min and (v < low or v != v):
+            count += 1
+            if do_min and v < low:
                 low = v
-            if do_max and (v > high or v != v):
+            if do_max and v > high:
                 high = v
         mean[c, current] += total
-        if do_min and (low < minimum[c, current] or low != low):
+        valid[c, current] += count
+        if do_min and low < minimum[c, current]:
             minimum[c, current] = low
-        if do_max and (high > maximum[c, current] or high != high):
+        if do_max and high > maximum[c, current]:
             maximum[c, current] = high
         for j in range(k):
-            mean[c, j] /= counts[j]
+            if valid[c, j] > 0:
+                mean[c, j] /= valid[c, j]
         if order >= 2:
             current = segments[0]
             center = mean[c, current]
@@ -512,7 +604,10 @@ def _image_kernel(segments, values, counts, order, minimum, maximum):  # pragma:
                     s4 = 0.0
                     current = s
                     center = mean[c, s]
-                d = values[c, i] - center
+                v = values[c, i]
+                if v != v:
+                    continue
+                d = v - center
                 d2 = d * d
                 s2 += d2
                 if order >= 3:
@@ -522,7 +617,7 @@ def _image_kernel(segments, values, counts, order, minimum, maximum):  # pragma:
             m2[c, current] += s2
             m3[c, current] += s3
             m4[c, current] += s4
-    return mean, m2, m3, m4
+    return mean, m2, m3, m4, valid
 
 
 def _chunk_image_stats(
@@ -531,41 +626,72 @@ def _chunk_image_stats(
     request: _Request,
     engine: str = "numba",
 ) -> _Partial:
-    """Mean, centered sums ``M2..M{order}``, minimum and maximum per label present in the chunk, for every channel."""
+    """Mean, centered sums ``M2..M{order}``, minimum and maximum per label present in the chunk, for every channel.
+
+    NaN values are left out (see module docstring); `valid` is set where it differs from `counts`.
+    """
     labels, counts, segments = group
     image = image_block.reshape(image_block.shape[0], -1)
+    if engine == "numba" and image.dtype == np.float16:
+        # numba has no float16; float32 holds every float16 value exactly, so the partial results,
+        # minimum and maximum included, are those of the float16 values, in float32
+        image = image.astype(np.float32)
     k, n_channels = labels.size, image.shape[0]
     low, high = _dtype_extremes(image.dtype)
     minimum = np.full((n_channels if request.minimum else 0, k), high, dtype=image.dtype)
     maximum = np.full((n_channels if request.maximum else 0, k), low, dtype=image.dtype)
     partial = _Partial(labels, counts)
+    can_hold_nan = image.dtype.kind == "f"
     if engine == "numba":
-        mean, *moments = _image_kernel(segments, image, counts.astype(np.float64), request.order, minimum, maximum)
+        bounds = np.array([low, high], dtype=image.dtype)
+        mean, *moments, valid = _image_kernel(segments, image, k, request.order, minimum, maximum, bounds)
         if request.order >= 1:
             partial.mean = mean.T
         partial.m2, partial.m3, partial.m4 = (
             m.T if p <= request.order else None for p, m in zip((2, 3, 4), moments, strict=True)
         )
+        if can_hold_nan and (valid != counts).any():
+            partial.valid = valid.T
     else:
-        n = counts.astype(np.float64)
         moments = {name: np.empty((k, n_channels)) for name in ("mean", "m2", "m3", "m4")[: request.order]}
+        # np.fmin and np.fmax leave NaN out; for other dtypes they equal np.minimum and np.maximum
+        smallest, largest = (np.fmin, np.fmax) if can_hold_nan else (np.minimum, np.maximum)
+        valid = np.broadcast_to(counts[:, None], (k, n_channels))
         for c in range(n_channels):
             if request.minimum:
-                np.minimum.at(minimum[c], segments, image[c])
+                smallest.at(minimum[c], segments, image[c])
             if request.maximum:
-                np.maximum.at(maximum[c], segments, image[c])
+                largest.at(maximum[c], segments, image[c])
+            is_nan = np.isnan(image[c]) if can_hold_nan else None
+            if is_nan is not None and is_nan.any():
+                if partial.valid is None:
+                    partial.valid = valid = valid.astype(np.int64)
+                valid[:, c] -= np.bincount(segments[is_nan], minlength=k)
+            else:
+                is_nan = None
             if request.order == 0:
                 continue
             values = image[c].astype(np.float64)
-            moments["mean"][:, c] = np.bincount(segments, weights=values, minlength=k) / n
+            if is_nan is not None:
+                values[is_nan] = 0.0
+            n = valid[:, c].astype(np.float64)
+            total = np.bincount(segments, weights=values, minlength=k)
+            moments["mean"][:, c] = np.divide(total, n, out=np.zeros(k), where=n > 0)
             if request.order >= 2:
-                d = values - moments["mean"][segments, c]
-                d2 = d * d
-                moments["m2"][:, c] = np.bincount(segments, weights=d2, minlength=k)
-                if request.order >= 3:
-                    moments["m3"][:, c] = np.bincount(segments, weights=d2 * d, minlength=k)
-                if request.order >= 4:
-                    moments["m4"][:, c] = np.bincount(segments, weights=d2 * d2, minlength=k)
+                # An infinite value makes the mean infinite, so its centered value is `inf - inf` and the
+                # centered sums are NaN: the NaN variance, skewness and kurtosis that the class docstring
+                # gives for an infinite value. This silences only NumPy's warning for creating NaN; numba
+                # does not warn. The same in `_merge`, and in `_lerp` of `_order_statistics.py`.
+                with np.errstate(invalid="ignore"):
+                    d = values - moments["mean"][segments, c]
+                    if is_nan is not None:
+                        d[is_nan] = 0.0
+                    d2 = d * d
+                    moments["m2"][:, c] = np.bincount(segments, weights=d2, minlength=k)
+                    if request.order >= 3:
+                        moments["m3"][:, c] = np.bincount(segments, weights=d2 * d, minlength=k)
+                    if request.order >= 4:
+                        moments["m4"][:, c] = np.bincount(segments, weights=d2 * d2, minlength=k)
         for name, values in moments.items():
             setattr(partial, name, values)
     if request.minimum:
@@ -585,8 +711,22 @@ def _join_channels(*partials: _Partial) -> _Partial:
         for name in _CHANNEL_FIELDS
         if getattr(first, name) is not None
     }
+    if any(p.valid is not None for p in partials):
+        channels["valid"] = np.concatenate([_valid_or_counts(p) for p in partials], axis=1)
     # labels, counts and coordinate sums do not depend on the channels: keep those of the first
     return replace(first, **channels)
+
+
+def _valid_or_counts(partial: _Partial) -> NDArray:
+    """The valid counts of `partial`, shape ``(k, c)``, also where they equal the pixel counts and are not stored."""
+    if partial.valid is not None:
+        return partial.valid
+    return np.repeat(partial.counts.astype(np.int64)[:, None], _n_channels(partial), axis=1)
+
+
+def _n_channels(partial: _Partial) -> int:
+    """Number of channels of a partial result that holds image statistics."""
+    return next(getattr(partial, name).shape[1] for name in _CHANNEL_FIELDS if getattr(partial, name) is not None)
 
 
 def _merge(*partials: _Partial) -> _Partial:
@@ -606,66 +746,97 @@ def _merge(*partials: _Partial) -> _Partial:
             return None
         return np.concatenate([getattr(p, name) for p in partials], axis=0)[sort]
 
+    # the kernels leave NaN out of the extremes; np.fmin and np.fmax would leave it out here too
     if (minimum := gather("minimum")) is not None:
-        merged.minimum = np.minimum.reduceat(minimum, first, axis=0)
+        merged.minimum = np.fmin.reduceat(minimum, first, axis=0)
     if (maximum := gather("maximum")) is not None:
-        merged.maximum = np.maximum.reduceat(maximum, first, axis=0)
+        merged.maximum = np.fmax.reduceat(maximum, first, axis=0)
     if (coordinate_sum := gather("coordinate_sum")) is not None:
         merged.coordinate_sum = np.add.reduceat(coordinate_sum, first, axis=0)
+    weights = counts[:, None]
+    if any(p.valid is not None for p in partials):
+        weights = np.concatenate([_valid_or_counts(p) for p in partials], axis=0)[sort]
+        merged.valid = np.add.reduceat(weights, first, axis=0)
     if (mean := gather("mean")) is None:
         return merged
 
-    n = counts.astype(np.float64)[:, None]
-    merged.mean = np.add.reduceat(n * mean, first, axis=0) / merged.counts[:, None]
+    # moments are weighted by the number of values that are not NaN; a label without any keeps mean 0
+    n = weights.astype(np.float64)
+    total_weight = np.add.reduceat(n, first, axis=0)
+    total = np.add.reduceat(n * mean, first, axis=0)
+    merged.mean = np.divide(total, total_weight, out=np.zeros_like(total), where=total_weight > 0)
     if (m2 := gather("m2")) is None:
         return merged
-    delta = mean - np.repeat(merged.mean, sizes, axis=0)
-    delta2 = delta * delta
-    merged.m2 = np.add.reduceat(m2 + n * delta2, first, axis=0)
-    if (m3 := gather("m3")) is None:
-        return merged
-    merged.m3 = np.add.reduceat(m3 + 3 * delta * m2 + n * delta2 * delta, first, axis=0)
-    if (m4 := gather("m4")) is None:
-        return merged
-    merged.m4 = np.add.reduceat(m4 + 4 * delta * m3 + 6 * delta2 * m2 + n * delta2 * delta2, first, axis=0)
+    # An infinite mean gives `inf - inf` and `inf * 0` here, so the centered sums are NaN: the NaN
+    # variance, skewness and kurtosis that the class docstring gives for an infinite value. This
+    # silences only NumPy's warning for creating NaN; numba does not warn. The same in
+    # `_chunk_image_stats`, and in `_lerp` of `_order_statistics.py`.
+    with np.errstate(invalid="ignore"):
+        delta = mean - np.repeat(merged.mean, sizes, axis=0)
+        delta2 = delta * delta
+        merged.m2 = np.add.reduceat(m2 + n * delta2, first, axis=0)
+        if (m3 := gather("m3")) is None:
+            return merged
+        merged.m3 = np.add.reduceat(m3 + 3 * delta * m2 + n * delta2 * delta, first, axis=0)
+        if (m4 := gather("m4")) is None:
+            return merged
+        merged.m4 = np.add.reduceat(m4 + 4 * delta * m3 + 6 * delta2 * m2 + n * delta2 * delta2, first, axis=0)
     return merged
 
 
 @numba.njit(nogil=True, cache=True)
 def _merge_sums_kernel(
-    rows, counts, mean, minimum, maximum, coordinate_sum, out_counts, out_total, out_min, out_max, out_coordinates
+    rows,
+    counts,
+    weights,
+    mean,
+    minimum,
+    maximum,
+    coordinate_sum,
+    out_counts,
+    out_valid,
+    out_total,
+    out_min,
+    out_max,
+    out_coordinates,
 ):  # pragma: no cover (compiled)
-    # pass 1 of _merge_numba for one partial: add its counts, count-weighted means and coordinate
-    # sums at its output rows `rows`, and update the minimum and maximum. Fields that were not
-    # requested have zero columns. `v != v` is true for NaN only: NaN propagates, as in np.minimum.
+    # pass 1 of _merge_numba for one partial: add its counts, valid counts, weighted means and
+    # coordinate sums at its output rows `rows`, and update the minimum and maximum. `weights` holds
+    # the valid counts per channel, or the pixel counts in one column where they are equal. Fields
+    # that were not requested, and `out_valid` where no partial stores valid counts, have zero
+    # columns. NaN in the extremes is left out, as in np.fmin; the kernels put none there.
+    per_channel = weights.shape[1] > 1
     for r in range(rows.size):
         t = rows[r]
-        n = counts[r]
-        out_counts[t] += n
+        out_counts[t] += counts[r]
+        for j in range(out_valid.shape[1]):
+            out_valid[t, j] += weights[r, j if per_channel else 0]
         for j in range(mean.shape[1]):
-            out_total[t, j] += n * mean[r, j]
+            out_total[t, j] += weights[r, j if per_channel else 0] * mean[r, j]
         for j in range(minimum.shape[1]):
             v = minimum[r, j]
-            if v < out_min[t, j] or v != v:
+            if v < out_min[t, j]:
                 out_min[t, j] = v
         for j in range(maximum.shape[1]):
             v = maximum[r, j]
-            if v > out_max[t, j] or v != v:
+            if v > out_max[t, j]:
                 out_max[t, j] = v
         for j in range(coordinate_sum.shape[1]):
             out_coordinates[t, j] += coordinate_sum[r, j]
 
 
 @numba.njit(nogil=True, cache=True)
-def _merge_centered_kernel(rows, counts, mean, m2, m3, m4, merged_mean, out_m2, out_m3, out_m4):  # pragma: no cover
+def _merge_centered_kernel(rows, weights, mean, m2, m3, m4, merged_mean, out_m2, out_m3, out_m4):  # pragma: no cover
     # pass 2 of _merge_numba for one partial: the binomial combination of the module docstring,
-    # around the merged mean. Moments above the requested order have zero columns.
+    # around the merged mean, with `weights` as in _merge_sums_kernel. Moments above the requested
+    # order have zero columns.
+    per_channel = weights.shape[1] > 1
     do_m3 = m3.shape[1] > 0
     do_m4 = m4.shape[1] > 0
     for r in range(rows.size):
         t = rows[r]
-        n = counts[r]
         for j in range(m2.shape[1]):
+            n = weights[r, j if per_channel else 0]
             d = mean[r, j] - merged_mean[t, j]
             d2 = d * d
             out_m2[t, j] += m2[r, j] + n * d2
@@ -697,9 +868,14 @@ def _merge_numba(*partials: _Partial) -> _Partial:
             return np.empty((labels.size, 0))
         return np.full((labels.size, value.shape[1]), fill(value.dtype), dtype=value.dtype)
 
+    def weights(p: _Partial) -> NDArray:
+        return p.counts[:, None] if p.valid is None else p.valid
+
     counts = np.zeros(labels.size, dtype=first.counts.dtype)
+    track_valid = any(p.valid is not None for p in partials)
+    valid = np.zeros((labels.size, _n_channels(first) if track_valid else 0), dtype=np.int64)
     out = {
-        "mean": output("mean"),  # count-weighted sums until divided by the counts below
+        "mean": output("mean"),  # weighted sums until divided by the total weights below
         "minimum": output("minimum", lambda dtype: _dtype_extremes(dtype)[1]),
         "maximum": output("maximum", lambda dtype: _dtype_extremes(dtype)[0]),
         "coordinate_sum": output("coordinate_sum"),
@@ -708,18 +884,22 @@ def _merge_numba(*partials: _Partial) -> _Partial:
         _merge_sums_kernel(
             r,
             p.counts,
+            weights(p),
             *(columns(p, name) for name in ("mean", "minimum", "maximum", "coordinate_sum")),
             counts,
+            valid,
             *out.values(),
         )
     if first.mean is not None:
-        out["mean"] /= counts[:, None]
+        # a label without values that are not NaN keeps mean 0
+        total_weight = valid if track_valid else counts[:, None]
+        np.divide(out["mean"], total_weight, out=out["mean"], where=total_weight > 0)
     if first.m2 is not None:
         out.update({name: output(name) for name in ("m2", "m3", "m4")})
         for p, r in zip(partials, rows, strict=True):
             _merge_centered_kernel(
                 r,
-                p.counts,
+                weights(p),
                 p.mean,
                 p.m2,
                 columns(p, "m3"),
@@ -729,7 +909,8 @@ def _merge_numba(*partials: _Partial) -> _Partial:
                 out["m3"],
                 out["m4"],
             )
-    return _Partial(labels, counts, **{name: value for name, value in out.items() if getattr(first, name) is not None})
+    fields = {name: value for name, value in out.items() if getattr(first, name) is not None}
+    return _Partial(labels, counts, valid=valid if track_valid else None, **fields)
 
 
 def _tree_reduce(partials: list, split_every: int, merge: Callable[..., _Partial]):

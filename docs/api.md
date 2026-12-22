@@ -526,6 +526,7 @@ Utility functions.
     :toctree: generated
 
     utils.MomentAggregator
+    utils.DistributionAggregator
     utils.Featurizer
     utils.kronos_embedding
     utils.bounding_box_query
