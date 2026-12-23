@@ -16,8 +16,9 @@ channel. The steps, in order:
 
    - `instance_quantiles` reads each quantile at its position, with NumPy's linear interpolation
      (`_lerp`). It does not sort.
-   - `instance_mad` computes the deviations from the median, sorts them with `sort_by_instance`
-     (the second sort) and reads their median with `instance_quantiles`.
+   - `instance_mad` reads the median of the deviations from the median without a second sort:
+     in the sorted values, the deviations are two ascending runs, which a numba kernel walks
+     from the median outwards.
 
 This module never sees the mask: `_group_tile` in `_aggregator.py` has already turned it into the
 instance index of each owned pixel, and `_tile_statistics` has gathered the values of those pixels.
@@ -39,10 +40,8 @@ NaN sorts last within its instance, so the first ``n_valid[k]`` values are the v
 every statistic reads only those, without a Python loop over instances. Applying `nan_policy` is
 the caller's job.
 
-For dtypes of at most 32 bits, the sort packs the instance index and an order-preserving
-``uint32`` encoding of the value into one ``uint64`` key, so that the grouped sort is a plain
-:func:`numpy.sort`, several times faster than :func:`numpy.lexsort`. Wider dtypes use
-:func:`numpy.lexsort`.
+`sort_by_instance` packs instance and value into one integer key and sorts the keys with a radix
+sort in numba, 3 to 6 times faster than :func:`numpy.sort`; its Notes draw the key.
 """
 
 from __future__ import annotations
@@ -50,6 +49,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+import numba
 import numpy as np
 from numpy.typing import NDArray
 
@@ -58,6 +58,7 @@ SUPPORTED_STATS = ("median", "quantiles", "iqr", "mad")
 _LOW_32_BITS = np.uint64(0xFFFFFFFF)
 _SIGN_BIT_32 = np.uint32(0x80000000)
 _ALL_BITS_32 = np.uint32(0xFFFFFFFF)
+_DIGIT_BITS = 16  # bits of the value sorted per pass of `_radix_sort`: 65,536 buckets
 
 
 def _packable(dtype: np.dtype) -> bool:
@@ -89,22 +90,120 @@ def _from_sortable_uint32(keys: NDArray[np.uint32], dtype: np.dtype) -> NDArray:
     return bits.view(np.float32).astype(dtype)
 
 
+@numba.njit(nogil=True, cache=True)
+def _counting_pass(
+    source: NDArray[np.uint64], target: NDArray[np.uint64], shift: int, mask: int, n_buckets: int
+) -> bool:
+    """
+    One pass of `_radix_sort`: copy `source` into `target`, stably ordered by ``(key >> shift) & mask``.
+
+    Counts the keys per digit, turns the counts into the start of each digit in `target`, and
+    copies every key to the next free place of its digit. Returns False, without copying, when all
+    keys have the same digit: the pass would not change their order.
+    """
+    shift = np.uint64(shift)
+    mask = np.uint64(mask)
+    starts = np.zeros(n_buckets + 1, dtype=np.int64)
+    for i in range(source.size):
+        starts[np.int64((source[i] >> shift) & mask) + 1] += 1
+    for digit in range(n_buckets):
+        if starts[digit + 1] == source.size:
+            return False
+    for digit in range(n_buckets):
+        starts[digit + 1] += starts[digit]
+    for i in range(source.size):
+        digit = np.int64((source[i] >> shift) & mask)
+        target[starts[digit]] = source[i]
+        starts[digit] += 1
+    return True
+
+
+@numba.njit(nogil=True, cache=True)
+def _radix_sort(keys: NDArray[np.uint64], n_value_bits: int, n_instances: int) -> NDArray[np.uint64]:
+    """
+    Sort the packed keys of `sort_by_instance`, ``instance index << 32 | value``, ascending.
+
+    A least-significant-digit radix sort: one `_counting_pass` per `_DIGIT_BITS` bits of the value,
+    lowest first, then one by instance index, with a bucket per instance. Each pass keeps the order
+    of the keys with the same digit, so the last pass groups the keys by instance and keeps them
+    ordered by value within each instance. For keys ``(instance, value)``::
+
+        keys                (1, 5)  (0, 3)  (1, 2)  (0, 9)  (2, 4)
+        pass by value       (1, 2)  (0, 3)  (2, 4)  (1, 5)  (0, 9)
+        pass by instance    (0, 3)  (0, 9)  (1, 2)  (1, 5)  (2, 4)
+
+    Values of up to 16 bits take one pass by value, others two. The keys and one buffer of the
+    same size alternate as source and target; returns the one that holds the sorted keys, and may
+    overwrite `keys`.
+    """
+    source = keys
+    target = np.empty_like(keys)
+    for shift in range(0, n_value_bits, _DIGIT_BITS):
+        if _counting_pass(source, target, shift, (1 << _DIGIT_BITS) - 1, 1 << _DIGIT_BITS):
+            source, target = target, source
+    if _counting_pass(source, target, 32, 0xFFFFFFFF, n_instances):
+        source, target = target, source
+    return source
+
+
 def sort_by_instance(instance_index: NDArray[np.integer], values: NDArray) -> NDArray:
     """
-    Sort `values` by ``(instance_index, values)``.
+    Sort the pixel values of a tile per instance: grouped by instance, ascending within each.
 
-    `instance_index` holds the instance index (``0 <= k < 2**32``) of each value, in any order.
-    Returns the values only, grouped by ascending instance index, so instance ``k`` starts at
-    ``offsets[k]``, the sum of the counts of the instances before it: the layout of the module
-    docstring. NaN values sort last within their instance. Exact for every dtype; dtypes of at
-    most 32 bits take the fast packed-key path, wider dtypes fall back to :func:`numpy.lexsort`.
+    Every statistic of this module is read at positions in the sorted values of an instance, so it
+    needs the values of each instance next to each other and in order. One sort of all values gives
+    that for every instance at once, without a Python loop over instances::
+
+        values              4   3   1 nan   8   5   2   9   4   7     as gathered, in pixel order
+        instance_index      2   0   1   0   2   0   1   0   2   2
+
+        returned            3   5   9 nan |   1   2 |   4   4   7   8
+        (instance)          0   0   0   0 |   1   1 |   2   2   2   2
+        (offsets)           0             |   4     |   6
+
+    NaN sorts last within its instance, after inf, so the first ``n_valid[k]`` values of instance
+    ``k`` are its valid ones.
+
+    Parameters
+    ----------
+    instance_index
+        The instance index ``k`` of each value, ``0 <= k < 2**32``, in any order.
+    values
+        One value per entry of `instance_index`, of a bool, integer or float dtype.
+
+    Returns
+    -------
+    The values, with their dtype, in the order above. Only the values are returned: instance ``k``
+    starts at ``offsets[k]``, the sum of the counts of the instances before it, which the caller
+    computes from the counts of `_group_tile`.
+
+    Notes
+    -----
+    Dtypes of at most 32 bits (bool, int8 to int32, uint8 to uint32, float16, float32) take four
+    steps. Each value becomes one ``uint64`` key, with the instance index in the high bits, so that
+    sorting the keys as plain integers sorts by instance first and by value second::
+
+        key     | instance index: bits 63..32 | encoded value: bits 31..0 |
+        e.g.    instance 2, value 5 of uint16  ->  0x00000002_00000005
+
+        1. encode   `_to_sortable_uint32`: each value as a uint32 in the same order; NaN becomes
+                    the largest uint32, so it sorts last
+        2. pack     key = instance index << 32 | encoded value
+        3. sort     `_radix_sort`
+        4. unpack   the low 32 bits of each sorted key, decoded by `_from_sortable_uint32`
+
+    The encoding loses nothing (float16 goes through float32 exactly), so the result equals a sort
+    of the values themselves. 64-bit dtypes do not fit beside the instance index and fall back to
+    :func:`numpy.lexsort`, several times slower.
     """
     if values.size == 0:
         return values.copy()
     if _packable(values.dtype):
         keys = instance_index.astype(np.uint64) << np.uint64(32)
         keys |= _to_sortable_uint32(values).astype(np.uint64)
-        keys.sort()
+        # unsigned values of up to 16 bits leave the high 16 bits of their uint32 encoding at 0
+        n_value_bits = 16 if values.dtype.kind in "bu" and values.dtype.itemsize <= 2 else 32
+        keys = _radix_sort(keys, n_value_bits, int(instance_index.max()) + 1)
         return _from_sortable_uint32((keys & _LOW_32_BITS).astype(np.uint32), values.dtype)
     return values[np.lexsort((values, instance_index))]
 
@@ -161,10 +260,59 @@ def instance_quantiles(
     return out
 
 
+@numba.njit(nogil=True, cache=True)
+def _middle_deviations(
+    sorted_values: NDArray,
+    starts: NDArray[np.intp],
+    n_valid: NDArray[np.integer],
+    median: NDArray[np.float64],
+    below: NDArray[np.intp],
+    above: NDArray[np.intp],
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """
+    The `below`-th and the `above`-th smallest absolute deviation from the median, per instance.
+
+    Instance ``k`` holds ``n_valid[k] > 0`` ascending values from ``starts[k]`` on, and a finite
+    median. The walk of the docstring of :func:`instance_mad`: ``above[k] + 1`` steps, no sort.
+    """
+    a = np.empty(n_valid.size, dtype=np.float64)
+    b = np.empty(n_valid.size, dtype=np.float64)
+    for k in range(n_valid.size):
+        start = starts[k]
+        n = n_valid[k]
+        m = median[k]
+        # binary search for the first value >= m: the run to the left starts before it, the run to
+        # the right at it
+        low = 0
+        high = n
+        while low < high:
+            probe = (low + high) // 2
+            if np.float64(sorted_values[start + probe]) < m:
+                low = probe + 1
+            else:
+                high = probe
+        left = low - 1
+        right = low
+        deviation = 0.0
+        for rank in range(above[k] + 1):
+            if left >= 0 and (
+                right >= n
+                or m - np.float64(sorted_values[start + left]) <= np.float64(sorted_values[start + right]) - m
+            ):
+                deviation = m - np.float64(sorted_values[start + left])
+                left -= 1
+            else:
+                deviation = np.float64(sorted_values[start + right]) - m
+                right += 1
+            if rank == below[k]:
+                a[k] = deviation
+        b[k] = deviation
+    return a, b
+
+
 def instance_mad(
     sorted_values: NDArray,
     offsets: NDArray[np.intp],
-    counts: NDArray[np.integer],
     n_valid: NDArray[np.integer],
     median: NDArray[np.float64],
 ) -> NDArray[np.float64]:
@@ -173,24 +321,34 @@ def instance_mad(
 
     `sorted_values` has the layout of the module docstring. `median` is the median of each
     instance, which :func:`compute_instance_stats` has already read with the other quantiles. The
-    absolute deviations from it are no longer in order, so they are sorted a second time with
-    :func:`sort_by_instance`; their median, read with :func:`instance_quantiles`, is the MAD. As
-    the values are already grouped, the instance index of each value is ``0 .. K-1`` repeated by
-    `counts`.
+    deviations need no second sort: in the sorted values of an instance, the values below the
+    median, read to the left, and the values from the median on, read to the right, give two
+    ascending runs of deviations. `_middle_deviations` walks both runs from the median outwards,
+    smallest deviation first, to the two ranks around the middle, where :func:`instance_quantiles`
+    would read the median of the deviations; the MAD interpolates between them as it does. For
+    the values of one instance::
 
-    Integer data of at most 16 bits is exact. Other dtypes sort the deviations as
-    ``float32``, which is exact up to float32 rounding (the precision of the output).
+        sorted values       1  2 | 4  7  9   median 4: the runs split at the first value >= 4
+        deviations          3  2 | 0  3  5   each run ascends from the split outwards
+        walk                0  2  3  3  5    smallest first; the middle, rank 2, is the MAD: 3
+
+    The deviations are computed in float64, as :func:`instance_quantiles` reads values: exact for
+    every dtype but 64-bit integers beyond ``2**53``. An instance without valid values, or whose
+    median is not finite (an infinite value next to it), gets NaN, as its deviations are NaN.
     """
-    instance_index = np.repeat(np.arange(counts.size), counts)
-    if sorted_values.dtype.kind in "biu" and sorted_values.dtype.itemsize <= 2:
-        # 2 * |x - median| is an integer below 2**18, so uint32 keys are exact
-        deviation = np.abs(2.0 * sorted_values - 2.0 * median[instance_index]).astype(np.uint32)
-        scale = 0.5
-    else:
-        deviation = np.abs(sorted_values.astype(np.float64) - median[instance_index]).astype(np.float32)
-        scale = 1.0
-    deviation = sort_by_instance(instance_index, deviation)
-    return instance_quantiles(deviation, offsets, n_valid, [0.5])[:, 0] * scale
+    out = np.full(n_valid.size, np.nan, dtype=np.float64)
+    has_values = (n_valid > 0) & np.isfinite(median)
+    if not has_values.any():
+        return out
+    n = n_valid[has_values]
+    position = (n - 1) * 0.5
+    below = np.floor(position).astype(np.intp)
+    above = np.minimum(below + 1, n - 1)
+    # numba has no float16; float32 holds every float16 value exactly
+    values = sorted_values.astype(np.float32) if sorted_values.dtype == np.float16 else sorted_values
+    a, b = _middle_deviations(values, offsets[has_values], n, median[has_values], below, above)
+    out[has_values] = _lerp(a, b, position - below)
+    return out
 
 
 @dataclass(frozen=True)
@@ -286,5 +444,5 @@ def compute_instance_stats(
         elif kind == "iqr":
             out[:, j] = table[:, idx[1]] - table[:, idx[0]]
         elif kind == "mad":
-            out[:, j] = instance_mad(sorted_values, offsets, counts, n_valid, table[:, idx[0]])
+            out[:, j] = instance_mad(sorted_values, offsets, n_valid, table[:, idx[0]])
     return out

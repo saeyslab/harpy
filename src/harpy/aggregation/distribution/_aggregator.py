@@ -83,15 +83,15 @@ class DistributionAggregator:
        image. A tile extends beyond its chunk exactly as far as those instances do, so
        instances that cross chunk borders are complete without choosing a `depth`.
     3. Per tile and per chunk of channels, one task gathers the pixel values of the owned
-       instances and sorts them per instance in one vectorized sort. The median, the
-       quantiles and the IQR are read from the sorted values at their positions; the MAD
-       sorts the absolute deviations from the median a second time. The mask of a tile is
-       grouped once and shared by the channel chunks.
+       instances and sorts them per instance in one sort, a radix sort in numba. The median,
+       the quantiles and the IQR are read from the sorted values at their positions; the MAD is
+       read from the same sorted values, without a second sort. The mask of a tile is grouped
+       once and shared by the channel chunks.
 
     Peak memory per task is about its tile in one channel chunk of the image (the pixels of
-    the tile times the channels of the chunk) plus 40 to 45 bytes per owned pixel, or up to
-    70 with ``"mad"``. The task that groups the mask in a tile, once for all its channel
-    chunks, needs about the mask in the tile plus 35 bytes per pixel of the tile.
+    the tile times the channels of the chunk) plus 20 to 30 bytes per owned pixel, whichever
+    statistics are requested. The task that groups the mask in a tile, once for all its
+    channel chunks, needs about the mask in the tile plus 21 bytes per pixel of the tile.
 
     Examples
     --------
@@ -177,8 +177,8 @@ class DistributionAggregator:
         stats_funcs
             Statistics to compute: ``"median"``, ``"quantiles"`` (the quantiles in `q`),
             ``"iqr"`` (interquartile range, ``q0.75 - q0.25``) and ``"mad"`` (median
-            absolute deviation from the median, unscaled). The median, quantiles and IQR
-            come from one sort per channel; ``"mad"`` sorts the deviations a second time.
+            absolute deviation from the median, unscaled). All of them come from one sort per
+            channel.
         q
             Quantiles in ``[0, 1]``, required if `stats_funcs` contains ``"quantiles"``.
         index

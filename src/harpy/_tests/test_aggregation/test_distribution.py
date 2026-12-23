@@ -16,7 +16,12 @@ from scipy import ndimage
 
 from harpy.aggregation import DistributionAggregator
 from harpy.aggregation.distribution._aggregator import _group_tile
-from harpy.aggregation.distribution._order_statistics import build_stat_spec, instance_quantiles, sort_by_instance
+from harpy.aggregation.distribution._order_statistics import (
+    build_stat_spec,
+    instance_mad,
+    instance_quantiles,
+    sort_by_instance,
+)
 
 Q = (0.1, 0.25, 0.9)
 STATS = ("median", "quantiles", "iqr", "mad")
@@ -261,3 +266,41 @@ def test_quantiles_of_infinite_values_follow_numpy():
         expected = np.array([np.quantile(instance, q) for instance in instances])
     np.testing.assert_array_equal(actual, expected)
     assert np.isnan(actual[[0, 0, 2, 2], [0, 1, 5, 6]]).all()
+
+
+# the infinite values must not make NumPy warn; see `_lerp`
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+def test_mad_of_infinite_values_follows_numpy():
+    """
+    The MAD of instances with infinite values is the median of their deviations as `np.quantile` reads it.
+
+    `instance_mad` walks the deviations from the median without sorting them; the infinite ones are
+    at the ends of the walk. The MAD is finite while the middle rank stays clear of them (instances 1
+    to 3, the third with a NaN pixel left out), NaN when it reaches one (instances 4 and 5), and NaN
+    when the median itself is NaN (instance 6). `test_reference.py` leaves out the instance with an
+    infinite value.
+    """
+    inf, nan = np.inf, np.nan
+    instances = (
+        [0.0, 1.0, 8.0, 9.0],
+        [-inf, 1.0, 8.0, 9.0],
+        [0.0, 1.0, 2.0, 3.0, 100.0, inf],
+        [0.0, 1.0, 8.0, inf, nan],
+        [-inf, 0.0, 1.0, 2.0, inf],
+        [-inf, -inf, 0.0, 1.0, 2.0, 3.0, inf, inf],
+        [1.0, 2.0, inf],
+    )
+    sorted_values = np.concatenate(instances)  # each instance is sorted, NaN last
+    counts = np.array([len(instance) for instance in instances])
+    n_valid = np.array([np.count_nonzero(~np.isnan(instance)) for instance in instances])
+    offsets = np.r_[0, np.cumsum(counts)[:-1]]
+    median = instance_quantiles(sorted_values, offsets, n_valid, [0.5])[:, 0]
+    actual = instance_mad(sorted_values, offsets, n_valid, median)
+    expected = []
+    with np.errstate(invalid="ignore"):  # np.quantile warns for inf - inf
+        for instance in instances:
+            valid = np.asarray(instance)[~np.isnan(instance)]
+            expected.append(np.quantile(np.abs(valid - np.quantile(valid, 0.5)), 0.5))
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(actual[:4], [4.0, 4.0, 2.0, 4.0])
+    assert np.isnan(actual[4:]).all()
