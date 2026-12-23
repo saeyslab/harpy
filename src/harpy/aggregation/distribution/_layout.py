@@ -1,9 +1,11 @@
-"""Owner-tile layout for tiled per-instance computations.
+"""Owner chunks and tiles for per-instance computations.
 
-One pass over the labels finds the area and bounding box of every instance. Each instance
-is then owned by exactly one tile (a chunk of the labels array): the tile that contains the
-midpoint of its bounding box. A tile reads the smallest box that holds the bounding boxes of
-the instances it owns, its read region, so every owned instance is complete in it.
+One pass over the labels finds the area and bounding box of every instance. Each instance is then
+owned by exactly one chunk of the labels array: the chunk that contains the midpoint of its bounding
+box. The tile of a chunk is the smallest box that holds the bounding boxes of the instances the chunk
+owns: the pixels its tasks cut out of the labels and out of the image. Every owned instance is
+complete in it, so a tile can be smaller than its chunk, reach into neighbouring chunks, and overlap
+other tiles.
 """
 
 from __future__ import annotations
@@ -32,11 +34,11 @@ class InstanceBoxes:
 
 @dataclass(frozen=True)
 class TilePlan:
-    """The instances one tile owns and the region it reads."""
+    """The tile of one chunk: the instances the chunk owns, and the pixels its tasks cut out."""
 
-    tile: tuple[int, ...]
+    chunk: tuple[int, ...]  # the owner chunk, whose index also names the tile
     rows: NDArray[np.intp]  # rows into InstanceBoxes, sorted by instance id
-    region: tuple[slice, ...]  # global region read by this tile
+    region: tuple[slice, ...]  # the tile, as slices of the whole mask
     truncated: NDArray[np.bool_]  # owned instances not complete inside `region`
 
 
@@ -98,8 +100,8 @@ def compute_instance_boxes(mask: da.Array) -> InstanceBoxes:
     )
 
 
-def assign_owner_tiles(boxes: InstanceBoxes, chunks: tuple[tuple[int, ...], ...]) -> NDArray[np.intp]:
-    """Owner tile per instance: the chunk that contains the midpoint of its bounding box. Shape ``(i, ndim)``."""
+def assign_owner_chunks(boxes: InstanceBoxes, chunks: tuple[tuple[int, ...], ...]) -> NDArray[np.intp]:
+    """Owner chunk per instance: the chunk that contains the midpoint of its bounding box. Shape ``(i, ndim)``."""
     midpoint = (boxes.bbox_min + boxes.bbox_max) / 2.0
     owner = np.empty(boxes.bbox_min.shape, dtype=np.intp)
     for axis, axis_starts in enumerate(_chunk_starts(chunks)):
@@ -111,14 +113,14 @@ def assign_owner_tiles(boxes: InstanceBoxes, chunks: tuple[tuple[int, ...], ...]
 def required_depth(
     boxes: InstanceBoxes, owner: NDArray[np.intp], chunks: tuple[tuple[int, ...], ...], rows: NDArray[np.intp]
 ) -> tuple[int, ...]:
-    """Smallest halo per axis around the owner tile that contains every instance in `rows` completely."""
+    """Smallest halo per axis around the owner chunk that contains every instance in `rows` completely."""
     depth = []
     for axis, axis_chunks in enumerate(chunks):
         starts = _chunk_starts(chunks)[axis]
         ends = starts + np.asarray(axis_chunks)
-        tile = owner[rows, axis]
-        below = starts[tile] - boxes.bbox_min[rows, axis]
-        above = boxes.bbox_max[rows, axis] + 1 - ends[tile]
+        chunk = owner[rows, axis]
+        below = starts[chunk] - boxes.bbox_min[rows, axis]
+        above = boxes.bbox_max[rows, axis] + 1 - ends[chunk]
         depth.append(int(max(0, below.max(initial=0), above.max(initial=0))))
     return tuple(depth)
 
@@ -131,37 +133,37 @@ def plan_tiles(
     depth: tuple[int, ...] | None,
 ) -> list[TilePlan]:
     """
-    Group the instances in `rows` by owner tile, and compute the region each tile reads.
+    Group the instances in `rows` by owner chunk, and compute the tile of each chunk.
 
-    The region is the union of the owned bounding boxes. If `depth` is given, the region is
-    clipped to the owner tile grown by `depth` on every side; instances that do not fit are
-    marked as truncated.
+    The tile is the smallest box that holds the bounding boxes of the owned instances. If `depth`
+    is given, the tile is clipped to the owner chunk grown by `depth` on every side; instances that
+    do not fit are marked as truncated.
     """
     if rows.size == 0:
         return []
     numblocks = tuple(len(c) for c in chunks)
     starts = _chunk_starts(chunks)
-    flat_tile = np.ravel_multi_index(tuple(owner[rows].T), numblocks)
-    order = np.lexsort((boxes.ids[rows], flat_tile))
+    flat_chunk = np.ravel_multi_index(tuple(owner[rows].T), numblocks)
+    order = np.lexsort((boxes.ids[rows], flat_chunk))
     rows = rows[order]
-    flat_tile = flat_tile[order]
-    first = np.flatnonzero(np.r_[True, flat_tile[1:] != flat_tile[:-1]])
+    flat_chunk = flat_chunk[order]
+    first = np.flatnonzero(np.r_[True, flat_chunk[1:] != flat_chunk[:-1]])
     last = np.r_[first[1:], rows.size]
 
     plans = []
     for begin, end in zip(first, last, strict=True):
         owned = rows[begin:end]
-        tile = tuple(int(i) for i in np.unravel_index(flat_tile[begin], numblocks))
+        chunk = tuple(int(i) for i in np.unravel_index(flat_chunk[begin], numblocks))
         low = boxes.bbox_min[owned].min(axis=0)
         high = boxes.bbox_max[owned].max(axis=0) + 1
         if depth is not None:
-            tile_low = np.array([starts[a][i] for a, i in enumerate(tile)]) - np.asarray(depth)
-            tile_high = np.array([starts[a][i] + chunks[a][i] for a, i in enumerate(tile)]) + np.asarray(depth)
-            low = np.maximum(low, tile_low)
-            high = np.minimum(high, tile_high)
+            chunk_low = np.array([starts[a][i] for a, i in enumerate(chunk)]) - np.asarray(depth)
+            chunk_high = np.array([starts[a][i] + chunks[a][i] for a, i in enumerate(chunk)]) + np.asarray(depth)
+            low = np.maximum(low, chunk_low)
+            high = np.minimum(high, chunk_high)
         truncated = np.any(boxes.bbox_min[owned] < low, axis=1) | np.any(boxes.bbox_max[owned] + 1 > high, axis=1)
         region = tuple(slice(int(lo), int(hi)) for lo, hi in zip(low, high, strict=True))
-        plans.append(TilePlan(tile=tile, rows=owned, region=region, truncated=truncated))
+        plans.append(TilePlan(chunk=chunk, rows=owned, region=region, truncated=truncated))
     return plans
 
 

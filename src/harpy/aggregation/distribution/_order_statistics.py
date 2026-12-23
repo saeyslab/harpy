@@ -23,8 +23,8 @@ This module never sees the mask: `_group_tile` in `_aggregator.py` has already t
 instance index of each owned pixel, and `_tile_statistics` has gathered the values of those pixels.
 
 Terms shared by the functions here. The instance id of an instance is its label in the mask. Its
-instance index ``k = 0 .. K-1`` is its position among the instances the tile owns, in ascending
-order of their ids, and its row in the output. `instance_index` holds the instance index of each
+instance index ``k = 0 .. K-1`` is its position among the instances of the tile, those its chunk
+owns, in ascending order of their ids, and its row in the output. `instance_index` holds the instance index of each
 pixel. After step 2, the values of instance ``k`` are contiguous and ascending::
 
     sorted_values    3  5  9  nan | 1  2 | 4  4  7  8

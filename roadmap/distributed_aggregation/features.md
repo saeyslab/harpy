@@ -110,11 +110,25 @@ Code layout:
 - [x] No backward compatibility: `hp.utils.MomentAggregator`, released in v0.6.0, is removed without
       an alias or deprecation period. It is a recent feature, and an alias adds overhead.
       `hp.utils.DistributionAggregator` was never released.
+- [x] Terms of `DistributionAggregator`: a chunk is a block of the mask, and owns the instances whose
+      bounding box has its midpoint in it (their owner chunk). The tile of a chunk is the box of
+      pixels its tasks cut out of the mask and out of the image: the smallest box that holds the
+      bounding boxes of the instances the chunk owns. "Tile" used to name the chunk as well, and the
+      box was the "read region", so one word named two things. `instance_table` names the owner
+      chunk `chunk_y` and `chunk_x`, formerly `tile_y` and `tile_x`, without an alias, as
+      `DistributionAggregator` was never released.
+- [x] Grouping the pixels of a mask by instance. `DistributionAggregator` (`_group_tile`) always
+      searches the sorted owned ids with `np.searchsorted`: a lookup table over the id range was at
+      most 1.6 times as fast, and its size grows with that range. `MomentAggregator`
+      (`_group_labels`) keeps its lookup table, 3 to 4 times as fast as a hash table with the numba
+      engine, unless the mask is uint64 or the table would take more than 32 bytes per pixel of the
+      block and more than 8 MiB; then it uses `pd.factorize`, about 11 times as fast as the
+      `np.unique` it replaces.
 
 Docs:
 
 - [x] How `DistributionAggregator` works is shown on a docs page, `docs/development/aggregation.md`,
-      with two figures, one of the chunks, owner tiles and read regions and one of one task, and a
+      with two figures, one of the chunks, owner chunks and tiles and one of one task, and a
       mermaid flowchart of the tasks and how their results are collected. Not in the docstring: an
       image shows only as a path in the IDE and in `help()`, and image paths from the pages
       autosummary generates are awkward. The class docstring links to the page.
@@ -125,8 +139,12 @@ Docs:
       redirect extension is installed.
 - [x] The figure is committed as an SVG, without the script that draws it: the script imports
       private functions and nothing would run it, so it would break unnoticed. A comment in the page
-      source names the commit the figure was drawn from; when ownership or read regions change, the
-      figure is redrawn by hand.
+      source names the commit the figure was drawn from; when the ownership of instances or the
+      tiles change, the figure is redrawn by hand.
+- [x] The page defines its three terms, chunk, owner chunk and tile, before it uses them, and ends
+      with a walkthrough: a mask of 4 × 8 pixels in two chunks through every step, with the function,
+      how often it runs, what it reads and the values it returns. Its numbers come from running the
+      functions; a comment in the page source says so, and when.
 - [x] Figures are drawn at the width of the page column, 7.9 inches or about 760 px, with text of at
       least 9 pt, which shows at 12 px. A figure drawn wider is shrunk to the column, and its text
       with it: the first draft, 13 inches wide, showed its text at 5 to 7 px.
@@ -642,20 +660,21 @@ Files: [`docs/development/aggregation.md`](../../docs/development/aggregation.md
 [`harpy/aggregation/distribution/_aggregator.py`](../../src/harpy/aggregation/distribution/_aggregator.py).
 
 The figure and the flowchart were drafted and reviewed on 2026-12-22, and the figure was redrawn the
-same day at the width of the page as two figures:
+same day at the width of the page as two figures. The first was redrawn on 2026-12-23 with the
+terms owner chunk and tile:
 
 - The figures: a synthetic mask of 96 × 144 pixels in chunks of 48 × 48, with synthetic pixel
-  values; the owners, read regions, grouping, sorts and quantiles come from
-  `compute_instance_boxes`, `assign_owner_tiles`, `plan_tiles`, `_group_tile`,
+  values; the owner chunks, tiles, grouping, sorts and quantiles come from
+  `compute_instance_boxes`, `assign_owner_chunks`, `plan_tiles`, `_group_tile`,
   `sort_by_instance` and `instance_quantiles`. The first figure, under "From chunks to tasks",
   has three panels in a row: (a) chunks and instances, those that cross a chunk border in dark
-  gray; (b) owner tiles, with the midpoint of each bounding box, colored for tiles (0, 1) and
-  (1, 1); (c) the read regions of those two tiles, with the bounding boxes of their instances and a
-  long instance that stretches one region into both neighbouring chunks. The second, before the
-  paragraph on one task, is (d): one task of tile (0, 1), with the sorted values per instance with
-  q0.25, median and q0.75, and the second sort of the MAD. Each panel has a title and a short key of
-  its marks; the page text explains them.
-- The flowchart: the eager steps (quantiles to read, bounding boxes, owner tiles, read regions),
+  gray; (b) owner chunks, with the midpoint of each bounding box, colored for chunks (0, 1) and
+  (1, 1); (c) the tiles of those two chunks, with the bounding boxes of their instances and a long
+  instance that stretches one tile into both neighbouring chunks. The second, before the paragraph
+  on one task, is (d): one task of tile (0, 1), with the sorted values per instance with q0.25,
+  median and q0.75, and the second sort of the MAD. Each panel has a title and a short key of its
+  marks; the page text explains them.
+- The flowchart: the eager steps (quantiles to read, bounding boxes, owner chunks, tiles),
   the Dask graph (grouping per tile, statistics per tile and channel chunk, blocks stacked along
   the instances, channel chunks joined), then `aggregate_stats` (compute, sort by instance id,
   `nan_policy`, one DataFrame per statistic) and `aggregate_stats_lazy` (ids in tile order, the lazy
@@ -688,6 +707,13 @@ Tasks:
       read, which led to the redraw and to `mermaid_height`.
 - [x] The title of the flowchart's subgraph, "Dask graph, run when the array is computed", wrapped
       and its second line ran into the first box. Now "Dask graph (lazy)", on one line.
+- [x] A list of the three terms before the code paragraph, and a last section, "The steps in the code,
+      on one small mask": a table of the six steps (function, how often it runs, what it reads, the
+      panel), then a mask of 4 × 8 pixels in two chunks through steps 1 to 6, with the search of
+      `_group_tile` row by row and the medians 11.5, 23 and 97 that `aggregate_stats` returns. Its
+      code blocks fit the page column (78 characters).
+- [x] The terms renamed on the page, in its mermaid labels and in the first figure: (b) "Owner
+      chunks", (c) "Tiles".
 
 ## 3. `hp.tb.add_feature_matrix`
 
@@ -952,3 +978,23 @@ In this order, running the focused tests of each step:
   both aggregators is `instance_index`. The module docstring of `_order_statistics.py` defines the
   instance id (the label in the mask) and the instance index (its position among the instances of
   the tile or block).
+- 2026-12-22: in `_group_tile`, `pixels`, `position` and `candidates` renamed to `pixel_positions`,
+  `candidate_index` and `candidate_positions`. Its docstring shows where the mask enters the
+  statistics, with an example; comments in `_build_graph` and `_tile_statistics` say why the flat
+  positions also index the image. `test_group_tile_finds_the_owned_pixels` added.
+- 2026-12-23: grouping by instance simplified (see the decision under Code layout). `_group_tile`
+  always uses `np.searchsorted`; its lookup-table branch, at 0.8 to 1.6 times the speed of the
+  search on regions of 1024 × 1024 pixels with 50 to 20,000 owned ids, is removed. `_group_labels`
+  falls back to `pd.factorize` instead of `np.unique`, which also handles uint64 ids of 2**63 and
+  more; `_use_lookup_table` decides, at 32 bytes per pixel or 8 MiB (formerly 2 entries per pixel or
+  2**16 entries, 1 MiB). Both are explained in comments and docstrings with a worked example. Tests
+  added: `test_group_labels_without_lookup_table_matches_unique`, `test_use_lookup_table_limits`,
+  `test_use_lookup_table_never_for_uint64`; `test_group_tile_finds_the_owned_pixels` covers uint64
+  ids above 2**63. `test_moments.py`, `test_distribution.py` and `test_reference.py` (161) pass.
+- 2026-12-23: the docs page ends with a walkthrough of one small mask through every step.
+- 2026-12-23: terms of `DistributionAggregator` renamed (see the decision under Code layout): "owner
+  tile" is now "owner chunk", and "read region" is now "tile". `assign_owner_tiles` is now
+  `assign_owner_chunks`, `TilePlan.tile` is `TilePlan.chunk`, and the `instance_table` columns
+  `tile_y` and `tile_x` are `chunk_y` and `chunk_x`; docstrings, comments, the log message, the docs
+  page, with a list of the three terms, and the first figure follow. `test_distribution.py` and
+  `test_reference.py` (116) pass; the docs build with the same 39 warnings, none from the page.

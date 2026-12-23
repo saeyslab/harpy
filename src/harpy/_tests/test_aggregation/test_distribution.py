@@ -137,7 +137,7 @@ def test_depth_cap_truncates_only_large_instances():
     capped = DistributionAggregator(mask_dask_array=mask_da, image_dask_array=image_da, depth=10)
     table = capped.instance_table
     truncated = set(table.loc[table["truncated"], "cell_ID"])
-    assert 1000 in truncated  # the bar spans far more than a tile plus 10 px
+    assert 1000 in truncated  # the bar spans far more than its owner chunk plus 10 px
     assert truncated <= {1000, 2000}
 
     exact = DistributionAggregator(mask_dask_array=mask_da, image_dask_array=image_da)
@@ -206,7 +206,7 @@ def test_group_tile_finds_the_owned_pixels(dtype, largest_id):
     """`_group_tile` returns the positions, instance index and count of the owned pixels."""
     rng = np.random.default_rng(0)
     mask = rng.choice(np.array([0, 3, 7, 9, largest_id], dtype=dtype), size=(20, 30))
-    owned_ids = np.array([3, 9, largest_id], dtype=dtype)  # 0 is background, 7 belongs to another tile
+    owned_ids = np.array([3, 9, largest_id], dtype=dtype)  # 0 is background, 7 is owned by another chunk
     region = (slice(0, 20), slice(0, 30))
     pixel_positions, instance_index, counts = _group_tile([(region, region)], mask.shape, mask.dtype, owned_ids, mask)
     flat = mask.reshape(-1)

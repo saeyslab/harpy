@@ -14,7 +14,7 @@ from harpy.aggregation.distribution._layout import (
     InstanceBoxes,
     TilePlan,
     assemble_region,
-    assign_owner_tiles,
+    assign_owner_chunks,
     compute_instance_boxes,
     plan_tiles,
     region_pieces,
@@ -51,16 +51,17 @@ class DistributionAggregator:
     ----------
     mask_dask_array
         Integer labels of shape ``('z', 'y', 'x')`` or ``('y', 'x')``. ``0`` is background.
-        Its chunks define the tiles.
+        Its chunks own the instances, and each chunk that owns instances gets a tile (see
+        Notes).
     image_dask_array
         Image of shape ``('c', *mask_dask_array.shape)``. Its chunks may differ from the
         chunks of the mask. Chunking along ``c`` bounds the number of channels loaded per task.
     depth
-        Largest halo, in pixels, that a tile may read around itself, per spatial axis (an
-        ``int`` applies to every axis). If `None` (default), each tile reads exactly the
-        region its instances need, and all results are exact. Set `depth` to bound memory
-        for labels that contain a few huge instances; instances that do not fit in their
-        tile plus `depth` use only the pixels inside it (see :attr:`instance_table`).
+        Largest distance, in pixels, that a tile may reach beyond its chunk, per spatial axis
+        (an ``int`` applies to every axis). If `None` (default), each tile holds the instances
+        of its chunk completely, and all results are exact. Set `depth` to bound memory for
+        labels that contain a few huge instances; instances that do not fit in their owner
+        chunk plus `depth` use only the pixels inside it (see :attr:`instance_table`).
     instance_key
         Name of the instance id column in the returned DataFrames.
 
@@ -75,22 +76,21 @@ class DistributionAggregator:
     how the results are collected:
 
     1. One pass over the mask computes each instance's area and bounding box.
-    2. Each instance is owned by one tile: the chunk of the mask containing the midpoint
-       of its bounding box. A tile reads the smallest box that holds the bounding boxes of
-       the instances it owns, its read region, from the mask and from the image. The read
-       region extends beyond the chunk exactly as far as those instances do, so instances
-       that cross chunk borders are complete without choosing a `depth`.
+    2. Each instance is owned by one chunk of the mask: the chunk containing the midpoint of
+       its bounding box. The tile of a chunk is the smallest box that holds the bounding
+       boxes of the instances the chunk owns; its tasks cut it out of the mask and out of the
+       image. A tile extends beyond its chunk exactly as far as those instances do, so
+       instances that cross chunk borders are complete without choosing a `depth`.
     3. Per tile and per chunk of channels, one task gathers the pixel values of the owned
        instances and sorts them per instance in one vectorized sort. The median, the
        quantiles and the IQR are read from the sorted values at their positions; the MAD
-       sorts the absolute deviations from the median a second time. The read region of the
-       mask is grouped once per tile and shared by the channel chunks.
+       sorts the absolute deviations from the median a second time. The mask of a tile is
+       grouped once and shared by the channel chunks.
 
-    Peak memory per task is about the read region of its tile in one channel chunk of the
-    image (its pixels times the channels of the chunk) plus 40 to 45 bytes per owned
-    pixel, or up to 70 with ``"mad"``. The task that groups the mask of a tile, once for
-    all its channel chunks, needs about the read region of the mask plus 35 bytes per
-    pixel of that region.
+    Peak memory per task is about its tile in one channel chunk of the image (the pixels of
+    the tile times the channels of the chunk) plus 40 to 45 bytes per owned pixel, or up to
+    70 with ``"mad"``. The task that groups the mask of a tile, once for all its channel
+    chunks, needs about the tile of the mask plus 35 bytes per pixel of the tile.
 
     Examples
     --------
@@ -139,13 +139,14 @@ class DistributionAggregator:
     @property
     def instance_table(self) -> pd.DataFrame:
         """
-        One row per instance: area, bounding box, owner tile, and whether `depth` truncates it.
+        One row per instance: area, bounding box, owner chunk, and whether `depth` truncates it.
 
-        Instances with ``truncated == True`` extend beyond their owner tile plus `depth`; their
-        statistics use only the pixels inside that region.
+        The owner chunk is given by its index along every spatial axis, in columns such as
+        ``chunk_y`` and ``chunk_x``. Instances with ``truncated == True`` extend beyond their
+        owner chunk plus `depth`; their statistics use only the pixels inside that region.
         """
         boxes = self._instance_boxes()
-        owner = assign_owner_tiles(boxes, self._mask.chunks)
+        owner = assign_owner_chunks(boxes, self._mask.chunks)
         rows = np.arange(boxes.ids.size)
         truncated = np.zeros(boxes.ids.size, dtype=bool)
         for plan in plan_tiles(boxes, owner, rows, self._mask.chunks, self._depth):
@@ -156,7 +157,7 @@ class DistributionAggregator:
             table[f"{name}_min"] = boxes.bbox_min[:, a]
             table[f"{name}_max"] = boxes.bbox_max[:, a]
         for a, name in enumerate(axes):
-            table[f"tile_{name}"] = owner[:, a]
+            table[f"chunk_{name}"] = owner[:, a]
         table["truncated"] = truncated
         return pd.DataFrame(table)
 
@@ -267,7 +268,7 @@ class DistributionAggregator:
         spec = build_stat_spec(stats_funcs, q)
         n_out = len(spec.names) + (nan_policy is None)
         boxes = self._instance_boxes()
-        owner = assign_owner_tiles(boxes, self._mask.chunks)
+        owner = assign_owner_chunks(boxes, self._mask.chunks)
         rows = self._rows_for_index(boxes, index)
         plans = plan_tiles(boxes, owner, rows, self._mask.chunks, self._depth)
         self._log_plans(plans, boxes, owner, rows)
@@ -298,8 +299,8 @@ class DistributionAggregator:
                 owned_ids,
                 *[mask_blocks[block] for block, _, _ in mask_pieces],
             )
-            # the same region as the mask, so that the flat pixel positions of `group` index the image region;
-            # the image may be chunked differently from the mask
+            # the same tile as for the mask, so that the flat pixel positions of `group` index the tile of the
+            # image; the image may be chunked differently from the mask
             image_pieces = region_pieces(self._image.chunks[1:], plan.region)
             for c, channel_chunk in enumerate(channel_chunks):
                 stats = dask.delayed(_tile_statistics)(
@@ -347,18 +348,18 @@ class DistributionAggregator:
     ) -> None:
         if not plans:
             return
-        tile_pixels = np.prod([max(c) for c in self._mask.chunks])
+        chunk_pixels = np.prod([max(c) for c in self._mask.chunks])
         largest = max(plans, key=lambda p: np.prod([w.stop - w.start for w in p.region]))
         largest_shape = tuple(w.stop - w.start for w in largest.region)
         log.info(
-            f"{len(plans)} tiles own {rows.size} instances. Largest read region: {largest_shape} "
-            f"({np.prod(largest_shape) / tile_pixels:.2f}x a full tile), owned by tile {largest.tile}."
+            f"{len(plans)} chunks own {rows.size} instances. Largest tile: {largest_shape} pixels "
+            f"({np.prod(largest_shape) / chunk_pixels:.2f}x a full chunk), the tile of chunk {largest.chunk}."
         )
         n_truncated = int(sum(p.truncated.sum() for p in plans))
         if n_truncated:
             truncated_ids = np.concatenate([boxes.ids[p.rows[p.truncated]] for p in plans])
             log.warning(
-                f"{n_truncated} of {rows.size} instances extend beyond their owner tile plus depth={self._depth}, "
+                f"{n_truncated} of {rows.size} instances extend beyond their owner chunk plus depth={self._depth}, "
                 f"e.g. ids {truncated_ids[:10].tolist()}. Their statistics use only the pixels inside that region. "
                 f"For exact results, set 'depth' to at least "
                 f"{required_depth(boxes, owner, self._mask.chunks, rows)} or to None; "
@@ -386,20 +387,20 @@ def _group_tile(
     *mask_blocks: NDArray,
 ) -> tuple[NDArray[np.intp], NDArray[np.intp], NDArray[np.intp]]:
     """
-    Flat positions of the owned pixels in the read region, their instance index, and the count per instance.
+    Flat positions of the owned pixels in the tile, their instance index, and the count per instance.
 
-    The only place where the statistics read the mask. The read region of the mask is flattened with
+    The only place where the statistics read the mask. The tile of the mask is flattened with
     ``reshape(-1)``, row by row (C order: x changes first, then y, then z); `pixel_positions` are the
     positions in `flat` of the pixels whose label is in `owned_ids`, and `instance_index` the
     position of that label in `owned_ids`, as the module docstring of `_order_statistics.py` defines
-    it. Background and instances owned by other tiles drop out. For ``owned_ids = [4, 7]``::
+    it. Background and instances owned by other chunks drop out. For ``owned_ids = [4, 7]``::
 
-        mask region    flat                  pixel_positions   instance_index   counts
-        4  4  0        [4, 4, 0, 7, 9, 7]    [0, 1, 3, 5]      [0, 0, 1, 1]     [2, 2]
+        tile of the mask    flat                  pixel_positions   instance_index   counts
+        4  4  0             [4, 4, 0, 7, 9, 7]    [0, 1, 3, 5]      [0, 0, 1, 1]     [2, 2]
         7  9  7
 
-    `_tile_statistics` flattens the image region in the same order, so `pixel_positions` index it
-    too.
+    `_tile_statistics` flattens the tile of the image in the same order, so `pixel_positions` index
+    it too.
     """
     flat = assemble_region(shape, dtype, mask_blocks, placements).reshape(-1)
     n_owned = owned_ids.size
@@ -452,8 +453,8 @@ def _tile_statistics(
         offsets = np.zeros(counts.size, dtype=np.intp)
         np.cumsum(counts[:-1], out=offsets[1:])
         for c in range(n_channels):
-            # `pixel_positions` are flat positions in the read region of the mask (see `_group_tile`). The
-            # image region covers the same pixels and is flattened in the same C order, so this gathers the
+            # `pixel_positions` are flat positions in the tile of the mask (see `_group_tile`). The tile of
+            # the image covers the same pixels and is flattened in the same C order, so this gathers the
             # values of the owned pixels: value i belongs to instance `instance_index[i]`.
             values = image[c][pixel_positions]
             n_valid = counts
