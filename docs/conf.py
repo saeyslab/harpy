@@ -75,6 +75,7 @@ napoleon_use_param = True
 napoleon_use_ivar = True
 myst_heading_anchors = 3  # create anchors for h1-h3
 myst_enable_extensions = [
+    "alert",  # GitHub's "> [!NOTE]" notes, so a page renders the same in Sphinx and on GitHub
     "amsmath",
     "colon_fence",
     "deflist",

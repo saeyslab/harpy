@@ -166,9 +166,9 @@ beyond it. It does not know in advance which labels the chunk holds. It first fl
 row by row into `flat`, the labels of its 16 pixels, so that pixel `i` is `flat[i]`. It returns
 three arrays: `labels`, the labels present, and `counts`, their pixel counts, with one entry per
 label present, 3 here; and `instance_index`, with one entry per pixel, 16 here: the position of the
-pixel's label in `labels`. The labels of chunk (0, 0) run from 0 to 7, so it uses a lookup table with one entry per
-id in that range, 8 here: the pixel count of the id, and `lookup`, the position of the id in
-`labels`. A first loop over the pixels fills the counts. A loop over the ids numbers those with a
+pixel's label in `labels`. The labels of chunk (0, 0) run from 0 to 7, so it uses a lookup table
+(`_lookup_group_kernel`) with one entry per id in that range, 8 here: the pixel count of the id, and
+`lookup`, the position of the id in `labels`. A first loop over the pixels fills the counts. A loop over the ids numbers those with a
 count above 0, the labels present, in `lookup`; it is created with `np.empty`, so its other entries
 hold whatever was in memory. A second loop over the pixels reads the instance index of every pixel
 from `lookup`:
@@ -186,11 +186,15 @@ the mask in chunk (0, 0):
   over the 16 pixels: count the pixels of every id from 0 to 7
 
   id               0  1  2  3  4  5  6  7
-  counts           8  0  0  0  4  0  0  4
+  count per id     8  0  0  0  4  0  0  4
 
   over the 8 ids: number those with a count above 0, the labels present
 
   lookup           0  ?  ?  ?  1  ?  ?  2      ? = never written
+
+  count per id and lookup: the lookup table, 16 bytes per id, 8 ids here
+
+  returned, one entry per label present:
 
   labels = [0, 4, 7]       counts = [8, 4, 4]
 
@@ -199,6 +203,35 @@ the mask in chunk (0, 0):
   flat             4  4  0  0   4  4  7  7   0  0  7  7   0  0  0  0
   instance_index   1  1  0  0   1  1  2  2   0  0  2  2   0  0  0  0
 ```
+
+> [!NOTE]
+> <details>
+> <summary><b>When a chunk holds a large label: <code>pd.factorize</code> instead of the table</b></summary>
+>
+> The table has an entry for every id from the smallest to the largest label of the chunk, so it
+> grows with the largest label, not with the number of labels. If chunk (0, 0) held label
+> 5,000,000 instead of 7, the table would have 5,000,001 entries of 16 bytes, 76 MiB, to group 16
+> pixels.
+>
+> `_use_lookup_table` decides before the table is made. It allows the table when it takes at most
+> 32 bytes per pixel of the chunk, or at most 8 MiB, and the mask is not uint64. Otherwise
+> `_group_labels` calls `pd.factorize(flat, sort=True)`, a hash table of the labels present, whose
+> memory does not depend on their values: about 16 to 20 bytes per pixel. It returns the same
+> three arrays, with the labels in the same order, so the steps after step 1 do not see which
+> method ran:
+>
+> ```text
+>   labels = [0, 4, 5000000]       counts = [8, 4, 4]
+>
+>   instance_index   1  1  0  0   1  1  2  2   0  0  2  2   0  0  0  0
+> ```
+>
+> With the numba engine, the table is about 3 times as fast for a small label range, and 1.5
+> times near the limit; with it, the grouping needs at most 40 bytes per pixel, about twice as
+> much as with `pd.factorize`. The docstring of `_use_lookup_table` gives the reasoning and more
+> examples.
+>
+> </details>
 
 **Step 1 for chunk (0, 1).** The same, in the other task:
 
@@ -251,7 +284,8 @@ partial result of chunk (0, 0)      partial result of chunk (0, 1)
   7          4    24.25     56.75     9          5    97        10
 ```
 
-The image holds no NaN, so the counts of values that are not NaN equal the pixel counts, and the
+The first two columns of each partial result are `labels` and `counts` from step 1; step 3 uses them
+to line up and weight the rows of the two chunks. The image holds no NaN, so the counts of values that are not NaN equal the pixel counts, and the
 partial results do not store them.
 
 **Step 3: `_merge_numba`, once.** `_tree_reduce` merges `split_every` partial results per task, 8
@@ -283,9 +317,10 @@ in chunk (0, 0), 22.5 in chunk (0, 1), and 23 over its six values. The merged pa
   9          5    97        10
 ```
 
-**Step 4: the end of `aggregate_stats`.** With `index=[4, 7, 9, 12]`, it looks up every label of
-`index` in the merged labels, with the same binary search and equality check as `_group_tile`, but
-once per label of `index` rather than once per pixel. Label 12 is not in the mask:
+**Step 4: the end of `aggregate_stats`.** With `index=[4, 7, 9, 12]`, for each label of `index`, it
+finds the row of that label in the merged result: `np.searchsorted` gives the row where the label
+would be, and a check that the row holds that label finds the labels that are not in the mask.
+Label 12 is not:
 
 ```text
   merged labels = [0, 4, 7, 9]

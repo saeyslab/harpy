@@ -527,17 +527,17 @@ def _lookup_group_kernel(flat, low, span):  # pragma: no cover (compiled)
             lookup[j] = k
             k += 1
     labels = np.empty(k, dtype=flat.dtype)
-    present = np.empty(k, dtype=np.int64)
+    label_counts = np.empty(k, dtype=np.int64)
     k = 0
     for j in range(span):
         if counts[j] > 0:
             labels[k] = j + low
-            present[k] = counts[j]
+            label_counts[k] = counts[j]
             k += 1
     instance_index = np.empty(flat.size, dtype=np.intp)
     for i in range(flat.size):
         instance_index[i] = lookup[flat[i] - low]
-    return labels, present, instance_index
+    return labels, label_counts, instance_index
 
 
 def _chunk_partial(
