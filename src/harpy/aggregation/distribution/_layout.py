@@ -6,6 +6,50 @@ box. The tile of a chunk is the smallest box that holds the bounding boxes of th
 owns: the pixels its tasks cut out of the labels and out of the image. Every owned instance is
 complete in it, so a tile can be smaller than its chunk, reach into neighbouring chunks, and overlap
 other tiles.
+
+Every chunk that owns instances has exactly one tile, and every tile belongs to exactly one chunk,
+whose index names it; a chunk that owns none has no tile. A tile always overlaps its own chunk, as it
+holds the midpoints of the bounding boxes of its instances, and can overlap others: those are the
+chunks of its pieces.
+
+A block is the NumPy array of one chunk, as Dask hands it to a task. A piece is the part of one
+chunk that lies inside a tile. `tile_pieces` gives each piece as (chunk index, slice within the
+chunk, slice within the tile); `assemble_tile` cuts each block with the first slice and copies the
+result into the tile at the second. For a mask of 8 × 8 pixels in chunks of 4 × 4, let chunk (0, 0)
+own one instance, whose bounding box covers rows 2:6 and columns 1:7: the midpoint of the box,
+(3.5, 3.5), lies in chunk (0, 0). The tile of chunk (0, 0) is then rows 2:6 and columns 1:7, and
+reaches into the three other chunks; its four pieces are A to D:
+
+    columns    0 1 2 3   4 5 6 7
+              +-------+-------+
+    row 0     |. . . .|. . . .|
+        1     |. . . .|. . . .|
+        2     |. A A A|B B B .|        chunk (0, 0) | chunk (0, 1)
+        3     |. A A A|B B B .|
+              +-------+-------+
+        4     |. C C C|D D D .|        chunk (1, 0) | chunk (1, 1)
+        5     |. C C C|D D D .|
+        6     |. . . .|. . . .|
+        7     |. . . .|. . . .|
+              +-------+-------+
+
+    piece   chunk    slice within the chunk    slice within the tile
+    A       (0, 0)   rows 2:4, columns 1:4     rows 0:2, columns 0:3
+    B       (0, 1)   rows 2:4, columns 0:3     rows 0:2, columns 3:6
+    C       (1, 0)   rows 0:2, columns 1:4     rows 2:4, columns 0:3
+    D       (1, 1)   rows 0:2, columns 0:3     rows 2:4, columns 3:6
+
+    the tile, 4 × 6:
+
+    A A A B B B
+    A A A B B B
+    C C C D D D
+    C C C D D D
+
+`tile_pieces` finds the pieces per axis and combines them: the rows 2:6 cross row chunks 0 and 1,
+the columns 1:7 cross column chunks 0 and 1, so four pieces. A tile inside one chunk has one
+piece, and `assemble_tile` returns a view of its block. The image is cut to the same tile with its
+own pieces, as it may be chunked differently; its channel axis is copied whole.
 """
 
 from __future__ import annotations
@@ -20,6 +64,9 @@ import numpy as np
 from numpy.typing import NDArray
 
 _LOW_32_BITS = np.uint64(0xFFFFFFFF)
+
+# a piece of a tile: (chunk index, slice within the chunk, slice within the tile), per spatial axis
+Piece = tuple[tuple[int, ...], tuple[slice, ...], tuple[slice, ...]]
 
 
 @dataclass(frozen=True)
@@ -42,8 +89,8 @@ class TilePlan:
 
     chunk: tuple[int, ...]  # the owner chunk, whose index also names the tile
     rows: NDArray[np.intp]  # rows into InstanceBoxes, sorted by instance id
-    region: tuple[slice, ...]  # the tile, as slices of the whole mask
-    truncated: NDArray[np.bool_]  # owned instances not complete inside `region`
+    tile: tuple[slice, ...]  # the tile, as slices of the whole mask
+    truncated: NDArray[np.bool_]  # owned instances not complete inside `tile`
 
 
 def _chunk_starts(chunks: tuple[tuple[int, ...], ...]) -> list[NDArray[np.int64]]:
@@ -166,27 +213,34 @@ def plan_tiles(
             low = np.maximum(low, chunk_low)
             high = np.minimum(high, chunk_high)
         truncated = np.any(boxes.bbox_min[owned] < low, axis=1) | np.any(boxes.bbox_max[owned] + 1 > high, axis=1)
-        region = tuple(slice(int(lo), int(hi)) for lo, hi in zip(low, high, strict=True))
-        plans.append(TilePlan(chunk=chunk, rows=owned, region=region, truncated=truncated))
+        tile = tuple(slice(int(lo), int(hi)) for lo, hi in zip(low, high, strict=True))
+        plans.append(TilePlan(chunk=chunk, rows=owned, tile=tile, truncated=truncated))
     return plans
 
 
-def region_pieces(
-    chunks: tuple[tuple[int, ...], ...], region: tuple[slice, ...]
-) -> list[tuple[tuple[int, ...], tuple[slice, ...], tuple[slice, ...]]]:
-    """Chunks intersecting `region`, as ``(chunk index, slice within the chunk, slice within the region)``."""
+def tile_pieces(chunks: tuple[tuple[int, ...], ...], tile: tuple[slice, ...]) -> list[Piece]:
+    """
+    The pieces of a tile, one per chunk it overlaps.
+
+    Each piece is ``(chunk index, slice within the chunk, slice within the tile)``; the module
+    docstring draws an example.
+    """
     per_axis = []
-    for axis_chunks, window in zip(chunks, region, strict=True):
+    for axis_chunks, tile_slice in zip(chunks, tile, strict=True):
         ends = np.cumsum(axis_chunks)
         starts = ends - np.asarray(axis_chunks)
-        first = int(np.searchsorted(ends, window.start, side="right"))
-        last = int(np.searchsorted(starts, window.stop, side="left"))
+        first = int(np.searchsorted(ends, tile_slice.start, side="right"))
+        last = int(np.searchsorted(starts, tile_slice.stop, side="left"))
         entries = []
         for i in range(first, last):
-            low = max(window.start, int(starts[i]))
-            high = min(window.stop, int(ends[i]))
+            low = max(tile_slice.start, int(starts[i]))
+            high = min(tile_slice.stop, int(ends[i]))
             entries.append(
-                (i, slice(low - int(starts[i]), high - int(starts[i])), slice(low - window.start, high - window.start))
+                (
+                    i,
+                    slice(low - int(starts[i]), high - int(starts[i])),
+                    slice(low - tile_slice.start, high - tile_slice.start),
+                )
             )
         per_axis.append(entries)
     return [
@@ -199,17 +253,22 @@ def region_pieces(
     ]
 
 
-def assemble_region(
+def assemble_tile(
     shape: tuple[int, ...],
     dtype: np.dtype,
+    pieces: Sequence[Piece],
     blocks: Sequence[NDArray],
-    placements: list[tuple[tuple[slice, ...], tuple[slice, ...]]],
 ) -> NDArray:
-    """Stitch a region from the chunks that intersect it. Leading (e.g. channel) axes are copied whole."""
+    """
+    Stitch a tile from its pieces, given the blocks of their chunks, one per piece.
+
+    Leading (e.g. channel) axes are copied whole. A tile inside one chunk is a view of its block.
+    The module docstring draws an example.
+    """
     if len(blocks) == 1:
-        source, _ = placements[0]
-        return blocks[0][(Ellipsis, *source)]
+        _, in_chunk, _ = pieces[0]
+        return blocks[0][(Ellipsis, *in_chunk)]
     out = np.empty(shape, dtype=dtype)
-    for block, (source, target) in zip(blocks, placements, strict=True):
-        out[(Ellipsis, *target)] = block[(Ellipsis, *source)]
+    for block, (_, in_chunk, in_tile) in zip(blocks, pieces, strict=True):
+        out[(Ellipsis, *in_tile)] = block[(Ellipsis, *in_chunk)]
     return out

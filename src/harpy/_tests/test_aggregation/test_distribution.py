@@ -207,8 +207,10 @@ def test_group_tile_finds_the_owned_pixels(dtype, largest_id):
     rng = np.random.default_rng(0)
     mask = rng.choice(np.array([0, 3, 7, 9, largest_id], dtype=dtype), size=(20, 30))
     owned_ids = np.array([3, 9, largest_id], dtype=dtype)  # 0 is background, 7 is owned by another chunk
-    region = (slice(0, 20), slice(0, 30))
-    pixel_positions, instance_index, counts = _group_tile([(region, region)], mask.shape, mask.dtype, owned_ids, mask)
+    tile = (slice(0, 20), slice(0, 30))  # the whole mask, one chunk
+    pixel_positions, instance_index, counts = _group_tile(
+        [((0, 0), tile, tile)], mask.shape, mask.dtype, owned_ids, mask
+    )
     flat = mask.reshape(-1)
     expected_positions = np.flatnonzero(np.isin(flat, owned_ids))
     position_of = {int(label): k for k, label in enumerate(owned_ids)}

@@ -18,8 +18,8 @@ The page uses three terms:
   smallest box that holds the bounding boxes of the instances the chunk owns. A tile can be smaller
   than its chunk, reach into neighbouring chunks, and overlap other tiles. A task receives every
   chunk its tile overlaps, whole, and stitches the tile from them. A tile is named after its chunk:
-  tile (0, 1) is the tile of chunk (0, 1). In the code it is `TilePlan.region`, in coordinates of
-  the whole mask.
+  tile (0, 1) is the tile of chunk (0, 1). Every chunk that owns instances has one tile, and a chunk
+  that owns none has none. In the code it is `TilePlan.tile`, in coordinates of the whole mask.
 
 The code is in `src/harpy/aggregation/distribution/`: `_layout.py` computes the bounding boxes,
 owner chunks and tiles of (b) and (c), `_aggregator.py` builds the Dask graph and its tasks,
@@ -181,8 +181,10 @@ the instances of each tile by id, so `owned_ids` is `[4, 7]` for tile (0, 0).
 
 **Step 4: `_group_tile` for tile (0, 0).** Step 4 is the only step that reads the mask. It cuts the
 mask to the tile, from both chunks, and finds the positions of the owned pixels and the instance
-each belongs to; step 5 uses those positions on the image cut to the same tile. The mask in the
-tile is flattened row by row. A binary search (`np.searchsorted`) gives each label a
+each belongs to; step 5 uses those positions on the image cut to the same tile. The tile has two
+pieces, one per chunk it overlaps: rows 0–2 and columns 0–3 of chunk (0, 0), and rows 0–2 and
+column 0 of chunk (0, 1), which becomes column 4 of the tile (the module docstring of `_layout.py`
+draws how pieces are stitched). The mask in the tile is flattened row by row. A binary search (`np.searchsorted`) gives each label a
 `candidate_index`, the index where the label would fit in `owned_ids`: 0 for labels up to 4, 1 for
 5 to 7, and 2 above 7, clipped to 1, the last index. A pixel is owned when the id at that index is
 its label:

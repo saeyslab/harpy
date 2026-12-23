@@ -12,13 +12,14 @@ from numpy.typing import NDArray
 from harpy.aggregation._nan_policy import NanPolicy, check_nan_policy, report_nan_pixels
 from harpy.aggregation.distribution._layout import (
     InstanceBoxes,
+    Piece,
     TilePlan,
-    assemble_region,
+    assemble_tile,
     assign_owner_chunks,
     compute_instance_boxes,
     plan_tiles,
-    region_pieces,
     required_depth,
+    tile_pieces,
 )
 from harpy.aggregation.distribution._order_statistics import (
     StatSpec,
@@ -143,7 +144,7 @@ class DistributionAggregator:
 
         The owner chunk is given by its index along every spatial axis, in columns such as
         ``chunk_y`` and ``chunk_x``. Instances with ``truncated == True`` extend beyond their
-        owner chunk plus `depth`; their statistics use only the pixels inside that region.
+        owner chunk plus `depth`; their statistics use only the pixels inside their tile.
         """
         boxes = self._instance_boxes()
         owner = assign_owner_chunks(boxes, self._mask.chunks)
@@ -288,31 +289,31 @@ class DistributionAggregator:
         parts: list[list[da.Array]] = [[] for _ in channel_chunks]
         for plan in plans:
             owned_ids = boxes.ids[plan.rows]
-            shape = tuple(window.stop - window.start for window in plan.region)
-            mask_pieces = region_pieces(self._mask.chunks, plan.region)
+            shape = tuple(tile_slice.stop - tile_slice.start for tile_slice in plan.tile)
+            mask_pieces = tile_pieces(self._mask.chunks, plan.tile)
             # blocks go in as separate arguments: for a list argument holding Delayed objects, dask
             # culls the whole graph on every call, which dominates graph construction for many tiles
             group = dask.delayed(_group_tile)(
-                [(source, target) for _, source, target in mask_pieces],
+                mask_pieces,
                 shape,
                 self._mask.dtype,
                 owned_ids,
-                *[mask_blocks[block] for block, _, _ in mask_pieces],
+                *[mask_blocks[chunk] for chunk, _, _ in mask_pieces],
             )
             # the image is cut to the same tile as the mask, so that the flat pixel positions of `group` index
             # it too; the image may be chunked differently from the mask
-            image_pieces = region_pieces(self._image.chunks[1:], plan.region)
+            image_pieces = tile_pieces(self._image.chunks[1:], plan.tile)
             for c, channel_chunk in enumerate(channel_chunks):
                 stats = dask.delayed(_tile_statistics)(
                     group,
-                    [(source, target) for _, source, target in image_pieces],
+                    image_pieces,
                     (channel_chunk, *shape),
                     self._image.dtype,
                     spec,
                     owned_ids,
                     nan_policy,
                     int(channel_starts[c]),
-                    *[image_blocks[(c, *block)] for block, _, _ in image_pieces],
+                    *[image_blocks[(c, *chunk)] for chunk, _, _ in image_pieces],
                 )
                 parts[c].append(da.from_delayed(stats, shape=(owned_ids.size, channel_chunk, n_out), dtype=np.float32))
 
@@ -349,8 +350,8 @@ class DistributionAggregator:
         if not plans:
             return
         chunk_pixels = np.prod([max(c) for c in self._mask.chunks])
-        largest = max(plans, key=lambda p: np.prod([w.stop - w.start for w in p.region]))
-        largest_shape = tuple(w.stop - w.start for w in largest.region)
+        largest = max(plans, key=lambda p: np.prod([s.stop - s.start for s in p.tile]))
+        largest_shape = tuple(s.stop - s.start for s in largest.tile)
         log.info(
             f"{len(plans)} chunks own {rows.size} instances. Largest tile: {largest_shape} pixels "
             f"({np.prod(largest_shape) / chunk_pixels:.2f}x a full chunk), the tile of chunk {largest.chunk}."
@@ -360,7 +361,7 @@ class DistributionAggregator:
             truncated_ids = np.concatenate([boxes.ids[p.rows[p.truncated]] for p in plans])
             log.warning(
                 f"{n_truncated} of {rows.size} instances extend beyond their owner chunk plus depth={self._depth}, "
-                f"e.g. ids {truncated_ids[:10].tolist()}. Their statistics use only the pixels inside that region. "
+                f"e.g. ids {truncated_ids[:10].tolist()}. Their statistics use only the pixels inside their tile. "
                 f"For exact results, set 'depth' to at least "
                 f"{required_depth(boxes, owner, self._mask.chunks, rows)} or to None; "
                 "see 'instance_table' for the affected instances."
@@ -380,14 +381,17 @@ def _normalize_depth(depth: int | Sequence[int] | None, ndim: int) -> tuple[int,
 
 
 def _group_tile(
-    placements: list[tuple[tuple[slice, ...], tuple[slice, ...]]],
+    pieces: list[Piece],
     shape: tuple[int, ...],
     dtype: np.dtype,
     owned_ids: NDArray,
-    *mask_blocks: NDArray,
+    *blocks: NDArray,
 ) -> tuple[NDArray[np.intp], NDArray[np.intp], NDArray[np.intp]]:
     """
     Group the pixels of the tile by owned instance: their flat positions, instance index, and count.
+
+    `blocks` are the mask blocks of the chunks the tile overlaps, whole, one per piece;
+    `assemble_tile` stitches the tile from them.
 
     The only place where the statistics read the mask. The mask in the tile is flattened with
     ``reshape(-1)``, row by row (C order: x changes first, then y, then z); `pixel_positions` are the
@@ -402,7 +406,7 @@ def _group_tile(
     `_tile_statistics` flattens the image in the tile in the same order, so `pixel_positions` index
     it too.
     """
-    flat = assemble_region(shape, dtype, mask_blocks, placements).reshape(-1)
+    flat = assemble_tile(shape, dtype, pieces, blocks).reshape(-1)
     n_owned = owned_ids.size
     # A binary search of each label in the sorted `owned_ids`: `candidate_index` is the position the label
     # would take there, clipped to the last position for labels past the last owned id. A pixel is owned
@@ -423,17 +427,20 @@ def _group_tile(
 
 def _tile_statistics(
     group: tuple[NDArray[np.intp], NDArray[np.intp], NDArray[np.intp]],
-    placements: list[tuple[tuple[slice, ...], tuple[slice, ...]]],
+    pieces: list[Piece],
     shape: tuple[int, ...],
     dtype: np.dtype,
     spec: StatSpec,
     owned_ids: NDArray,
     nan_policy: NanPolicy | None,
     channel_offset: int,
-    *image_blocks: NDArray,
+    *blocks: NDArray,
 ) -> NDArray[np.float32]:
     """
     Compute the statistics of the tile's instances in one chunk of channels, after `nan_policy`.
+
+    `blocks` are the image blocks of one channel chunk for the chunks the tile overlaps, whole, one
+    per piece; `assemble_tile` stitches the tile from them.
 
     The result has shape ``(owned instances, channels in this chunk, len(spec.names))``. Per channel,
     it gathers the values of the owned pixels, counts their NaN, sorts them per instance with
@@ -450,7 +457,7 @@ def _tile_statistics(
     out = np.full((counts.size, n_channels, n_stats + (nan_policy is None)), np.nan, dtype=np.float32)
     nan_pixels = np.zeros((counts.size, n_channels), dtype=np.int64)
     if pixel_positions.size > 0:
-        image = assemble_region(shape, dtype, image_blocks, placements).reshape(n_channels, -1)
+        image = assemble_tile(shape, dtype, pieces, blocks).reshape(n_channels, -1)
         offsets = np.zeros(counts.size, dtype=np.intp)
         np.cumsum(counts[:-1], out=offsets[1:])
         for c in range(n_channels):
