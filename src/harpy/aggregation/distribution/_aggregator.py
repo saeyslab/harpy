@@ -387,7 +387,7 @@ def _group_tile(
     *mask_blocks: NDArray,
 ) -> tuple[NDArray[np.intp], NDArray[np.intp], NDArray[np.intp]]:
     """
-    Flat positions of the owned pixels in the tile, their instance index, and the count per instance.
+    Group the pixels of the tile by owned instance: their flat positions, instance index, and count.
 
     The only place where the statistics read the mask. The tile of the mask is flattened with
     ``reshape(-1)``, row by row (C order: x changes first, then y, then z); `pixel_positions` are the
@@ -433,11 +433,12 @@ def _tile_statistics(
     *image_blocks: NDArray,
 ) -> NDArray[np.float32]:
     """
-    Statistics of shape ``(owned instances, channels in this chunk, len(spec.names))``, after `nan_policy`.
+    Compute the statistics of the tile's instances in one chunk of channels, after `nan_policy`.
 
-    Per channel, it gathers the values of the owned pixels, counts their NaN, sorts them per instance
-    with `sort_by_instance` and reads the statistics with `compute_instance_stats`. The module
-    docstring of `_order_statistics.py` describes these steps and the layout of the sorted values.
+    The result has shape ``(owned instances, channels in this chunk, len(spec.names))``. Per channel,
+    it gathers the values of the owned pixels, counts their NaN, sorts them per instance with
+    `sort_by_instance` and reads the statistics with `compute_instance_stats`. The module docstring of
+    `_order_statistics.py` describes these steps and the layout of the sorted values.
 
     With `nan_policy` `None`: the ``"omit"`` values, and one more entry along the last axis with the
     number of NaN pixels. `channel_offset` is the position of the first channel of this chunk along

@@ -487,9 +487,10 @@ def _use_lookup_table(span: int, n_pixels: int, dtype: np.dtype) -> bool:
 
 def _group_labels(block: NDArray, engine: str = "numba") -> tuple[NDArray, NDArray[np.intp], NDArray[np.intp]]:
     """
-    Labels present in `block`, their pixel counts, and the instance index of every pixel (C order).
+    Group the pixels of a block by label: the labels present, their pixel counts, and each pixel's instance index.
 
-    The instance index of a pixel is the position of its label among the labels present.
+    The instance index of a pixel is the position of its label among the labels present; the pixels
+    are listed in C order.
     """
     flat = block.reshape(-1)
     low, high = int(flat.min()), int(flat.max())
