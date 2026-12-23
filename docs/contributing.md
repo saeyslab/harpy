@@ -20,6 +20,10 @@ See [How `DistributionAggregator` works](development/aggregation.md) for how
 the median, quantiles, IQR and MAD of every instance are computed tile by tile,
 and how the results are collected.
 
+See [How `MomentAggregator` works](development/moments.md) for how the count,
+mean, variance and the other moments of every label are computed chunk by chunk,
+and how the partial results are merged.
+
 ## Canonical centers
 
 See [Canonical-center interoperability](development/canonical_centers.md) for
@@ -32,6 +36,7 @@ development/storage
 development/metadata
 development/deprecations
 development/aggregation
+development/moments
 development/canonical_centers
 ```
 
