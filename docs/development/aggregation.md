@@ -7,6 +7,9 @@
 % that it shows at 12 px. No script in the repository draws them: redraw them by hand when the
 % ownership of instances, the read regions or the sort per instance change.
 
+% The walkthrough in the last section was run through the functions it names on 2026-12-23: every
+% number in it is one they returned. Update it when one of those steps changes.
+
 {class}`~harpy.aggregation.DistributionAggregator` computes the median, quantiles, interquartile
 range (IQR) and median absolute deviation (MAD) of the pixel intensities of every instance in a
 labels mask, out of core, with Dask. A sum or a mean can be merged from per-chunk partial results,
@@ -17,7 +20,8 @@ mask, and lets that tile read all of the instance's pixels.
 The code is in `src/harpy/aggregation/distribution/`: `_layout.py` computes the bounding boxes,
 owner tiles and read regions of (b) and (c), `_aggregator.py` builds the Dask graph and its tasks,
 and `_order_statistics.py` computes the statistics of one task (d); its module docstring describes
-the sort and how each statistic is read from it.
+the sort and how each statistic is read from it. The last section follows one small mask through
+these functions.
 
 ## From chunks to tasks
 
@@ -102,3 +106,104 @@ flowchart TD
     propagate --> frames(["One DataFrame per statistic:<br/>a row per instance,<br/>a column per channel"])
     omit --> frames
 ```
+
+## The steps in the code, on one small mask
+
+This section follows a mask of 4 × 8 pixels in two chunks of 4 × 4 through the functions of
+`src/harpy/aggregation/distribution/`, with the values they return.
+
+| Step                                                                                  | Function                                                     | Runs                                  | Reads     |
+| ------------------------------------------------------------------------------------- | ------------------------------------------------------------ | ------------------------------------- | --------- |
+| 1. The bounding box of every instance                                                 | `_layout.compute_instance_boxes`                             | once, one pass over the mask          | the mask  |
+| 2. The owner tile of every instance: the chunk with the midpoint of its box (b)       | `_layout.assign_owner_tiles`                                 | once                                  |           |
+| 3. Per tile, the instances it owns and its read region (c)                            | `_layout.plan_tiles`                                         | once                                  |           |
+| 4. Which pixels of the read region belong to which owned instance (d)                 | `_aggregator._group_tile`                                    | a task per tile                       | the mask  |
+| 5. Gather the values of those pixels, sort them per instance, read the statistics (d) | `_aggregator._tile_statistics`                               | a task per tile and chunk of channels | the image |
+| 6. Stack the results of all tiles                                                     | the end of `_aggregator.DistributionAggregator._build_graph` | once                                  |           |
+
+Step 4 is the only place where the statistics read the mask. It turns the read region of the mask
+into the positions of the owned pixels and the instance each belongs to; the later steps work on
+those.
+
+```text
+            chunk (0, 0)   │  chunk (0, 1)
+  column    0  1  2  3     │  4  5  6  7
+  row 0     4  4  ·  ·     │  9  9  9  ·          · = background (0)
+  row 1     4  4  7  7     │  7  9  9  ·
+  row 2     ·  ·  7  7     │  7  ·  ·  ·
+  row 3     ·  ·  ·  ·     │  ·  ·  ·  ·
+```
+
+**Steps 1 to 3: who owns what, and what each tile reads.**
+
+| Instance | Bounding box (rows, columns) | Midpoint   | Owner tile                                    |
+| -------- | ---------------------------- | ---------- | --------------------------------------------- |
+| 4        | 0–1, 0–1                     | (0.5, 0.5) | (0, 0)                                        |
+| 7        | 1–2, 2–4                     | (1.5, 3)   | (0, 0), although it crosses into chunk (0, 1) |
+| 9        | 0–1, 4–6                     | (0.5, 5)   | (0, 1)                                        |
+
+Tile (0, 0) owns instances 4 and 7. Its read region is the union of their bounding boxes, rows 0–2
+and columns 0–4: one column more than its chunk, so that instance 7 is complete. Tile (0, 1) owns
+instance 9 and reads rows 0–1 and columns 4–6. `plan_tiles` sorts the instances of each tile by id,
+so `owned_ids` is `[4, 7]` for tile (0, 0).
+
+**Step 4: `_group_tile` for tile (0, 0).** The read region is stitched from both chunks and
+flattened row by row. A binary search (`np.searchsorted`) gives, for each label, the position where
+it would fit in `owned_ids`: 0 for labels up to 4, 1 for 5 to 7, and 2 above 7, clipped to 1, the
+last position. A pixel is owned when the id at that position is its label:
+
+```text
+read region of the mask:
+
+  4  4  ·  ·  9      ← instance 9 is owned by tile (0, 1)
+  4  4  7  7  7
+  ·  ·  7  7  7
+
+  position          0  1  2  3  4    5  6  7  8  9    10 11 12 13 14
+  label             4  4  0  0  9    4  4  7  7  7     0  0  7  7  7
+  candidate_index   0  0  0  0  1    0  0  1  1  1     0  0  1  1  1
+  owned_ids[...]    4  4  4  4  7    4  4  7  7  7     4  4  7  7  7
+  same as label?    ✓  ✓  ✗  ✗  ✗    ✓  ✓  ✓  ✓  ✓     ✗  ✗  ✓  ✓  ✓
+
+  pixel_positions = [0, 1, 5, 6, 7, 8, 9, 12, 13, 14]
+  instance_index  = [0, 0, 0, 0, 1, 1, 1,  1,  1,  1]     0 is instance 4,
+  counts          = [4, 6]                                1 is instance 7
+```
+
+- The check drops the two kinds of pixels a read region holds that are not its own: the background
+  (0 is not 4), and instances owned by another tile (9 is not 7). So every instance is counted once,
+  by one tile.
+- `_group_tile` runs once per tile. `_build_graph` gives its result to the `_tile_statistics` task of
+  every chunk of channels, so a tile with 40 channels in 4 chunks has one `_group_tile` task and four
+  `_tile_statistics` tasks.
+
+**Step 5: `_tile_statistics` for tile (0, 0), in one channel.** The image is cut to the same read
+region and flattened in the same order, so `pixel_positions` index it too. The values are sorted per
+instance with `sort_by_instance`, and `compute_instance_stats` reads the statistics from the sorted
+values, as the module docstring of `_order_statistics.py` describes:
+
+```text
+read region of the image:       flattened in the same order:
+
+  10 12  1  2 99                10 12 1 2 99 | 11 13 20 25 21 | 3 4 22 30 24
+  11 13 20 25 21
+   3  4 22 30 24
+
+  values = image[pixel_positions] → [10, 12, 11, 13,  20, 25, 21, 22, 30, 24]
+  sort_by_instance                → [10, 11, 12, 13 | 20, 21, 22, 24, 25, 30]
+  compute_instance_stats          → median 11.5 (instance 4), 23 (instance 7)
+```
+
+The value 99, at position 4, belongs to instance 9 and is not gathered.
+
+**Step 6: collecting the results.** Tile (0, 1) does the same on its own read region, the mask on
+the left and the image on the right:
+
+```text
+  9  9  9        99 98 97
+  7  9  9        21 96 95
+```
+
+It drops the 7, whose value 21 tile (0, 0) has already gathered, and finds the median 97 of instance
+9 from 99, 98, 97, 96 and 95. The blocks of the two tiles are stacked along the instances: instances
+4, 7 and 9 get the medians 11.5, 23 and 97, as `aggregate_stats(stats_funcs="median")` returns them.

@@ -196,23 +196,24 @@ def test_empty_mask():
 @pytest.mark.parametrize(
     ("dtype", "largest_id"),
     [
-        (np.int32, 12),  # a lookup table over the owned id range
-        (np.uint64, 12),  # searchsorted: uint64 ids may not fit the int64 arithmetic of the lookup table
-        (np.int64, 5_000_000),  # searchsorted: the owned id range is too sparse for a lookup table
+        (np.int32, 12),
+        (np.int64, 5_000_000),  # owned ids far apart
+        (np.uint64, 2**63 + 5),  # an id that does not fit int64
     ],
-    ids=["lookup", "uint64", "sparse ids"],
+    ids=["int32", "sparse ids", "uint64 above 2**63"],
 )
 def test_group_tile_finds_the_owned_pixels(dtype, largest_id):
-    """Both branches of `_group_tile` return the positions, instance index and count of the owned pixels."""
+    """`_group_tile` returns the positions, instance index and count of the owned pixels."""
     rng = np.random.default_rng(0)
-    mask = rng.choice(np.array([0, 3, 7, 9, largest_id]), size=(20, 30)).astype(dtype)
+    mask = rng.choice(np.array([0, 3, 7, 9, largest_id], dtype=dtype), size=(20, 30))
     owned_ids = np.array([3, 9, largest_id], dtype=dtype)  # 0 is background, 7 belongs to another tile
     region = (slice(0, 20), slice(0, 30))
     pixel_positions, instance_index, counts = _group_tile([(region, region)], mask.shape, mask.dtype, owned_ids, mask)
     flat = mask.reshape(-1)
     expected_positions = np.flatnonzero(np.isin(flat, owned_ids))
+    position_of = {int(label): k for k, label in enumerate(owned_ids)}
     np.testing.assert_array_equal(pixel_positions, expected_positions)
-    np.testing.assert_array_equal(instance_index, np.searchsorted(owned_ids, flat[expected_positions]))
+    np.testing.assert_array_equal(instance_index, [position_of[int(label)] for label in flat[expected_positions]])
     np.testing.assert_array_equal(counts, [(flat == label).sum() for label in owned_ids])
 
 

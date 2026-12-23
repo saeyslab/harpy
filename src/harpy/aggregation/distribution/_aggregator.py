@@ -403,22 +403,20 @@ def _group_tile(
     """
     flat = assemble_region(shape, dtype, mask_blocks, placements).reshape(-1)
     n_owned = owned_ids.size
-    low = int(owned_ids[0])
-    span = int(owned_ids[-1]) - low + 1
-    if (dtype.kind == "u" and dtype.itemsize == 8) or span > max(4 * flat.size, 1 << 20):
-        candidate_index = np.minimum(np.searchsorted(owned_ids, flat), n_owned - 1)
-        pixel_positions = np.flatnonzero(owned_ids[candidate_index] == flat)
-        instance_index = candidate_index[pixel_positions]
-    else:
-        # dense lookup table over the owned id range: ~3x faster than searchsorted
-        lookup = np.full(span, -1, dtype=np.intp)
-        lookup[owned_ids.astype(np.int64) - low] = np.arange(n_owned)
-        relative = flat.astype(np.int64) - low
-        candidate_positions = np.flatnonzero((relative >= 0) & (relative < span))
-        instance_index = lookup[relative[candidate_positions]]
-        keep = instance_index >= 0
-        pixel_positions = candidate_positions[keep]
-        instance_index = instance_index[keep]
+    # A binary search of each label in the sorted `owned_ids`: `candidate_index` is the position the label
+    # would take there, clipped to the last position for labels past the last owned id. A pixel is owned
+    # when the id at that position is its label. For the example above:
+    #
+    #   flat                          [4, 4, 0, 7, 9, 7]
+    #   candidate_index               [0, 0, 0, 1, 1, 1]
+    #   owned_ids[candidate_index]    [4, 4, 4, 7, 7, 7]
+    #   equal to flat                 [T, T, F, T, F, T]    ->  pixel_positions [0, 1, 3, 5]
+    #
+    # This works for every integer dtype, uint64 included, and needs memory per pixel only. A lookup table
+    # over the owned id range was at most 1.6x faster, and its size grows with that range.
+    candidate_index = np.minimum(np.searchsorted(owned_ids, flat), n_owned - 1)
+    pixel_positions = np.flatnonzero(owned_ids[candidate_index] == flat)
+    instance_index = candidate_index[pixel_positions]
     return pixel_positions, instance_index, np.bincount(instance_index, minlength=n_owned)
 
 

@@ -436,6 +436,55 @@ def _channel_batches(channel_chunks: Sequence[int], channel_nbytes: int, budget:
     return batches
 
 
+_TABLE_BYTES_PER_ENTRY = 16  # a count and an instance index
+_TABLE_BYTES_PER_PIXEL = 32
+_MIN_TABLE_BYTES = 8 << 20  # 8 MiB
+
+
+def _use_lookup_table(span: int, n_pixels: int, dtype: np.dtype) -> bool:
+    """
+    Whether `_group_labels` groups the pixels of a block with a lookup table rather than a hash table.
+
+    `_group_labels` finds the labels present in a block of the mask, their pixel counts, and the instance
+    index of the label of each pixel. There are two ways to do that::
+
+        lookup table   one count and one instance index per id from the smallest to the largest label:
+                       `span` entries of 16 bytes, read as table[label - smallest label]. With the numba
+                       engine 3 to 4x faster than pd.factorize, still 1.7x near the limit below, and its
+                       kernel releases the GIL; with the numpy engine about 1.5x, as fast near the limit.
+        pd.factorize   a hash table of the labels present: its memory and time do not depend on `span`.
+
+    The lookup table is used, unless::
+
+        the mask is uint64                    the table computes with int64 ids, where ids of 2**63 and
+                                              more wrap
+        span * 16 bytes                       the table would be large: more bytes than 32 times the
+          > max(32 * n_pixels, 8 MiB)         number of pixels, and more than 8 MiB
+
+    `n_pixels` is the number of pixels in the block. A table costs memory and time once, in proportion to
+    `span`, and saves time on every pixel, so it only pays off when there are enough pixels to use it. The
+    limit of 32 bytes per pixel therefore grows with the block: the table may be as large as a few of the
+    arrays the task holds already, which take 8 bytes per pixel each. The 8 MiB floor always allows a cheap
+    table, so that a small block can use one too::
+
+        pixels         smallest, largest label   span        table     max(32 B * pixels, 8 MiB)   method
+        600            0, 12                     13          208 B     8 MiB                       lookup table
+        600            0, 5e6                    5_000_001   76 MiB    8 MiB                       pd.factorize
+        256 x 256      0, 3e5                    300_001     4.6 MiB   8 MiB                       lookup table
+        2048 x 2048    0, 5e6                    5_000_001   76 MiB    128 MiB                     lookup table
+
+    The second and the fourth row need the same table, but the second builds it to group 600 pixels, the
+    fourth to group 4_194_304.
+
+    Only the smallest and the largest label set `span`, not how many labels the block holds: a 256 x 256
+    chunk with background 0 and 50 cells numbered 299_951 to 300_000 needs a table of 300_001 entries, of
+    which 51 are used.
+    """
+    if dtype.kind == "u" and dtype.itemsize == 8:
+        return False
+    return span * _TABLE_BYTES_PER_ENTRY <= max(_TABLE_BYTES_PER_PIXEL * n_pixels, _MIN_TABLE_BYTES)
+
+
 def _group_labels(block: NDArray, engine: str = "numba") -> tuple[NDArray, NDArray[np.intp], NDArray[np.intp]]:
     """
     Labels present in `block`, their pixel counts, and the instance index of every pixel (C order).
@@ -445,7 +494,9 @@ def _group_labels(block: NDArray, engine: str = "numba") -> tuple[NDArray, NDArr
     flat = block.reshape(-1)
     low, high = int(flat.min()), int(flat.max())
     span = high - low + 1
-    if span <= max(2 * flat.size, 1 << 16) and not (flat.dtype.kind == "u" and flat.dtype.itemsize == 8):
+    # A lookup table from label to count and instance index over the label range of the block, or a hash
+    # table (pd.factorize) when that range is too large for the block; see `_use_lookup_table`.
+    if _use_lookup_table(span, flat.size, flat.dtype):
         if engine == "numba":
             return _lookup_group_kernel(flat, low, span)
         # np.bincount holds the GIL, so this path scales poorly over Dask threads
@@ -455,8 +506,9 @@ def _group_labels(block: NDArray, engine: str = "numba") -> tuple[NDArray, NDArr
         lookup = np.empty(span, dtype=np.intp)
         lookup[present] = np.arange(present.size)
         return (present + low).astype(block.dtype), counts[present], lookup[relative]
-    labels, instance_index, counts = np.unique(flat, return_inverse=True, return_counts=True)
-    return labels, counts, instance_index.reshape(-1)
+    # sort=True orders the labels, and their instance indices, as the lookup table does
+    instance_index, labels = pd.factorize(flat, sort=True)
+    return labels, np.bincount(instance_index, minlength=labels.size), instance_index
 
 
 @numba.njit(nogil=True, cache=True)
