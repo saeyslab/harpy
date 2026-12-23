@@ -1,16 +1,5 @@
 # How `DistributionAggregator` works
 
-% The two figures below were drawn on 2026-12-22 from the code at commit 3af6e874, with Harpy's
-% own layout and statistics functions (compute_instance_boxes, assign_owner_chunks, plan_tiles,
-% _group_tile, sort_by_instance, instance_quantiles) on a synthetic mask and synthetic pixel
-% values; the first was redrawn on 2026-12-23 with the terms owner chunk and tile. They are 7.9
-% inches wide, the width of the page column, with text of at least 9 pt, so that it shows at 12 px.
-% No script in the repository draws them: redraw them by hand when the ownership of instances, the
-% tiles or the sort per instance change.
-
-% The walkthrough in the last section was run through the functions it names on 2026-12-23: every
-% number in it is one they returned. Update it when one of those steps changes.
-
 {class}`~harpy.aggregation.DistributionAggregator` computes the median, quantiles, interquartile
 range (IQR) and median absolute deviation (MAD) of the pixel intensities of every instance in a
 labels mask, out of core, with Dask. A sum or a mean can be merged from per-chunk partial results,

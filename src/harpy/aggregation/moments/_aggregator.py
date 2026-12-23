@@ -149,6 +149,9 @@ class MomentAggregator:
 
     Notes
     -----
+    How the statistics are computed chunk by chunk and how the partial results are merged is
+    drawn on :doc:`/development/moments`, with a flowchart and a worked example on a small mask.
+
     The kernels are compiled with numba on first use and cached on disk, so later processes
     load them instead of compiling again. numba looks for a writable cache directory when this
     module is imported: the ``__pycache__`` directory of the installed package, then the user's

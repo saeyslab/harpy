@@ -1,9 +1,5 @@
 # How `MomentAggregator` works
 
-% The walkthrough in the last section was run through the functions it names on 2026-12-23: every
-% number in it is one they returned, rounded to at most three decimals. Update it when one of those
-% steps changes.
-
 {class}`~harpy.aggregation.MomentAggregator` computes the pixel count and the center of mass of
 every label in a labels mask, and the sum, mean, variance, skewness, kurtosis, minimum and maximum
 of its pixel intensities in each channel, out of core, with Dask, in one pass over the mask and the
@@ -35,6 +31,13 @@ formulas that merge the centered sums and the design choices behind the tasks. T
 follows one small mask through these functions.
 
 ## From chunks to partial results
+
+![Three panels on a small labels mask in six chunks. (a) The chunks and the instances, some of which cross a chunk border. (b) The same mask with a gap along every chunk border: each chunk sees only its own part of an instance, and the three parts of a long instance are colored by their chunk. (c) The pixel values of those three parts as dots, one row per part with its mean, and below them all pixels of the long instance with the merged mean.](../_static/img/moment_aggregator_chunks.svg)
+
+From chunks to parts and their merge, on the mask of the `DistributionAggregator` figure. An
+instance that crosses a chunk border falls apart into parts (b). Each chunk computes the count and
+the mean of its part; the merge adds the counts and weights the means by them, which gives the mean
+of all pixels of the instance (c).
 
 One task per chunk and batch, `_chunk_partial`:
 
