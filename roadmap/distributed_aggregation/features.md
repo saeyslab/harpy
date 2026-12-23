@@ -123,7 +123,15 @@ Code layout:
       (`_group_labels`) keeps its lookup table, 3 to 4 times as fast as a hash table with the numba
       engine, unless the mask is uint64 or the table would take more than 32 bytes per pixel of the
       block and more than 8 MiB; then it uses `pd.factorize`, about 11 times as fast as the
-      `np.unique` it replaces.
+      `np.unique` it replaces. The limit of 32 bytes per pixel was checked against the memory of
+      `pd.factorize` and kept. With `instance_index` (8 bytes per pixel), the grouping needs at most
+      40 bytes per pixel with the table, about twice the 16 to 20 bytes per pixel that
+      `pd.factorize` needs (measured with the numba engine on chunks of 1024² and 4096² pixels). A
+      limit of 8 bytes per pixel would never need more memory than `pd.factorize`, but makes the
+      grouping 1.5 to 2.7 times slower in the chunks whose largest label is between half and twice
+      their number of pixels. In practice the table holds at most 16 bytes times the largest label
+      in the mask, 76 MiB for 5 million cells; only large chunks with large ids come near the
+      limit, up to 640 MiB for a chunk of 4096² pixels.
 
 Docs:
 
@@ -998,3 +1006,6 @@ In this order, running the focused tests of each step:
   `tile_y` and `tile_x` are `chunk_y` and `chunk_x`; docstrings, comments, the log message, the docs
   page, with a list of the three terms, and the first figure follow. `test_distribution.py` and
   `test_reference.py` (116) pass; the docs build with the same 39 warnings, none from the page.
+- 2026-12-23: the limit of the lookup table in `_group_labels` checked against the memory of
+  `pd.factorize` and kept at 32 bytes per pixel (see the decision under Code layout). The
+  `_use_lookup_table` docstring says what the limit costs next to `pd.factorize`.

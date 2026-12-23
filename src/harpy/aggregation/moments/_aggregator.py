@@ -464,8 +464,10 @@ def _use_lookup_table(span: int, n_pixels: int, dtype: np.dtype) -> bool:
     `n_pixels` is the number of pixels in the block. A table costs memory and time once, in proportion to
     `span`, and saves time on every pixel, so it only pays off when there are enough pixels to use it. The
     limit of 32 bytes per pixel therefore grows with the block: the table may be as large as a few of the
-    arrays the task holds already, which take 8 bytes per pixel each. The 8 MiB floor always allows a cheap
-    table, so that a small block can use one too::
+    arrays the task holds already, which take 8 bytes per pixel each. With `instance_index`, the grouping then
+    needs at most 40 bytes per pixel, about twice as much as with pd.factorize, which needed 16 to 20 bytes
+    per pixel in measurements. The 8 MiB floor always allows a cheap table, so that a small block can use one
+    too::
 
         pixels         smallest, largest label   span        table     max(32 B * pixels, 8 MiB)   method
         600            0, 12                     13          208 B     8 MiB                       lookup table
