@@ -64,11 +64,14 @@ One task of tile (0, 1), in one channel, on synthetic pixel values.
 
 **One task (d).** One task per tile groups the mask in the tile: it finds the pixels of each owned
 instance, once for all channels. Then one task per tile and chunk of channels gathers
-the pixel values of the owned instances and sorts them per instance, in one vectorized sort for
-all of them. The median and the quantiles are read at their positions in the sorted values, with
-linear interpolation as {func}`numpy.quantile`; the IQR is `q0.75 - q0.25` from the same sort. The
-MAD sorts the absolute deviations from the median a second time. NaN pixels sort after the valid
-values of their instance, and are counted, so that `nan_policy` can be applied.
+the pixel values of the owned instances and sorts them per instance, in one sort for all of them:
+a radix sort in numba. The median and the quantiles are read at their positions in the sorted
+values, with linear interpolation as {func}`numpy.quantile`; the IQR is `q0.75 - q0.25` from the
+same sort. The MAD, the median of the absolute deviations from the median, needs no second sort:
+in the sorted values of an instance, the deviations ascend from the median outwards, to the left
+and to the right, and a walk from the median along both sides reaches the middle one. NaN pixels
+sort after the valid values of their instance, and are counted, so that `nan_policy` can be
+applied.
 
 The peak memory of each task is in the Notes of
 {class}`~harpy.aggregation.DistributionAggregator`. The chunking of the image along `c` sets how
@@ -100,7 +103,7 @@ flowchart TD
     plans --> tasks
     subgraph tasks ["Dask graph (lazy)"]
         direction LR
-        group["4. Per tile: find the<br/>pixels of each owned<br/>instance in the mask"] --> stats["5. Per tile and channel<br/>chunk: sort per instance,<br/>read the quantiles (MAD:<br/>sort again) into a block<br/>of instances × channels<br/>× statistics"]
+        group["4. Per tile: find the<br/>pixels of each owned<br/>instance in the mask"] --> stats["5. Per tile and channel<br/>chunk: sort per instance,<br/>read the quantiles and<br/>the MAD into a block<br/>of instances × channels<br/>× statistics"]
         stats --> rows["6. Stack the blocks<br/>of all tiles along<br/>the instances"]
         rows --> array["6. Join the<br/>channel chunks<br/>along the channels"]
     end
