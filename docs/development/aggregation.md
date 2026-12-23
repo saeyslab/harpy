@@ -92,7 +92,7 @@ flowchart TD
     call(["aggregate_stats or<br/>aggregate_stats_lazy"]) --> spec["Quantiles to read: the median is q0.5,<br/>the IQR needs q0.25 and q0.75"]
     spec --> boxes["Bounding box of every instance:<br/>one pass over the mask, computed now"]
     boxes --> owners["Owner chunk of every instance:<br/>the chunk with its box's midpoint"]
-    owners --> plans["Per owner chunk: the instances<br/>it owns and its tile"]
+    owners --> plans["Per chunk that owns instances:<br/>those instances and its tile"]
     plans --> tasks
     subgraph tasks ["Dask graph (lazy)"]
         direction LR
@@ -119,7 +119,7 @@ This section follows a mask of 4 × 8 pixels in two chunks of 4 × 4 through the
 | ------------------------------------------------------------------------------------- | ------------------------------------------------------------ | ------------------------------------- | --------- |
 | 1. The bounding box of every instance                                                 | `_layout.compute_instance_boxes`                             | once, one pass over the mask          | the mask  |
 | 2. The owner chunk of every instance: the chunk with the midpoint of its box (b)      | `_layout.assign_owner_chunks`                                | once                                  |           |
-| 3. Per owner chunk, the instances it owns and its tile (c)                            | `_layout.plan_tiles`                                         | once                                  |           |
+| 3. Per chunk that owns instances: those instances and its tile (c)                    | `_layout.plan_tiles`                                         | once                                  |           |
 | 4. Which pixels of the tile belong to which owned instance (d)                        | `_aggregator._group_tile`                                    | a task per tile                       | the mask  |
 | 5. Gather the values of those pixels, sort them per instance, read the statistics (d) | `_aggregator._tile_statistics`                               | a task per tile and chunk of channels | the image |
 | 6. Stack the results of all tiles                                                     | the end of `_aggregator.DistributionAggregator._build_graph` | once                                  |           |

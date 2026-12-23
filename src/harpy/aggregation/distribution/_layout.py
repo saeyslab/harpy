@@ -34,7 +34,11 @@ class InstanceBoxes:
 
 @dataclass(frozen=True)
 class TilePlan:
-    """The tile of one chunk: the instances the chunk owns, and the pixels its tasks cut out."""
+    """
+    The plan of one tile.
+
+    The chunk that owns its instances, those instances, and the tile: the pixels its tasks cut out.
+    """
 
     chunk: tuple[int, ...]  # the owner chunk, whose index also names the tile
     rows: NDArray[np.intp]  # rows into InstanceBoxes, sorted by instance id
