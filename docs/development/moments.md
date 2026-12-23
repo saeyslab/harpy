@@ -110,13 +110,13 @@ flowchart TD
     batches --> tasks
     subgraph tasks ["Dask graph"]
         direction LR
-        group["Per chunk and batch:<br/>group the pixels of<br/>the mask chunk by label"] --> sums["Per channel chunk:<br/>compute the count, mean,<br/>centered sums, min and<br/>max of every label"]
+        group["1. Per chunk and batch:<br/>group the pixels of<br/>the mask chunk by label"] --> sums["2. Per channel chunk:<br/>compute the count, mean,<br/>centered sums, min and<br/>max of every label"]
         sums --> join["Per chunk:<br/>join the batches<br/>along the channels"]
-        join --> merge["Merge split_every<br/>partial results at a<br/>time, until one is left"]
+        join --> merge["3. Merge split_every<br/>partial results at a<br/>time, until one is left"]
     end
     tasks --> compute["Compute the graph into<br/>one partial result, a row<br/>per label in the mask"]
-    compute --> select["Take the rows of the<br/>labels in index; if None,<br/>of every label, with 0"]
-    select --> finish["Derive the variance,<br/>skewness, kurtosis,<br/>sum and center of<br/>mass from the counts,<br/>means and sums"]
+    compute --> select["4. Take the rows of the<br/>labels in index; if None,<br/>of every label, with 0"]
+    select --> finish["4. Derive the variance,<br/>skewness, kurtosis,<br/>sum and center of<br/>mass from the counts,<br/>means and sums"]
     finish --> policy{"nan_policy, for<br/>labels with NaN<br/>pixels in a channel"}
     policy -- "propagate (default)" --> propagate["Set NaN in that channel,<br/>and warn"]
     policy -- "omit" --> omit["Use the other pixels,<br/>and log an info message"]
@@ -124,6 +124,9 @@ flowchart TD
     propagate --> frames(["One DataFrame<br/>per statistic: a row<br/>per label of index"])
     omit --> frames
 ```
+
+The numbered steps are the rows of the table in
+[The steps in the code](#the-steps-in-the-code-on-one-small-mask), which names the function of each.
 
 ## The steps in the code, on one small mask
 

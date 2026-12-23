@@ -94,15 +94,15 @@ computed.
 ```mermaid
 flowchart TD
     call(["aggregate_stats or<br/>aggregate_stats_lazy"]) --> spec["List the quantiles to read:<br/>q0.5 for the median,<br/>q0.25 and q0.75 for the IQR"]
-    spec --> boxes["Find the bounding box<br/>of every instance: one<br/>pass over the mask,<br/>run right away"]
-    boxes --> owners["Give every instance<br/>to its owner chunk:<br/>the chunk with its<br/>box's midpoint"]
-    owners --> plans["Per chunk that owns<br/>instances: find its<br/>tile (the box around<br/>their bounding boxes)"]
+    spec --> boxes["1. Find the bounding<br/>box of every instance:<br/>one pass over the mask,<br/>run right away"]
+    boxes --> owners["2. Give every instance<br/>to its owner chunk:<br/>the chunk with its<br/>box's midpoint"]
+    owners --> plans["3. Per chunk that owns<br/>instances: find its<br/>tile (the box around<br/>their bounding boxes)"]
     plans --> tasks
     subgraph tasks ["Dask graph (lazy)"]
         direction LR
-        group["Per tile: find the pixels<br/>of each owned instance<br/>in the mask"] --> stats["Per tile and channel chunk:<br/>sort per instance, read the<br/>quantiles (MAD: sort again)<br/>into a block of instances ×<br/>channels × statistics"]
-        stats --> rows["Stack the blocks<br/>of all tiles along<br/>the instances"]
-        rows --> array["Join the<br/>channel chunks<br/>along the channels"]
+        group["4. Per tile: find the<br/>pixels of each owned<br/>instance in the mask"] --> stats["5. Per tile and channel<br/>chunk: sort per instance,<br/>read the quantiles (MAD:<br/>sort again) into a block<br/>of instances × channels<br/>× statistics"]
+        stats --> rows["6. Stack the blocks<br/>of all tiles along<br/>the instances"]
+        rows --> array["6. Join the<br/>channel chunks<br/>along the channels"]
     end
     tasks -- "aggregate_stats" --> compute["Compute, and sort<br/>the rows by instance id"]
     tasks -- "aggregate_stats_lazy" --> lazy(["Return the array<br/>uncomputed, to write<br/>to disk: rows in tile<br/>order, with their ids.<br/>Each task applies<br/>nan_policy"])
@@ -113,6 +113,9 @@ flowchart TD
     propagate --> frames(["One DataFrame<br/>per statistic: a row<br/>per instance, a column<br/>per channel"])
     omit --> frames
 ```
+
+The numbered steps are the rows of the table in
+[The steps in the code](#the-steps-in-the-code-on-one-small-mask), which names the function of each.
 
 ## The steps in the code, on one small mask
 
