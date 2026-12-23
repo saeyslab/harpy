@@ -73,7 +73,7 @@ over the image, such as pixel clusters, a tile can be the whole image.
 One task of tile (0, 1), in one channel, on synthetic pixel values.
 ```
 
-**One task (d).** One task per tile groups the tile of the mask: it finds the pixels of each owned
+**One task (d).** One task per tile groups the mask in the tile: it finds the pixels of each owned
 instance, once for all channels. Then one task per tile and chunk of channels gathers
 the pixel values of the owned instances and sorts them per instance, in one vectorized sort for
 all of them. The median and the quantiles are read at their positions in the sorted values, with
@@ -135,16 +135,16 @@ This section follows a mask of 4 × 8 pixels in two chunks of 4 × 4 through the
 | 5. Gather the values of those pixels, sort them per instance, read the statistics (d) | `_aggregator._tile_statistics`                               | a task per tile and chunk of channels | the image |
 | 6. Stack the results of all tiles                                                     | the end of `_aggregator.DistributionAggregator._build_graph` | once                                  |           |
 
-Step 4 is the only place where the statistics read the mask. It turns the tile of the mask into
-the positions of the owned pixels and the instance each belongs to; the later steps work on those.
+The whole mask: 4 × 8 pixels, stored as two chunks of 4 × 4, with three instances. Instance 7
+crosses the border between the chunks.
 
 ```text
             chunk (0, 0)   │  chunk (0, 1)
   column    0  1  2  3     │  4  5  6  7
-  row 0     4  4  ·  ·     │  9  9  9  ·          · = background (0)
-  row 1     4  4  7  7     │  7  9  9  ·
-  row 2     ·  ·  7  7     │  7  ·  ·  ·
-  row 3     ·  ·  ·  ·     │  ·  ·  ·  ·
+  row 0     4  4  0  0     │  9  9  9  0          0 = background
+  row 1     4  4  7  7     │  7  9  9  0
+  row 2     0  0  7  7     │  7  0  0  0
+  row 3     0  0  0  0     │  0  0  0  0
 ```
 
 **Steps 1 to 3: which chunk owns each instance, and the tile of each chunk.**
@@ -155,23 +155,48 @@ the positions of the owned pixels and the instance each belongs to; the later st
 | 7        | 1–2, 2–4                     | (1.5, 3)   | (0, 0), although it crosses into chunk (0, 1) |
 | 9        | 0–1, 4–6                     | (0.5, 5)   | (0, 1)                                        |
 
-Chunk (0, 0) owns instances 4 and 7. Its tile is the union of their bounding boxes, rows 0–2 and
-columns 0–4: one row fewer than the chunk, as no owned instance reaches row 3, and one column more,
-so that instance 7 is complete. Chunk (0, 1) owns instance 9; its tile covers rows 0–1 and columns
-4–6, so the two tiles overlap in rows 0–1 of column 4. `plan_tiles` sorts the instances of each tile
-by id, so `owned_ids` is `[4, 7]` for tile (0, 0).
-
-**Step 4: `_group_tile` for tile (0, 0).** The tile is stitched from both chunks and flattened row
-by row. A binary search (`np.searchsorted`) gives, for each label, the position where it would fit
-in `owned_ids`: 0 for labels up to 4, 1 for 5 to 7, and 2 above 7, clipped to 1, the last
-position. A pixel is owned when the id at that position is its label:
+The tile of each chunk is the union of the bounding boxes of the instances it owns. Drawn on the
+whole mask, with the pixels outside the tile left blank:
 
 ```text
-tile of the mask:
+tile (0, 0): rows 0–2, columns 0–4          blank: outside the tile
 
-  4  4  ·  ·  9      ← instance 9 is owned by chunk (0, 1)
+            chunk (0, 0)   │  chunk (0, 1)
+  column    0  1  2  3     │  4  5  6  7
+  row 0     4  4  0  0     │  9
+  row 1     4  4  7  7     │  7
+  row 2     0  0  7  7     │  7
+  row 3                    │
+
+tile (0, 1): rows 0–1, columns 4–6
+
+            chunk (0, 0)   │  chunk (0, 1)
+  column    0  1  2  3     │  4  5  6  7
+  row 0                    │  9  9  9
+  row 1                    │  7  9  9
+  row 2                    │
+  row 3                    │
+```
+
+Tile (0, 0) leaves out row 3, which none of its instances reaches, and takes column 4 from chunk
+(0, 1), so that instance 7 is complete. Tile (0, 1) holds a pixel of instance 7, at row 1, column
+4, which its chunk does not own. The two tiles overlap in rows 0–1 of column 4. `plan_tiles` sorts
+the instances of each tile by id, so `owned_ids` is `[4, 7]` for tile (0, 0).
+
+**Step 4: `_group_tile` for tile (0, 0).** Step 4 is the only step that reads the mask. It cuts the
+mask to the tile, from both chunks, and finds the positions of the owned pixels and the instance
+each belongs to; step 5 uses those positions on the image cut to the same tile. The mask in the
+tile is flattened row by row. A binary search (`np.searchsorted`) gives each label a
+`candidate_index`, the index where the label would fit in `owned_ids`: 0 for labels up to 4, 1 for
+5 to 7, and 2 above 7, clipped to 1, the last index. A pixel is owned when the id at that index is
+its label:
+
+```text
+the mask in tile (0, 0):
+
+  4  4  0  0  9      ← instance 9 is owned by chunk (0, 1)
   4  4  7  7  7
-  ·  ·  7  7  7
+  0  0  7  7  7
 
   position          0  1  2  3  4    5  6  7  8  9    10 11 12 13 14
   label             4  4  0  0  9    4  4  7  7  7     0  0  7  7  7
@@ -197,7 +222,7 @@ instance with `sort_by_instance`, and `compute_instance_stats` reads the statist
 values, as the module docstring of `_order_statistics.py` describes:
 
 ```text
-tile of the image:              flattened in the same order:
+the image in tile (0, 0):       flattened in the same order:
 
   10 12  1  2 99                10 12 1 2 99 | 11 13 20 25 21 | 3 4 22 30 24
   11 13 20 25 21
@@ -210,14 +235,42 @@ tile of the image:              flattened in the same order:
 
 The value 99, at position 4, belongs to instance 9 and is not gathered.
 
-**Step 6: collecting the results.** Tile (0, 1) does the same, with the mask on the left and the
-image on the right:
+**Steps 4 and 5 for tile (0, 1).** The same two tasks for the other tile. Its mask holds a pixel of
+instance 7, at row 1, column 4, which chunk (0, 0) owns. The search drops that pixel, so its value
+21 is used only by tile (0, 0), for the median of instance 7.
 
 ```text
-  9  9  9        99 98 97
-  7  9  9        21 96 95
+the mask in tile (0, 1):
+
+  9  9  9
+  7  9  9      ← instance 7 is owned by chunk (0, 0)
+
+  position          0  1  2    3  4  5
+  label             9  9  9    7  9  9
+  candidate_index   0  0  0    0  0  0
+  owned_ids[...]    9  9  9    9  9  9
+  same as label?    ✓  ✓  ✓    ✗  ✓  ✓
+
+  pixel_positions = [0, 1, 2, 4, 5]
+  instance_index  = [0, 0, 0, 0, 0]     0 is instance 9
+  counts          = [5]
 ```
 
-It drops the 7, whose value 21 tile (0, 0) has already gathered, and finds the median 97 of instance
-9 from 99, 98, 97, 96 and 95. The blocks of the two tiles are stacked along the instances: instances
-4, 7 and 9 get the medians 11.5, 23 and 97, as `aggregate_stats(stats_funcs="median")` returns them.
+`owned_ids` is `[9]` here, so `candidate_index` is 0 for every label up to 9. The pixel at position
+3 has label 7, so it also gets `candidate_index` 0, but `owned_ids[0]` is 9, not 7. The pixel is
+dropped, and 3 is missing from `pixel_positions`.
+
+```text
+the image in tile (0, 1):       flattened in the same order:
+
+  99 98 97                      99 98 97 | 21 96 95
+  21 96 95
+
+  values = image[pixel_positions] → [99, 98, 97, 96, 95]
+  sort_by_instance                → [95, 96, 97, 98, 99]
+  compute_instance_stats          → median 97 (instance 9)
+```
+
+**Step 6: collecting the results.** The blocks of the two tiles are stacked along the instances:
+instances 4, 7 and 9 get the medians 11.5, 23 and 97, as `aggregate_stats(stats_funcs="median")`
+returns them.

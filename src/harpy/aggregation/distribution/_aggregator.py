@@ -89,8 +89,8 @@ class DistributionAggregator:
 
     Peak memory per task is about its tile in one channel chunk of the image (the pixels of
     the tile times the channels of the chunk) plus 40 to 45 bytes per owned pixel, or up to
-    70 with ``"mad"``. The task that groups the mask of a tile, once for all its channel
-    chunks, needs about the tile of the mask plus 35 bytes per pixel of the tile.
+    70 with ``"mad"``. The task that groups the mask in a tile, once for all its channel
+    chunks, needs about the mask in the tile plus 35 bytes per pixel of the tile.
 
     Examples
     --------
@@ -299,8 +299,8 @@ class DistributionAggregator:
                 owned_ids,
                 *[mask_blocks[block] for block, _, _ in mask_pieces],
             )
-            # the same tile as for the mask, so that the flat pixel positions of `group` index the tile of the
-            # image; the image may be chunked differently from the mask
+            # the image is cut to the same tile as the mask, so that the flat pixel positions of `group` index
+            # it too; the image may be chunked differently from the mask
             image_pieces = region_pieces(self._image.chunks[1:], plan.region)
             for c, channel_chunk in enumerate(channel_chunks):
                 stats = dask.delayed(_tile_statistics)(
@@ -389,17 +389,17 @@ def _group_tile(
     """
     Group the pixels of the tile by owned instance: their flat positions, instance index, and count.
 
-    The only place where the statistics read the mask. The tile of the mask is flattened with
+    The only place where the statistics read the mask. The mask in the tile is flattened with
     ``reshape(-1)``, row by row (C order: x changes first, then y, then z); `pixel_positions` are the
     positions in `flat` of the pixels whose label is in `owned_ids`, and `instance_index` the
     position of that label in `owned_ids`, as the module docstring of `_order_statistics.py` defines
     it. Background and instances owned by other chunks drop out. For ``owned_ids = [4, 7]``::
 
-        tile of the mask    flat                  pixel_positions   instance_index   counts
+        mask in the tile    flat                  pixel_positions   instance_index   counts
         4  4  0             [4, 4, 0, 7, 9, 7]    [0, 1, 3, 5]      [0, 0, 1, 1]     [2, 2]
         7  9  7
 
-    `_tile_statistics` flattens the tile of the image in the same order, so `pixel_positions` index
+    `_tile_statistics` flattens the image in the tile in the same order, so `pixel_positions` index
     it too.
     """
     flat = assemble_region(shape, dtype, mask_blocks, placements).reshape(-1)
@@ -454,9 +454,9 @@ def _tile_statistics(
         offsets = np.zeros(counts.size, dtype=np.intp)
         np.cumsum(counts[:-1], out=offsets[1:])
         for c in range(n_channels):
-            # `pixel_positions` are flat positions in the tile of the mask (see `_group_tile`). The tile of
-            # the image covers the same pixels and is flattened in the same C order, so this gathers the
-            # values of the owned pixels: value i belongs to instance `instance_index[i]`.
+            # `pixel_positions` are flat positions within the tile (see `_group_tile`). The image, cut to the
+            # same tile, is flattened in the same C order as the mask, so this gathers the values of the
+            # owned pixels: value i belongs to instance `instance_index[i]`.
             values = image[c][pixel_positions]
             n_valid = counts
             if values.dtype.kind == "f":
