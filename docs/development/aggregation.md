@@ -83,30 +83,34 @@ statistics.
 
 {meth}`~harpy.aggregation.DistributionAggregator.aggregate_stats` computes that array, sorts its
 rows by instance id, applies `nan_policy` and returns one DataFrame per statistic.
-{meth}`~harpy.aggregation.DistributionAggregator.aggregate_stats_lazy` returns the array without
-computing it, with the instance ids in tile order; each task applies `nan_policy` when the array
-is computed.
+{meth}`~harpy.aggregation.DistributionAggregator.aggregate_stats_lazy` is for results too large to
+hold in memory: it returns the array without computing it, so that it can be written to disk chunk
+by chunk, for example with {func}`dask.array.to_zarr`. The steps before the Dask graph still run
+when it is called, as the graph needs the tiles. The rows stay in tile order, as sorting them by
+instance id would need the whole array; the method returns the instance id of every row, and the
+name of every statistic along the last axis. Each task applies `nan_policy` when the array is
+computed.
 
 ```mermaid
 flowchart TD
-    call(["aggregate_stats or<br/>aggregate_stats_lazy"]) --> spec["Quantiles to read: the median is q0.5,<br/>the IQR needs q0.25 and q0.75"]
-    spec --> boxes["Bounding box of every instance:<br/>one pass over the mask, computed now"]
-    boxes --> owners["Owner chunk of every instance:<br/>the chunk with its box's midpoint"]
-    owners --> plans["Per chunk that owns instances:<br/>those instances and its tile"]
+    call(["aggregate_stats or<br/>aggregate_stats_lazy"]) --> spec["List the quantiles to read:<br/>q0.5 for the median,<br/>q0.25 and q0.75 for the IQR"]
+    spec --> boxes["Find the bounding box<br/>of every instance: one<br/>pass over the mask,<br/>run right away"]
+    boxes --> owners["Give every instance<br/>to its owner chunk:<br/>the chunk with its<br/>box's midpoint"]
+    owners --> plans["Per chunk that owns<br/>instances: find its<br/>tile (the box around<br/>their bounding boxes)"]
     plans --> tasks
     subgraph tasks ["Dask graph (lazy)"]
         direction LR
-        group["Per tile:<br/>group the tile<br/>of the mask"] --> stats["Per tile and channel chunk:<br/>sort per instance, read the<br/>quantiles (MAD: sort again).<br/>A block of instances ×<br/>channels × statistics"]
+        group["Per tile: find the pixels<br/>of each owned instance<br/>in the mask"] --> stats["Per tile and channel chunk:<br/>sort per instance, read the<br/>quantiles (MAD: sort again)<br/>into a block of instances ×<br/>channels × statistics"]
         stats --> rows["Stack the blocks<br/>of all tiles along<br/>the instances"]
         rows --> array["Join the<br/>channel chunks<br/>along the channels"]
     end
     tasks -- "aggregate_stats" --> compute["Compute, and sort<br/>the rows by instance id"]
-    tasks -- "aggregate_stats_lazy" --> lazy(["Instance ids in tile order,<br/>the lazy array and the names.<br/>Each task applies nan_policy"])
+    tasks -- "aggregate_stats_lazy" --> lazy(["Return the array<br/>uncomputed, to write<br/>to disk: rows in tile<br/>order, with their ids.<br/>Each task applies<br/>nan_policy"])
     compute --> policy{"nan_policy, for<br/>instances with NaN<br/>pixels in a channel"}
-    policy -- "propagate (default)" --> propagate["NaN in that channel,<br/>and a warning"]
-    policy -- "omit" --> omit["Values over the other<br/>pixels, and an info message"]
-    policy -- "raise" --> error[/"ValueError"/]
-    propagate --> frames(["One DataFrame per statistic:<br/>a row per instance,<br/>a column per channel"])
+    policy -- "propagate (default)" --> propagate["Set NaN in that channel,<br/>and warn"]
+    policy -- "omit" --> omit["Use the other pixels,<br/>and log an info message"]
+    policy -- "raise" --> error[/"Raise a ValueError"/]
+    propagate --> frames(["One DataFrame<br/>per statistic: a row<br/>per instance, a column<br/>per channel"])
     omit --> frames
 ```
 

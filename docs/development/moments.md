@@ -105,22 +105,22 @@ applies `nan_policy` and returns one DataFrame per statistic.
 
 ```mermaid
 flowchart TD
-    call(["aggregate_stats"]) --> request["What every chunk<br/>computes: the highest<br/>moment, min, max,<br/>coordinate sums"]
-    request --> batches["The channel chunks<br/>in batches of at most<br/>max_task_bytes"]
+    call(["aggregate_stats"]) --> request["Decide what every chunk<br/>computes: the highest<br/>moment, min, max,<br/>coordinate sums"]
+    request --> batches["Split the channel chunks<br/>into batches of at most<br/>max_task_bytes"]
     batches --> tasks
     subgraph tasks ["Dask graph"]
         direction LR
-        group["Per chunk and batch:<br/>group the pixels of<br/>the mask chunk by label"] --> sums["Per channel chunk:<br/>count, mean, centered<br/>sums, min and max<br/>of every label"]
+        group["Per chunk and batch:<br/>group the pixels of<br/>the mask chunk by label"] --> sums["Per channel chunk:<br/>compute the count, mean,<br/>centered sums, min and<br/>max of every label"]
         sums --> join["Per chunk:<br/>join the batches<br/>along the channels"]
         join --> merge["Merge split_every<br/>partial results at a<br/>time, until one is left"]
     end
-    tasks --> compute["Compute: one<br/>partial result, a row<br/>per label in the mask"]
-    compute --> select["The rows of the<br/>labels in index; if None,<br/>of every label, with 0"]
-    select --> finish["Variance, skewness,<br/>kurtosis, sum and<br/>center of mass from the<br/>counts, means and sums"]
+    tasks --> compute["Compute the graph into<br/>one partial result, a row<br/>per label in the mask"]
+    compute --> select["Take the rows of the<br/>labels in index; if None,<br/>of every label, with 0"]
+    select --> finish["Derive the variance,<br/>skewness, kurtosis,<br/>sum and center of<br/>mass from the counts,<br/>means and sums"]
     finish --> policy{"nan_policy, for<br/>labels with NaN<br/>pixels in a channel"}
-    policy -- "propagate (default)" --> propagate["NaN in that channel,<br/>and a warning"]
-    policy -- "omit" --> omit["Values over the other<br/>pixels, and an info message"]
-    policy -- "raise" --> error[/"ValueError"/]
+    policy -- "propagate (default)" --> propagate["Set NaN in that channel,<br/>and warn"]
+    policy -- "omit" --> omit["Use the other pixels,<br/>and log an info message"]
+    policy -- "raise" --> error[/"Raise a ValueError"/]
     propagate --> frames(["One DataFrame<br/>per statistic: a row<br/>per label of index"])
     omit --> frames
 ```

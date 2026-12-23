@@ -1009,3 +1009,23 @@ In this order, running the focused tests of each step:
 - 2026-12-23: the limit of the lookup table in `_group_labels` checked against the memory of
   `pd.factorize` and kept at 32 bytes per pixel (see the decision under Code layout). The
   `_use_lookup_table` docstring says what the limit costs next to `pd.factorize`.
+- 2026-12-23: docs page `docs/development/moments.md`, how `MomentAggregator` works, linked from
+  the Aggregation section of `docs/contributing.md`. It defines chunk, label, batch and partial
+  result; shows the Dask graph and the whole path in two mermaid diagrams; and follows the mask and
+  image of the `DistributionAggregator` walkthrough through `_group_labels` (the lookup table and
+  its loops), `_chunk_image_stats`, the merge of instance 7 over its two chunks, and the lookup of
+  `index`, with numbers the functions returned. A table compares `_group_labels` with
+  `_group_tile`; a folded note explains the fallback to `pd.factorize`. The note uses GitHub's
+  `> [!NOTE]` with `<details>`, so it folds on GitHub, in the editor and in Sphinx; the MyST
+  extension `alert` is enabled in `docs/conf.py` for it. In `_lookup_group_kernel`, `present` is
+  renamed to `label_counts`. `test_moments.py` (45) passes; the docs build with the same 39
+  warnings, none from the page (40 on a full rebuild, the extra one from the tutorials).
+- 2026-12-23: the main mermaid diagrams of `aggregation.md` and `moments.md` rewritten so that
+  every step is an action that starts with a verb ("Find the bounding box of every instance", "Give
+  every instance to its owner chunk"); the call and its outputs stay rounded, and `nan_policy` stays
+  a diamond. In `aggregation.md`, the diagram now says what a tile is ("find its tile (the box
+  around their bounding boxes)"), and the diagram and row 3 of the step table say "per chunk that
+  owns instances" instead of "per owner chunk", as the page defines an owner chunk only for an
+  instance. The `TilePlan` docstring no longer calls the plan itself the tile. Label lines are at
+  most about 22 characters: Mermaid wraps wider lines and leaves single words on a line of their
+  own. The docs build with the same 39 warnings.
