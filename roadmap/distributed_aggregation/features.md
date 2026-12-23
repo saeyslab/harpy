@@ -874,7 +874,7 @@ In this order, running the focused tests of each step:
 - Distribution statistics read the image a second time, and the labels twice more: quantiles
   cannot be merged from per-chunk partial results.
 - `DistributionAggregator` has no per-task byte budget, unlike `max_task_bytes` of
-  `MomentAggregator`. A task holds the region it reads for every channel of one image chunk, so the
+  `MomentAggregator`. A task holds its tile for every channel of one image chunk, so the
   channel chunking of the image sets its memory.
 - With `depth` not exposed, an instance with a large bounding box is read whole by one task. For
   labels whose instances are scattered over the image, such as pixel-cluster labels, that is the
@@ -1029,3 +1029,24 @@ In this order, running the focused tests of each step:
   instance. The `TilePlan` docstring no longer calls the plan itself the tile. Label lines are at
   most about 22 characters: Mermaid wraps wider lines and leaves single words on a line of their
   own. The docs build with the same 39 warnings.
+- 2026-12-23: the code of `DistributionAggregator` uses the page's terms. The last uses of "region",
+  from the old "read region", are renamed: `TilePlan.region` is `TilePlan.tile`, `region_pieces`
+  is `tile_pieces`, `assemble_region` is `assemble_tile`, and the `instance_table` docstring and
+  the truncation warning say "inside their tile". Block (the NumPy array of one chunk, Dask's word)
+  and piece (the part of one chunk inside a tile) are defined in the module docstring of
+  `_layout.py`, with a `Piece` type. The tasks receive the pieces as they are, instead of the
+  `placements` rebuilt from them; `*mask_blocks` of `_group_tile` and `*image_blocks` of
+  `_tile_statistics` are `*blocks`, described in their docstrings, so `mask_blocks` and
+  `image_blocks` now only name all the blocks in `_build_graph`. `test_distribution.py` and
+  `test_reference.py` (116) pass; the docs build with the same 39 warnings.
+- 2026-12-23: the module docstring of `_layout.py` draws how a tile is stitched from its pieces: the
+  tile of chunk (0, 0) in a mask of 8 × 8 pixels in chunks of 4 × 4, stretched by its one instance
+  into the three other chunks, with its four pieces, a table of their slices within the chunk and
+  within the tile, and the stitched tile. The slices are those `tile_pieces` returns, and the owner
+  chunk and the tile those of `assign_owner_chunks` and `plan_tiles`. The docstrings of
+  `tile_pieces` and `assemble_tile` point to the drawing. The module docstring also states the two
+  relations between tiles and chunks: ownership is one to one (every chunk that owns instances has
+  exactly one tile, which its index names; a chunk that owns none has none), and a tile overlaps
+  its own chunk and possibly others, the chunks of its pieces. On the docs page, the Tile term
+  says the same of ownership, and step 4 of the walkthrough names the two pieces of tile (0, 0).
+  Docstrings and text only; the docs build with the same 39 warnings.
