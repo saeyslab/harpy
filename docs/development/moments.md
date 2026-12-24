@@ -175,10 +175,10 @@ three arrays: `labels`, the labels present, and `counts`, their pixel counts, wi
 label present, 3 here; and `instance_index`, with one entry per pixel, 16 here: the position of the
 pixel's label in `labels`. The labels of chunk (0, 0) run from 0 to 7, so it uses a lookup table
 (`_lookup_group_kernel`) with one entry per id in that range, 8 here: the pixel count of the id, and
-`lookup`, the position of the id in `labels`. A first loop over the pixels fills the counts. A loop over the ids numbers those with a
-count above 0, the labels present, in `lookup`; it is created with `np.empty`, so its other entries
-hold whatever was in memory. A second loop over the pixels reads the instance index of every pixel
-from `lookup`:
+`lookup`, the position of the id in `labels`. A first loop over the pixels fills the counts. A loop
+over the ids numbers those with a count above 0, the labels present, in `lookup`; its other entries
+are never read, because no pixel has those ids. A second loop over the pixels reads the instance
+index of every pixel from `lookup`:
 
 ```text
 the mask in chunk (0, 0):
@@ -197,7 +197,7 @@ the mask in chunk (0, 0):
 
   over the 8 ids: number those with a count above 0, the labels present
 
-  lookup           0  ?  ?  ?  1  ?  ?  2      ? = never written
+  lookup           0  ?  ?  ?  1  ?  ?  2      ? = never read
 
   count per id and lookup: the lookup table, 16 bytes per id, 8 ids here
 
@@ -221,11 +221,11 @@ the mask in chunk (0, 0):
 > pixels.
 >
 > `_use_lookup_table` decides before the table is made. It allows the table when it takes at most
-> 32 bytes per pixel of the chunk, or at most 8 MiB, and the mask is not uint64. Otherwise
-> `_group_labels` calls `pd.factorize(flat, sort=True)`, a hash table of the labels present, whose
-> memory does not depend on their values: about 16 to 20 bytes per pixel. It returns the same
-> three arrays, with the labels in the same order, so the steps after step 1 do not see which
-> method ran:
+> 32 bytes per pixel of the chunk, or at most 8 MiB, the mask is not uint64, and the chunk has
+> fewer than `2**31` pixels, since the table counts in int32. Otherwise `_group_labels` calls
+> `pd.factorize(flat, sort=True)`, a hash table of the labels present, whose memory does not
+> depend on their values: about 16 to 20 bytes per pixel. It returns the same three arrays, with
+> the labels in the same order, so the steps after step 1 do not see which method ran:
 >
 > ```text
 >   labels = [0, 4, 5000000]       counts = [8, 4, 4]
@@ -233,10 +233,10 @@ the mask in chunk (0, 0):
 >   instance_index   1  1  0  0   1  1  2  2   0  0  2  2   0  0  0  0
 > ```
 >
-> With the numba engine, the table is about 3 times as fast for a small label range, and 1.5
-> times near the limit; with it, the grouping needs at most 40 bytes per pixel, about twice as
-> much as with `pd.factorize`. The docstring of `_use_lookup_table` gives the reasoning and more
-> examples.
+> On a chunk of 2048 x 2048 pixels with the numba engine, the table is 4 to 5 times as fast for a
+> small label range, and 1.8 times near the limit; with it, the grouping needs at most 40 bytes
+> per pixel, about twice as much as with `pd.factorize`. The docstring of `_use_lookup_table`
+> gives the reasoning and more examples.
 >
 > </details>
 
