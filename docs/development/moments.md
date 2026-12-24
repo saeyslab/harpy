@@ -175,10 +175,13 @@ three arrays: `labels`, the labels present, and `counts`, their pixel counts, wi
 label present, 3 here; and `instance_index`, with one entry per pixel, 16 here: the position of the
 pixel's label in `labels`. The labels of chunk (0, 0) run from 0 to 7, so it uses a lookup table
 (`_lookup_group_kernel`) with one entry per id in that range, 8 here: the pixel count of the id, and
-`lookup`, the position of the id in `labels`. A first loop over the pixels fills the counts. A loop
-over the ids numbers those with a count above 0, the labels present, in `lookup`; its other entries
-are never read, because no pixel has those ids. A second loop over the pixels reads the instance
-index of every pixel from `lookup`:
+`lookup`, the position of the id in `labels`. A first loop over the pixels fills the counts, in four
+copies: pixel `i` is counted in copy `i % 4`, so that neighbouring pixels with the same label do not
+wait for each other's increment; the comment in `_lookup_group_kernel` draws the copies. A loop over
+the ids adds the copies up into the counts drawn below, and numbers the ids with a count above 0, the
+labels present, in `lookup`, which reuses the second copy; its other entries are never read, because
+no pixel has those ids. A second loop over the pixels reads the instance index of every pixel from
+`lookup`:
 
 ```text
 the mask in chunk (0, 0):
