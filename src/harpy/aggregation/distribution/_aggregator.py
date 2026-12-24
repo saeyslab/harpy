@@ -88,10 +88,13 @@ class DistributionAggregator:
        read from the same sorted values, without a second sort. The mask of a tile is grouped
        once and shared by the channel chunks.
 
-    Peak memory per task is about its tile in one channel chunk of the image (the pixels of
-    the tile times the channels of the chunk) plus 20 to 30 bytes per owned pixel, whichever
-    statistics are requested. The task that groups the mask in a tile, once for all its
-    channel chunks, needs about the mask in the tile plus 21 bytes per pixel of the tile.
+    Peak memory per task is about the image blocks it receives plus 20 to 30 bytes per owned
+    pixel, whichever statistics are requested. In one chunk of channels, a task receives every
+    chunk its tile overlaps, whole, and a tile that crosses a chunk border also stitches a copy
+    of itself from them. Instances smaller than the chunks keep a tile within its chunk and
+    the neighbouring ones, up to 3 chunks per axis (9 in 2D, 27 in 3D); larger instances can
+    stretch it over more. The task that groups the mask in a tile, once for all its channel
+    chunks, needs about the mask blocks of the same chunks plus 21 bytes per pixel of the tile.
 
     Examples
     --------
