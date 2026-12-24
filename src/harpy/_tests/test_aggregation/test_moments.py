@@ -16,15 +16,14 @@ from loguru import logger
 from scipy import ndimage
 
 from harpy.aggregation import MomentAggregator
+from harpy.aggregation._partials import _group_labels, _use_lookup_table
 from harpy.aggregation.moments._aggregator import (
     _channel_batches,
     _chunk_partial,
-    _group_labels,
     _merge,
     _merge_numba,
     _Partial,
     _Request,
-    _use_lookup_table,
 )
 
 STATS = ("sum", "mean", "count", "var", "kurtosis", "skew")

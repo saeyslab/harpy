@@ -27,8 +27,9 @@ The page uses four terms:
   sorted by label, with only the fields that the requested statistics need (`_Request`).
 
 The code is in `src/harpy/aggregation/moments/_aggregator.py`. Its module docstring gives the
-formulas that merge the centered sums and the design choices behind the tasks. The last section
-follows one small mask through these functions.
+formulas that merge the centered sums and the design choices behind the tasks. `_group_labels` and
+`_tree_reduce` are in `src/harpy/aggregation/_partials.py`, to be shared with the histograms of
+`DistributionAggregator`. The last section follows one small mask through these functions.
 
 ## From chunks to partial results
 
