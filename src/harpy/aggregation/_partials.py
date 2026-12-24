@@ -15,9 +15,10 @@ import numpy as np
 import pandas as pd
 from numpy.typing import NDArray
 
-_TABLE_BYTES_PER_ENTRY = 16  # a count and an instance index
+_TABLE_BYTES_PER_ENTRY = 16  # four int32 counts, the second reused as the instance index
 _TABLE_BYTES_PER_PIXEL = 32
 _MIN_TABLE_BYTES = 8 << 20  # 8 MiB
+_MAX_TABLE_PIXELS = (1 << 31) - 1  # the table counts in int32
 
 
 def _use_lookup_table(span: int, n_pixels: int, dtype: np.dtype) -> bool:
@@ -28,15 +29,17 @@ def _use_lookup_table(span: int, n_pixels: int, dtype: np.dtype) -> bool:
     index of the label of each pixel. There are two ways to do that::
 
         lookup table   one count and one instance index per id from the smallest to the largest label:
-                       `span` entries of 16 bytes, read as table[label - smallest label]. With the numba
-                       engine 3 to 4x faster than pd.factorize, still 1.7x near the limit below, and its
-                       kernel releases the GIL; with the numpy engine about 1.5x, as fast near the limit.
+                       `span` entries of 16 bytes, read as table[label - smallest label]. On a block of
+                       2048 x 2048 pixels, with the numba engine 4 to 5x faster than pd.factorize, still
+                       1.8x near the limit below, and its kernel releases the GIL; with the numpy engine
+                       about 1.3x faster, and 0.8x near the limit.
         pd.factorize   a hash table of the labels present: its memory and time do not depend on `span`.
 
     The lookup table is used, unless::
 
         the mask is uint64                    the table computes with int64 ids, where ids of 2**63 and
                                               more wrap
+        n_pixels >= 2**31                     the table counts in int32, as `_lookup_group_kernel` says
         span * 16 bytes                       the table would be large: more bytes than 32 times the
           > max(32 * n_pixels, 8 MiB)         number of pixels, and more than 8 MiB
 
@@ -62,6 +65,8 @@ def _use_lookup_table(span: int, n_pixels: int, dtype: np.dtype) -> bool:
     which 51 are used.
     """
     if dtype.kind == "u" and dtype.itemsize == 8:
+        return False
+    if n_pixels > _MAX_TABLE_PIXELS:
         return False
     return span * _TABLE_BYTES_PER_ENTRY <= max(_TABLE_BYTES_PER_PIXEL * n_pixels, _MIN_TABLE_BYTES)
 
@@ -116,13 +121,53 @@ def _group_labels(mask_block: NDArray, engine: str = "numba") -> tuple[NDArray, 
 
 @numba.njit(nogil=True, cache=True)
 def _lookup_group_kernel(flat, low, span):  # pragma: no cover (compiled)
-    # same result as the np.bincount lookup-table path of _group_labels, without holding the GIL
-    counts = np.zeros(span, dtype=np.int64)
-    for i in range(flat.size):
-        counts[flat[i] - low] += 1
-    lookup = np.empty(span, dtype=np.intp)
+    # Same result as the np.bincount path of _group_labels, without holding the GIL. Three loops:
+    #
+    #   1. over the pixels   count the pixels of every id, in four copies of the counts (below)
+    #   2. over the ids      add the copies up, and number the ids with a count above 0 in `lookup`
+    #   3. over the pixels   instance_index[i] = lookup[flat[i] - low]
+    #
+    # Why four copies. `counts[id] += 1` reads a counter, adds 1 and writes it back. When one of the
+    # few pixels just before used the same counter, the read has to wait for that increment to
+    # finish, so those pixels are counted one at a time; pixels with different counters are counted
+    # in parallel. In a mask, most pixels have the label of the pixel before them, inside an instance
+    # or in the background, so with one array of counts this loop is about 4 times slower than on the
+    # same pixels in random order. Pixel i is counted in row i % 4 of `table` instead, each row a copy
+    # of the counts, so that four consecutive pixels never use the same counter, even inside a run of
+    # one label. Loop 2 adds the rows up into row 0:
+    #
+    #   pixel i    0  1  2  3  4  5  6  7  8
+    #   flat       4  4  4  4  4  4  7  7  7
+    #   row i % 4  0  1  2  3  0  1  2  3  0    (pixel 8 goes through the remainder loop, into row 0)
+    #
+    #                   id 4   id 7
+    #   row 0              2      1     pixels 0, 4, 8
+    #   row 1              2      0     pixels 1, 5
+    #   row 2              1      1     pixels 2, 6
+    #   row 3              1      1     pixels 3, 7
+    #                   -----  -----
+    #   sum, in row 0      6      3     six 4s and three 7s
+    #
+    # The gain depends on how often a pixel repeats a recent label: large for large instances and
+    # background, small for pixel clusters, whose labels change at almost every pixel. Counting once
+    # per run of equal labels was rejected: its branch per pixel is slow when runs are short.
+    #
+    # Memory: the counts are int32, so `_use_lookup_table` allows the table only for blocks of fewer
+    # than 2**31 pixels. Loop 2 reuses row 1 as `lookup`, so the table takes 4 x 4 bytes per id.
+    table = np.zeros((4, span), dtype=np.int32)
+    n_full = flat.size - flat.size % 4
+    for i in range(0, n_full, 4):
+        table[0, flat[i] - low] += 1
+        table[1, flat[i + 1] - low] += 1
+        table[2, flat[i + 2] - low] += 1
+        table[3, flat[i + 3] - low] += 1
+    for i in range(n_full, flat.size):
+        table[0, flat[i] - low] += 1
+    counts = table[0]
+    lookup = table[1]
     k = 0
     for j in range(span):
+        counts[j] += table[1, j] + table[2, j] + table[3, j]
         if counts[j] > 0:
             lookup[j] = k
             k += 1
