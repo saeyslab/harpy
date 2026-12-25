@@ -16,7 +16,7 @@ import pandas as pd
 from numpy.typing import NDArray
 
 _TABLE_BYTES_PER_ENTRY = 16  # four int32 counts, the second reused as the instance index
-_TABLE_BYTES_PER_PIXEL = 32
+_TABLE_BYTES_PER_PIXEL = 8
 _MIN_TABLE_BYTES = 8 << 20  # 8 MiB
 _MAX_TABLE_PIXELS = (1 << 31) - 1  # the table counts in int32
 
@@ -29,10 +29,10 @@ def _use_lookup_table(span: int, n_pixels: int, dtype: np.dtype) -> bool:
     index of the label of each pixel. There are two ways to do that::
 
         lookup table   one count and one instance index per id from the smallest to the largest label:
-                       `span` entries of 16 bytes, read as table[label - smallest label]. On a block of
-                       2048 x 2048 pixels, with the numba engine 4 to 5x faster than pd.factorize, still
-                       1.8x near the limit below, and its kernel releases the GIL; with the numpy engine
-                       about 1.3x faster, and 0.8x near the limit.
+                       `span` entries of 16 bytes, read as table[label - smallest label]. On blocks of
+                       1024 x 1024 to 4096 x 4096 pixels with the numba engine, 2.3x as fast as
+                       pd.factorize for a small label range, 1.6x on 8 threads; with the numpy engine
+                       1.2 to 1.3x.
         pd.factorize   a hash table of the labels present: its memory and time do not depend on `span`.
 
     The lookup table is used, unless::
@@ -40,25 +40,28 @@ def _use_lookup_table(span: int, n_pixels: int, dtype: np.dtype) -> bool:
         the mask is uint64                    the table computes with int64 ids, where ids of 2**63 and
                                               more wrap
         n_pixels >= 2**31                     the table counts in int32, as `_lookup_group_kernel` says
-        span * 16 bytes                       the table would be large: more bytes than 32 times the
-          > max(32 * n_pixels, 8 MiB)         number of pixels, and more than 8 MiB
+        span * 16 bytes                       the table would be large: more bytes than 8 times the
+          > max(8 * n_pixels, 8 MiB)          number of pixels, and more than 8 MiB
 
-    `n_pixels` is the number of pixels in the block. A table costs memory and time once, in proportion to
-    `span`, and saves time on every pixel, so it only pays off when there are enough pixels to use it. The
-    limit of 32 bytes per pixel therefore grows with the block: the table may be as large as a few of the
-    arrays the task holds already, which take 8 bytes per pixel each. With `instance_index`, the grouping then
-    needs at most 40 bytes per pixel, about twice as much as with pd.factorize, which needed 16 to 20 bytes
-    per pixel in measurements. The 8 MiB floor always allows a cheap table, so that a small block can use one
-    too::
+    `n_pixels` is the number of pixels in the block. A table costs memory and time in proportion to `span`,
+    and saves time on every pixel, so it only pays off when there are enough pixels to use it. The limit of
+    8 bytes per pixel therefore grows with the block. At the limit, the table is as large as
+    `instance_index`, so the grouping needs at most 16 bytes per pixel, never more than with pd.factorize,
+    which needed 16 to 20 bytes per pixel in measurements; and the table is still 1.8x as fast with the
+    numba engine, 1.2 to 1.5x on 8 threads, and 1.1 to 1.2x with the numpy engine. At 32 bytes per pixel,
+    it was as fast as pd.factorize on one thread and 1.5x slower on 8. The 8 MiB floor always allows a
+    cheap table, so that a small block can use one too; there it costs at most 0.5 ms more than
+    pd.factorize::
 
-        pixels         smallest, largest label   span        table     max(32 B * pixels, 8 MiB)   method
-        600            0, 12                     13          208 B     8 MiB                       lookup table
-        600            0, 5e6                    5_000_001   76 MiB    8 MiB                       pd.factorize
-        256 x 256      0, 3e5                    300_001     4.6 MiB   8 MiB                       lookup table
-        2048 x 2048    0, 5e6                    5_000_001   76 MiB    128 MiB                     lookup table
+        pixels         smallest, largest label   span        table      max(8 B * pixels, 8 MiB)   method
+        600            0, 12                     13          208 B      8 MiB                      lookup table
+        600            0, 5e6                    5_000_001   76 MiB     8 MiB                      pd.factorize
+        256 x 256      0, 3e5                    300_001     4.6 MiB    8 MiB                      lookup table
+        2048 x 2048    0, 2e6                    2_000_001   30.5 MiB   32 MiB                     lookup table
+        2048 x 2048    0, 5e6                    5_000_001   76 MiB     32 MiB                     pd.factorize
 
-    The second and the fourth row need the same table, but the second builds it to group 600 pixels, the
-    fourth to group 4_194_304.
+    The table of the third row takes 73 bytes per pixel, which the 8 MiB floor allows. The fourth row is
+    near the limit, the fifth beyond it.
 
     Only the smallest and the largest label set `span`, not how many labels the block holds: a 256 x 256
     chunk with background 0 and 50 cells numbered 299_951 to 300_000 needs a table of 300_001 entries, of
@@ -96,7 +99,8 @@ def _group_labels(mask_block: NDArray, engine: str = "numba") -> tuple[NDArray, 
     get an instance index too. Two methods give these arrays, chosen by `_use_lookup_table`: a
     lookup table over the label range of the block, filled in two passes over the pixels (by
     `_lookup_group_kernel` with the numba engine, which releases the GIL), or `pd.factorize` when
-    that range is too large for the block or the mask is uint64. Step 1 of the walkthrough in
+    that range is too large for the block or the mask is uint64 (its instance indices counted by
+    `_count_kernel` with the numba engine). Step 1 of the walkthrough in
     `docs/development/moments.md` draws the lookup table for this block.
     """
     flat = mask_block.reshape(-1)
@@ -116,6 +120,8 @@ def _group_labels(mask_block: NDArray, engine: str = "numba") -> tuple[NDArray, 
         return (present + low).astype(mask_block.dtype), counts[present], lookup[relative]
     # sort=True orders the labels, and their instance indices, as the lookup table does
     instance_index, labels = pd.factorize(flat, sort=True)
+    if engine == "numba":
+        return labels, _count_kernel(instance_index, labels.size), instance_index
     return labels, np.bincount(instance_index, minlength=labels.size), instance_index
 
 
@@ -183,6 +189,27 @@ def _lookup_group_kernel(flat, low, span):  # pragma: no cover (compiled)
     for i in range(flat.size):
         instance_index[i] = lookup[flat[i] - low]
     return labels, label_counts, instance_index
+
+
+@numba.njit(nogil=True, cache=True)
+def _count_kernel(instance_index, n):  # pragma: no cover (compiled)
+    # np.bincount(instance_index, minlength=n) without holding the GIL, for the pd.factorize path of
+    # _group_labels. Pixel i is counted in row i % 4 of `table`, as in loop 1 of _lookup_group_kernel,
+    # whose comment says why. The counts are int64, as this path also takes blocks of 2**31 pixels or
+    # more; `table` takes 4 x 8 bytes per label present.
+    table = np.zeros((4, n), dtype=np.int64)
+    n_full = instance_index.size - instance_index.size % 4
+    for i in range(0, n_full, 4):
+        table[0, instance_index[i]] += 1
+        table[1, instance_index[i + 1]] += 1
+        table[2, instance_index[i + 2]] += 1
+        table[3, instance_index[i + 3]] += 1
+    for i in range(n_full, instance_index.size):
+        table[0, instance_index[i]] += 1
+    counts = np.empty(n, dtype=np.int64)
+    for j in range(n):
+        counts[j] = table[0, j] + table[1, j] + table[2, j] + table[3, j]
+    return counts
 
 
 def _tree_reduce(partials: list, split_every: int, merge: Callable[..., Any]):

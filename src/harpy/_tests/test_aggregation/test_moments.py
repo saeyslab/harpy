@@ -233,6 +233,28 @@ def test_group_labels_matches_unique(dtype, engine):
 @pytest.mark.parametrize(
     ("dtype", "largest_label"),
     [
+        (np.int32, 200),  # lookup table
+        (np.int64, 5_000_000),  # pd.factorize: the label range is too large for a block this small
+        (np.uint64, 2**63 + 5),  # pd.factorize: the mask is uint64
+    ],
+    ids=["lookup table", "sparse labels", "uint64 above 2**63"],
+)
+@pytest.mark.parametrize("engine", ["numba", "numpy"])
+def test_group_labels_counts_runs_and_a_remainder(dtype, largest_label, engine):
+    """Runs of equal labels, as in a mask, over a number of pixels that the four copies of the counts do not divide."""
+    rng = np.random.default_rng(7)
+    run_labels = rng.choice(np.array([0, 3, 7, largest_label], dtype=dtype), size=100)
+    block = np.repeat(run_labels, rng.integers(3, 12, size=100))[: 3 * 7 * 11].reshape(3, 7, 11)  # 231 pixels
+    labels, counts, instance_index = _group_labels(block, engine)
+    expected_labels, expected_index, expected_counts = np.unique(block, return_inverse=True, return_counts=True)
+    np.testing.assert_array_equal(labels, expected_labels)
+    np.testing.assert_array_equal(counts, expected_counts)
+    np.testing.assert_array_equal(instance_index, expected_index.reshape(-1))
+
+
+@pytest.mark.parametrize(
+    ("dtype", "largest_label"),
+    [
         (np.int64, 5_000_000),  # the label range is too large for a lookup table over a block this small
         (np.uint64, 2**63 + 5),  # ids of 2**63 and more wrap in the int64 arithmetic of the lookup table
     ],
@@ -251,15 +273,15 @@ def test_group_labels_without_lookup_table_matches_unique(dtype, largest_label, 
 
 
 def test_use_lookup_table_limits():
-    """The table of 16 bytes per id may take 32 bytes per pixel or 8 MiB, whichever is larger."""
+    """The table of 16 bytes per id may take 8 bytes per pixel or 8 MiB, whichever is larger."""
     dtype = np.dtype(np.int32)
     # a small block: the 8 MiB floor decides
     largest = (8 << 20) // 16
     assert _use_lookup_table(largest, 600, dtype)
     assert not _use_lookup_table(largest + 1, 600, dtype)
-    # a large block: 32 bytes per pixel decides
-    n_pixels = 1 << 20
-    largest = 32 * n_pixels // 16
+    # a large block, 4 times the pixels of the floor: 8 bytes per pixel decides
+    n_pixels = 1 << 22
+    largest = 8 * n_pixels // 16
     assert _use_lookup_table(largest, n_pixels, dtype)
     assert not _use_lookup_table(largest + 1, n_pixels, dtype)
 
@@ -268,6 +290,13 @@ def test_use_lookup_table_never_for_uint64():
     """Ids of 2**63 and more wrap in the int64 arithmetic of the table."""
     assert not _use_lookup_table(1, 600, np.dtype(np.uint64))
     assert _use_lookup_table(1, 600, np.dtype(np.int64))
+
+
+def test_use_lookup_table_never_for_2_31_pixels():
+    """The table counts in int32, so a block of 2**31 pixels or more goes through pd.factorize."""
+    dtype = np.dtype(np.int32)
+    assert _use_lookup_table(1, 2**31 - 1, dtype)
+    assert not _use_lookup_table(1, 2**31, dtype)
 
 
 def test_channel_batches():
