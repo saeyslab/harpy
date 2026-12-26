@@ -733,8 +733,8 @@ cluster of worker processes and an independent review against Dask's best practi
 channels and chunks of 1024²: 22.7 GiB of mask and image, 1,677 tiles, the median of the 4
 channels.
 
-Four changes. The first three were prototyped on the dataset, with medians equal to those of
-today; the fourth was not. For each: what the code does today, what changes, and what that fixes.
+Four changes, all prototyped on the dataset, with medians equal to those of today. For each: what
+the code does today, what changes, and what that fixes.
 The tasks `_group_tile` and `_tile_statistics` keep their work; change 4 only changes the dtype of
 what `_group_tile` returns.
 
@@ -780,9 +780,11 @@ it happens before the pieces are handed to the tiles.
   more pixels than the block, every tile receives the block whole, as today (the guard).
 - Fixes: a block is held until its cut task and one tile have run, not until every tile that needs
   it has; the copies, 9% of a block in the median and 19% at most, until their tiles have run. For
-  the mask and per channel, the tasks receive 1.9 G pixels in all instead of 13.0 G. Measured,
-  with one graph layer: 3.5 GiB instead of 6.2 to 6.7 GiB with threads, and 17.5 GiB sent between
-  the workers of the cluster instead of 45 GiB.
+  the mask and per channel, the tasks receive 2.9 G pixels in all instead of 13.0 G, counting the
+  whole cut for every tile that uses it. Measured, with one graph layer: 3.5 GiB instead of 6.2 to
+  6.7 GiB with threads, and 17.5 GiB sent between the workers of the cluster instead of 45 GiB. The
+  guard never applies on the dataset; on chunks small for their cells, it keeps every block from
+  sending more as a cut than whole (see its decision).
 
 For example, in a row of three chunks, tile 1 holds the instances that chunk 1 owns; some cross
 the borders, so the tile reaches into chunks 0 and 2:
@@ -837,8 +839,13 @@ proposed:  _tile_statistics (0, 0) --> aggregate_stats, which puts each chunk in
   than the 7.6 GiB of the mask, and up to 15 MiB per tile. Every `_tile_statistics` task of the
   tile receives them; on a cluster, each one on another worker receives a copy.
 - Proposed: int32 for tiles of fewer than 2³¹ pixels, int64 otherwise.
-- Fixes: the grouping results take half, 4.6 GiB on the dataset. Not prototyped; the timing task
-  measures how much of the bytes sent between workers they are.
+- Fixes: on the cluster, 7 to 8% less sent between workers, 16.9 to 17.1 GiB instead of 18.2 to
+  18.6 GiB, and 0.1 to 0.4 GiB less memory of the workers; with threads nothing, as only a few
+  grouping results wait at any time. Not the halving it seemed: the grouping results still send
+  4.8 to 4.9 GiB, as more of them travel, 2,238 instead of 1,546. The scheduler runs a task where
+  most of its input bytes are: in int64 the grouping result was often the largest input of a
+  statistics task and drew the task to it; in int32 the whole image block draws more, so fewer
+  image blocks travel and more grouping results do.
 
 ```text
 _group_tile of tile t --> positions, instance indices --+--> _tile_statistics, channel chunk 0
@@ -853,18 +860,21 @@ the end of every band. On a cluster the bands were slower than one compute and s
 to 51 GiB, as each band reads and sends the blocks at its border again. Their byte budget was
 counted on the client, not per worker, and only `aggregate_stats` could use them.
 
-Changes 1 to 3, one after the other, against today and the bands, on the dataset: the
-bounding-box pass included, two to four runs each. The cluster is a `LocalCluster` of 4 worker
-processes × 3 threads, 7 GiB each, on the same machine, so its transfers cost less than over a
-network:
+The changes one after the other, against today and the bands, on the dataset: the bounding-box
+pass included, two to four runs each. The rows up to changes 1 to 3 gave a block whole to the tile
+of its own chunk, the last two to the tile with the largest piece, as proposed, with the guard,
+which does not apply on the dataset. The cluster is a `LocalCluster` of 4 worker processes × 3
+threads, 7 GiB each, on the same machine, so its transfers cost less than over a network:
 
-| Variant                            | Threads: time | Threads: peak RSS | Cluster: time | Cluster: memory of the workers | Cluster: sent between workers |
-| ---------------------------------- | ------------- | ----------------- | ------------- | ------------------------------ | ----------------------------- |
-| today                              | 26.4–30.0 s   | 5.9–7.2 GiB       | 38.1–45.9 s   | 8.2–8.9 GiB                    | 46 GiB                        |
-| bands of 4 rows                    | 21.0–21.9 s   | 1.6–1.7 GiB       | 35.4–40.7 s   | 3.5–3.6 GiB                    | 50–51 GiB                     |
-| one layer                          | 15.4–17.4 s   | 6.2–6.7 GiB       | 24.1–26.9 s   | 8.1–11.8 GiB                   | 45 GiB                        |
-| one layer, pieces                  | 16.0–16.1 s   | 3.5–3.6 GiB       | 23.8–25.4 s   | 6.1–6.2 GiB                    | 17.5–17.9 GiB                 |
-| one layer, pieces, chunks computed | 15.9–18.2 s   | 2.2 GiB           | 25.4–26.3 s   | 4.5–4.6 GiB                    | 17.5–18.2 GiB                 |
+| Variant                                     | Threads: time | Threads: peak RSS | Cluster: time | Cluster: memory of the workers | Cluster: sent between workers |
+| ------------------------------------------- | ------------- | ----------------- | ------------- | ------------------------------ | ----------------------------- |
+| today                                       | 26.4–30.0 s   | 5.9–7.2 GiB       | 38.1–45.9 s   | 8.2–8.9 GiB                    | 46 GiB                        |
+| bands of 4 rows                             | 21.0–21.9 s   | 1.6–1.7 GiB       | 35.4–40.7 s   | 3.5–3.6 GiB                    | 50–51 GiB                     |
+| one layer                                   | 15.4–17.4 s   | 6.2–6.7 GiB       | 24.1–26.9 s   | 8.1–11.8 GiB                   | 45 GiB                        |
+| one layer, pieces                           | 16.0–16.1 s   | 3.5–3.6 GiB       | 23.8–25.4 s   | 6.1–6.2 GiB                    | 17.5–17.9 GiB                 |
+| one layer, pieces, chunks computed          | 15.9–18.2 s   | 2.2 GiB           | 25.4–26.3 s   | 4.5–4.6 GiB                    | 17.5–18.2 GiB                 |
+| the same, largest piece whole, guard        | 16.2–17.1 s   | 2.0–2.2 GiB       | 25.4–29.0 s   | 4.8–4.9 GiB                    | 18.2–18.6 GiB                 |
+| and int32 grouping results (changes 1 to 4) | 16.2–16.4 s   | 2.1–2.3 GiB       | 25.5–28.2 s   | 4.5–4.7 GiB                    | 16.9–17.1 GiB                 |
 
 What the code builds:
 
@@ -989,19 +999,61 @@ Decisions, proposed 2026-12-26, to confirm:
       tile with the largest piece is the tile of the block's own chunk for all but 4 blocks. The
       prototype gave every block whole to that tile, and cut the 37 blocks whose chunk owns no
       instance.
-- [ ] A guard: when the pieces of the other tiles together hold more pixels than the block, every
+- [x] A guard: when the pieces of the other tiles together hold more pixels than the block, every
       tile receives the block whole, as today, and the block has no cut task. Every tile that uses
       a cut receives the whole tuple, so a cut larger than its block would send each of them more
       than the block itself: with instances larger than the chunks, a block reached by k tiles with
       large pieces could send up to (k − 1)² blocks' worth, against k whole blocks today. With the
       guard, no tile receives more from a block than today. On the dataset it does not apply: a
-      cut holds 19% of its block at most.
+      cut holds 19% of its block at most. Prototyped on a crop of 2048² pixels rechunked to 64² and
+      to 32² pixels, where the cells are large for the chunks: without the guard, 190 of 1,024 and
+      468 of 4,096 blocks would send more as a cut than whole, up to 1.6 and 1.8 times; with it
+      none, and the medians equal those of today. Confirmed 2026-12-26.
+
+  For example, the block of chunk 1 in the row of three chunks of change 2: tiles 0 and 2 reach
+  into it, as tile 1 reaches into chunks 0 and 2. With cells small for the chunks, as on the
+  dataset, their pieces are strips, and the cut is kept:
+
+  ```text
+                   block of chunk 1
+              +-------------------------+
+              | a |                 | c |
+              +-------------------------+
+    tile 1:   |=========================|   the largest piece: receives the block whole
+    tile 0:   |===|                         needs a, 5% of the block
+    tile 2:                         |===|   needs c, 5% of the block
+
+    cut of block 1 = (a, c): 10% of the block, not more than 100%: the cut is kept
+    tiles 0 and 2 each receive the whole cut (a, c)
+    received: 1 + 0.1 + 0.1 = 1.2 blocks, against 3 today
+  ```
+
+  With cells large for the chunks, the pieces are large and overlap, and the cut copies the
+  overlap twice, once in each piece:
+
+  ```text
+                   block of chunk 1
+              +-------------------------+
+              |                         |
+              +-------------------------+
+    tile 1:   |=========================|   the largest piece: receives the block whole
+    tile 0:   |=================|           needs a, 70% of the block
+    tile 2:           |=================|   needs c, 70% of the block
+                      \_______/
+                      in both a and c
+
+    cut of block 1 = (a, c): 140% of the block, more than 100%: no cut
+    without the guard, received: 1 + 1.4 + 1.4 = 3.8 blocks, against 3 today
+    with the guard, every tile receives the block whole: 3 blocks, as today
+  ```
+
 - [ ] `_group_tile` returns `pixel_positions` and `instance_index` as int32 when the tile has fewer
-      than 2³¹ pixels, as int64 otherwise. The grouping results are the largest intermediate
-      results: 16 bytes per owned pixel today, 9.2 GiB in all on the dataset, more than the 7.6 GiB
-      of the mask, and up to 15 MiB per tile; int32 halves them. Every statistics task of a tile
-      receives them, on a cluster as a copy when it runs on another worker. How much of the
-      17.5 GiB sent between workers they account for was not measured; the timing task measures it.
+      than 2³¹ pixels, as int64 otherwise. The grouping results take 16 bytes per owned pixel in
+      int64, 9.2 GiB in all on the dataset, more than the 7.6 GiB of the mask, and up to 15 MiB per
+      tile; int32 halves that. Measured on the cluster: 7 to 8% less sent between workers and 0.1
+      to 0.4 GiB less memory; nothing with threads. The grouping results themselves still send 4.8
+      to 4.9 GiB, a quarter of all, as more of them travel (see change 4, and Open). A small gain
+      for a cast, so taken.
 - [ ] Not taken for the pieces: one task per piece, which sends a tile only its own piece but adds
       a task per piece; and `da.overlap` with one depth for every chunk, as one large instance
       would widen every block.
@@ -1045,6 +1097,16 @@ Open:
       practices put the overhead of a task at 200 µs to 1 ms on the scheduler. Channel chunks of
       several channels lower both counts; whether `DistributionAggregator` recommends them, or
       warns about chunks of 1 channel, is open.
+- [ ] Where the traffic between workers goes. Of the 18.2 GiB sent on the cluster with changes 1 to
+      3, from the transfer log of the workers: whole image blocks 7.4 GiB (40%), grouping results
+      4.5 to 4.9 GiB (25%), image cuts 2.9 GiB (16%), whole mask blocks 1.8 to 2.0 GiB (10%) and
+      mask cuts 1.45 GiB (8%). The cuts are a quarter; the rest are whole blocks and grouping results
+      that travel because the reads land on any worker, and nothing keeps the mask and image
+      blocks of a chunk and the tasks of its tile on one worker. Not prototyped: one task per tile
+      that groups the mask and computes every channel chunk, so that no grouping result travels, at
+      the cost of the image blocks of every channel in one task; and placing the tasks of a tile
+      together, which `MomentAggregator` would gain from too (13.6 GiB sent, see the
+      [Log](#log)).
 
 Code:
 
@@ -2034,8 +2096,9 @@ In this order, running the focused tests of each step:
   blocks and chunks computed, and 3.64 GiB today: with pieces it grows by less than the image, but
   it grows. On the dataset, the tile with the largest piece of a block is the tile of the block's
   own chunk for all but 4 of the 1,657 blocks that several tiles read; a cut holds 9% of its block
-  in the median, 19% at most; and for the mask and per channel, the tasks receive 1.9 G pixels
-  instead of 13.0 G. The section Tiles in bands of chunk rows is rewritten as
+  in the median, 19% at most; and for the mask and per channel, the tasks receive 2.9 G pixels
+  instead of 13.0 G (first logged as 1.9 G, which counted each cut once instead of once per tile
+  that receives it; see the last entry). The section Tiles in bands of chunk rows is rewritten as
   [Tiles as one graph layer, with pieces](#tiles-as-one-graph-layer-with-pieces), step 6 of the
   [Implementation order](#implementation-order) points to it, and the pieces leave
   [Out of scope](#out-of-scope).
@@ -2063,3 +2126,41 @@ In this order, running the focused tests of each step:
   chunks of the array; and the grouping results in int32, which was only a decision before. The
   list of today's three costs is removed, as the Today parts of changes 1 and 2 hold it; the bands
   follow the changes, as not taken; and the results table says that it measures changes 1 to 3.
+- 2026-12-26: the int32 grouping results and the guard, prototyped in a scratch script that
+  follows the pseudo code of
+  [Tiles as one graph layer, with pieces](#tiles-as-one-graph-layer-with-pieces): one graph layer,
+  the tile with the largest piece of a block receiving it whole, the chunks computed; with or
+  without the guard, in int64 or int32. Medians equal to those of today in every run. On the
+  dataset, median of the 4 channels, the guard never applies:
+
+  | Variant | Threads: time | Threads: peak RSS | Cluster: time | Cluster: memory of the workers | Cluster: sent between workers | Of which grouping results |
+  | ------- | ------------- | ----------------- | ------------- | ------------------------------ | ----------------------------- | ------------------------- |
+  | int64   | 16.2–17.1 s   | 1.99–2.17 GiB     | 25.4–29.0 s   | 4.76–4.87 GiB                  | 18.2–18.6 GiB                 | 4.5–4.9 GiB, 1,546 sent   |
+  | int32   | 16.2–16.4 s   | 2.13–2.27 GiB     | 25.5–28.2 s   | 4.45–4.68 GiB                  | 16.9–17.1 GiB                 | 4.8–4.9 GiB, 2,238 sent   |
+
+  Two to four runs each; the sent counts are from one run each, with the transfer log of the
+  workers kept whole. With threads int32 changes nothing; on the cluster it sends 7 to 8% less and
+  holds 0.1 to 0.4 GiB less, but the grouping results send as much as before, as more of them
+  travel: the scheduler runs a task where most of its input bytes are, and in int32 the grouping
+  result draws a statistics task less than the whole image block does, so fewer image blocks
+  travel (3,185 instead of 3,754) and more grouping results. Of the 18.2 GiB sent in int64: whole
+  image blocks 7.4 GiB, grouping results 4.5 to 4.9, image cuts 2.9, whole mask blocks 1.8 to 2.0
+  and mask cuts 1.45. The largest-piece rule measures as the own-chunk rule of the entry above.
+
+  The guard, on a crop of 2048² pixels from the middle of the dataset (1,878 cells), rechunked to
+  64² and to 32² pixels, where the cells are large for the chunks. The mask pixels the tasks
+  receive, counting the whole cut for every tile that uses it:
+
+  | Chunks | Without the guard                                                  | With the guard             | Whole blocks, today |
+  | ------ | ------------------------------------------------------------------ | -------------------------- | ------------------- |
+  | 64²    | 17.3 M; 190 of 1,024 blocks send more than whole, up to 1.61 times | 16.7 M; none (190 guarded) | 21.4 M              |
+  | 32²    | 10.7 M; 468 of 4,096 blocks send more than whole, up to 1.79 times | 10.4 M; none (468 guarded) | 13.6 M              |
+
+  On the 64² crop, with threads and on the cluster, the medians with the guard equal those of
+  `aggregate_stats` today on the same crop; the crop is too small to show a difference in time,
+  memory or traffic (0.25 GiB sent in all). Counting the cuts this way also corrects the pixels the
+  tasks receive on the dataset: 2.9 G per channel and for the mask, not 1.9 G. The spec is
+  updated: change 2 with the 2.9 G and the guard, change 4 and its decision with the measured
+  effect of int32, the decision on the guard with the crop, and a new Open item on where the
+  traffic between workers goes, with two remedies not prototyped: one task per tile for the
+  grouping and every channel chunk, and placing the tasks of a tile together.
