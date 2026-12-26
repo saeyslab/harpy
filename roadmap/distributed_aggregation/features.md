@@ -1059,13 +1059,13 @@ Decisions, proposed 2026-12-26, to confirm:
     with the guard, every tile receives the block whole: 3 blocks, as today
   ```
 
-- [ ] `_group_tile` returns `pixel_positions` and `instance_index` as int32 when the tile has fewer
+- [x] `_group_tile` returns `pixel_positions` and `instance_index` as int32 when the tile has fewer
       than 2³¹ pixels, as int64 otherwise. The grouping results take 16 bytes per owned pixel in
       int64, 9.2 GiB in all on the dataset, more than the 7.6 GiB of the mask, and up to 15 MiB per
       tile; int32 halves that. Measured on the cluster: 7 to 8% less sent between workers and 0.1
       to 0.4 GiB less memory; nothing with threads. The grouping results themselves still send 4.8
       to 4.9 GiB, a quarter of all, as more of them travel (see change 4, and Open). A small gain
-      for a cast, so taken.
+      for a cast, so taken. Confirmed 2026-12-26.
 - [ ] Not taken for the pieces: one task per piece, which sends a tile only its own piece but adds
       a task per piece; and `da.overlap` with one depth for every chunk, as one large instance
       would widen every block.
@@ -1131,7 +1131,9 @@ Code:
       position of their piece in it, from which `assemble_tile` takes the piece; `aggregate_stats`
       computes the chunks. The comment in `_build_graph` on blocks as separate arguments goes.
 - [ ] `_group_tile` returns int32 positions and index for tiles of fewer than 2³¹ pixels, with the
-      dtype from a small helper; `sort_by_instance` then compiles once more, for int32 indices.
+      dtype from a small helper. `_tile_statistics` and `sort_by_instance` take int32 as they are:
+      the image is indexed with the positions in NumPy, and `sort_by_instance` converts the index
+      to uint64 before its numba sort, so nothing compiles again.
 - [ ] Check that the oldest Dask that Harpy's dependencies allow has `dask.task_spec`.
 - [ ] Class Notes: the peak-memory paragraph. A task receives whole the blocks of which its tile
       has the largest piece, and copies of its pieces of the others; a cut task holds its block and
@@ -2188,3 +2190,10 @@ In this order, running the focused tests of each step:
   receive and who receives mask block 0, with a line under the drawing for tiles 0 and 2. Its
   rows now say that a tile receives the whole cut and takes its strip from it, and the paragraph
   below keeps only that tiles 1 and 2 have the largest pieces of their own blocks.
+- 2026-12-26: in [Tiles as one graph layer, with pieces](#tiles-as-one-graph-layer-with-pieces),
+  the int32 grouping results confirmed, the second of its decisions: a cast and a small helper
+  for the dtype, int64 kept for tiles of 2³¹ pixels or more, for 7 to 8% less sent between the
+  workers of a cluster. Its code task said that `sort_by_instance` would compile once more for
+  int32 indices; it does not, as it converts the index to uint64 in NumPy before its numba sort,
+  and `_tile_statistics` indexes the image with the positions in NumPy, so both take int32 as
+  they are. The prototype ran them unchanged on int32 grouping results, with equal medians.
