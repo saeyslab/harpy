@@ -796,18 +796,30 @@ the borders, so the tile reaches into chunks 0 and 2:
   +-----------+    +-----------+    +-----------+
 
 tile 1 = A + B + C: A is a strip of chunk 0, B most of chunk 1, C a strip of chunk 2
+tile 0 holds the instances that chunk 0 owns, and tile 2 those of chunk 2 (not drawn)
 ```
 
-| Task                                                                 | Today, it receives                                                                           | With the cuts, it receives                                                                                                 |
-| -------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `_group_tile` of tile 1, once for all channel chunks                 | mask blocks 0, 1 and 2, whole                                                                | the copy of strip A from the cut of mask block 0, mask block 1 whole, and the copy of strip C from the cut of mask block 2 |
-| `_tile_statistics` of tile 1, one per channel chunk c                | the result of `_group_tile` of tile 1, and image blocks 0, 1 and 2 of channel chunk c, whole | the result of `_group_tile` of tile 1, and of channel chunk c: the copy of A, image block 1 whole, and the copy of C       |
-| `_group_tile` of tile 0                                              | mask block 0 whole, and mask block 1 whole if tile 0 reaches into chunk 1                    | mask block 0 whole, and the copy of its strip of chunk 1 if it reaches into it                                             |
-| `_cut` of mask block 0, and of image block 0 per channel chunk (new) |                                                                                              | that block; it returns copies of the strips of it that tile 1 and the other tiles reaching into chunk 0 need               |
+What the tasks of tile 1 receive:
 
-Today, mask block 0 goes whole to the tasks of tile 0, of tile 1 and of every other tile that
-reaches into chunk 0. With the cuts, it goes whole only to its cut task and to the tile with the
-largest piece of it, here tile 0; tile 1 has the largest piece of block 1, and tile 2 that of
+| Task                                                  | Today, it receives                                                                           | With the cuts, it receives                                                                                                                                                                       |
+| ----------------------------------------------------- | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `_group_tile` of tile 1, once for all channel chunks  | mask blocks 0, 1 and 2, whole                                                                | the cut of mask block 0, and takes strip A from it; mask block 1 whole; and the cut of mask block 2, and takes strip C from it                                                                   |
+| `_tile_statistics` of tile 1, one per channel chunk c | the result of `_group_tile` of tile 1, and image blocks 0, 1 and 2 of channel chunk c, whole | the result of `_group_tile` of tile 1, and of channel chunk c: the cut of image block 0, and takes strip A from it; image block 1 whole; and the cut of image block 2, and takes strip C from it |
+
+Who receives mask block 0:
+
+| Task                                                        | Today, it receives | With the cuts, it receives                                                                          |
+| ----------------------------------------------------------- | ------------------ | --------------------------------------------------------------------------------------------------- |
+| `_cut` of mask block 0 (new)                                |                    | the block whole; it returns copies of the strips that the other tiles need, here strip A for tile 1 |
+| `_group_tile` of tile 0                                     | the block whole    | the block whole: tile 0 has the largest piece of it                                                 |
+| `_group_tile` of tile 1                                     | the block whole    | the cut, and takes strip A from it                                                                  |
+| `_group_tile` of every other tile that reaches into chunk 0 | the block whole    | the cut, and takes its own strip from it                                                            |
+
+Image block 0 goes the same way, once per channel chunk: to its own cut task, whole to
+`_tile_statistics` of tile 0, and as the cut to `_tile_statistics` of tile 1 and of the other tiles
+that reach into chunk 0.
+
+Likewise, tile 1 has the largest piece of block 1 and receives it whole, and tile 2 that of
 block 2.
 
 **Change 3: `aggregate_stats` computes the chunks of the array, not the array.**
@@ -2164,3 +2176,15 @@ In this order, running the focused tests of each step:
   effect of int32, the decision on the guard with the crop, and a new Open item on where the
   traffic between workers goes, with two remedies not prototyped: one task per tile for the
   grouping and every channel chunk, and placing the tasks of a tile together.
+
+- 2026-12-26: in [Tiles as one graph layer, with pieces](#tiles-as-one-graph-layer-with-pieces),
+  the guard confirmed, the first of its decisions: it costs a comparison in the cut plan and
+  reuses the path of the block whole, and it keeps every block from sending more than today. Two
+  drawings under it show one block that three tiles reach into: with cells small for the chunks,
+  the cut holds strips, 10% of the block, and is kept; with cells large for the chunks, the pieces
+  overlap, the cut holds 140% of the block, and every tile receives the block whole, as today. In
+  change 2, the table of what each task receives switched halfway from one tile to one block, with
+  a row for tile 0, which the drawing did not show. It is split in two, what the tasks of tile 1
+  receive and who receives mask block 0, with a line under the drawing for tiles 0 and 2. Its
+  rows now say that a tile receives the whole cut and takes its strip from it, and the paragraph
+  below keeps only that tiles 1 and 2 have the largest pieces of their own blocks.
