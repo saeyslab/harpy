@@ -777,7 +777,7 @@ it happens before the pieces are handed to the tiles.
 - Proposed: the tile with the largest piece of a block receives the block whole; every other tile
   that reaches into the block receives a copy of its piece, from the block's cut task. Copies, as a
   NumPy view keeps the whole block in memory. When the pieces of the other tiles together hold
-  more pixels than the block, every tile receives the block whole, as today (the guard).
+  as many pixels as the block or more, every tile receives the block whole, as today (the guard).
 - Fixes: a block is held until its cut task and one tile have run, not until every tile that needs
   it has; the copies, 9% of a block in the median and 19% at most, until their tiles have run. For
   the mask and per channel, the tasks receive 2.9 G pixels in all instead of 13.0 G, counting the
@@ -828,20 +828,28 @@ block 2.
   every chunk into one NumPy array. That task depends on every other task, and with it more memory
   is held, with threads and on a cluster; the independent review traced this to the order in which
   the tasks run.
-- Proposed: one `dask.compute(*stats.to_delayed().ravel())`, still one compute, of the chunks,
-  without the final task; `aggregate_stats` then puts the chunks in place in one NumPy array.
+- Proposed: `stats.persist().compute()`. `persist` computes the chunks, without the final task,
+  and keeps them; `compute` then joins the computed chunks in one NumPy array.
 - Fixes: with the cuts, 2.2 GiB instead of 3.5 GiB with threads, and 4.5 GiB instead of 6.2 GiB on
   the cluster. `aggregate_stats_lazy` returns the array, so how it is computed stays the caller's
-  (see Open).
+  (see Open). Measured first with `dask.compute(*stats.to_delayed().ravel())`, which also leaves
+  out the final task, but whose time grows with the square of the number of chunks: `dask.compute`
+  repacks its many results with a check per result over all of them. On trivial chunks, found by
+  the second independent review: 29.2 s for 53,664 chunks, against 3.0 s with `persist`, which
+  grows linearly. With 40 channels in chunks of 1, the dataset has about 67,000 chunks. On the
+  dataset with the four changes, in the same session, `persist` against `dask.compute` of the
+  chunks: 17.4 s and 1.9 to 2.1 GiB, against 18.7 to 19.3 s and 2.1 to 2.2 GiB, with threads;
+  25.2 to 26.1 s, 3.8 to 3.9 GiB and 16.8 to 16.9 GiB sent, against 25.4 to 25.9 s, 3.9 to 4.0
+  GiB and 16.9 to 17.0 GiB, on the cluster. Medians equal.
 
 ```text
 today:     _tile_statistics (0, 0) --+
            _tile_statistics (0, 1) --+--> final task: one array --> aggregate_stats
            ...                     --+
 
-proposed:  _tile_statistics (0, 0) --> aggregate_stats, which puts each chunk in place
-           _tile_statistics (0, 1) --> aggregate_stats
-           ...
+proposed:  _tile_statistics (0, 0) --> kept by persist --+
+           _tile_statistics (0, 1) --> kept by persist --+--> compute: one array --> aggregate_stats
+           ...                                         --+
 ```
 
 **Change 4: the grouping results in int32.**
@@ -876,7 +884,13 @@ The changes one after the other, against today and the bands, on the dataset: th
 pass included, two to four runs each. The rows up to changes 1 to 3 gave a block whole to the tile
 of its own chunk, the last two to the tile with the largest piece, as proposed, with the guard,
 which does not apply on the dataset. The cluster is a `LocalCluster` of 4 worker processes × 3
-threads, 7 GiB each, on the same machine, so its transfers cost less than over a network:
+threads, 7 GiB each, on the same machine. That is a favourable case, as the second independent
+review pointed out: its transfers cost little time, with more workers a larger share of the inputs
+travels, and its memory is that of all workers together, sampled every 0.5 s, not the peak of one
+worker. Time differences within the spread of the runs count as none. The rows up to the int32 row
+computed the chunks with `dask.compute(*stats.to_delayed().ravel())`; the last row, as proposed,
+with `persist().compute()`, in a later session in which the row above gave 18.7–19.3 s,
+2.1–2.2 GiB, 25.4–25.9 s, 3.9–4.0 GiB and 16.9–17.0 GiB:
 
 | Variant                                     | Threads: time | Threads: peak RSS | Cluster: time | Cluster: memory of the workers | Cluster: sent between workers |
 | ------------------------------------------- | ------------- | ----------------- | ------------- | ------------------------------ | ----------------------------- |
@@ -887,6 +901,7 @@ threads, 7 GiB each, on the same machine, so its transfers cost less than over a
 | one layer, pieces, chunks computed          | 15.9–18.2 s   | 2.2 GiB           | 25.4–26.3 s   | 4.5–4.6 GiB                    | 17.5–18.2 GiB                 |
 | the same, largest piece whole, guard        | 16.2–17.1 s   | 2.0–2.2 GiB       | 25.4–29.0 s   | 4.8–4.9 GiB                    | 18.2–18.6 GiB                 |
 | and int32 grouping results (changes 1 to 4) | 16.2–16.4 s   | 2.1–2.3 GiB       | 25.5–28.2 s   | 4.5–4.7 GiB                    | 16.9–17.1 GiB                 |
+| the same, with `persist().compute()`        | 17.4 s        | 1.9–2.1 GiB       | 25.2–26.1 s   | 3.8–3.9 GiB                    | 16.8–16.9 GiB                 |
 
 What the code builds:
 
@@ -898,7 +913,7 @@ EAGER, on the client, in NumPy: as today, plus the cut plan
             per block b:
               whole[b]    the tile with the largest piece of b, the first on ties
               cut[b]      the slices of b that the other tiles need; empty if one tile needs b,
-                          or if they hold more pixels than b (every tile then gets b whole)
+                          or if they hold as many pixels as b or more (every tile gets b whole)
               sources[t]  per piece of tile t: "block b whole" or "entry k of cut b"
 
 LAZY, one graph layer of these tasks, wrapped in one dask array
@@ -911,11 +926,11 @@ LAZY, one graph layer of these tasks, wrapped in one dask array
   (stats, t, c, 0)    statistics of tile t, channel chunk c: group t, and the image pieces of
                       channel chunk c, from whole blocks and cuts -> owned × channels of c × n_out
   the array: name "stats", chunks (owned per tile, channel chunks, (n_out,)); its chunk (t, c, 0)
-  is task (stats, t, c, 0)
+  is task (stats, t, c, 0); every name ends in one uuid4 per call
 
 COMPUTE
-  aggregate_stats        dask.compute(*stats.to_delayed().ravel()), the chunks put in place in
-                         one array, the rows sorted by id, one DataFrame per statistic
+  aggregate_stats        stats.persist().compute(): one array; the rows sorted by id, one
+                         DataFrame per statistic
   aggregate_stats_lazy   returns (ids in tile order, stats, names), as today
 ```
 
@@ -932,7 +947,7 @@ def plan_cuts(plans, chunks):
     for block, entries in users.items():
         k = argmax(size(in_block) for _, in_block, _ in entries)       # the first on ties
         others = entries[:k] + entries[k + 1 :]
-        if sum(size(in_block) for _, in_block, _ in others) > block_size(block):  # the guard
+        if sum(size(in_block) for _, in_block, _ in others) >= block_size(block):  # the guard
             whole, others = entries, []          # every tile gets the block whole, as today
         else:
             whole = [entries[k]]
@@ -944,6 +959,9 @@ def plan_cuts(plans, chunks):
     return cuts, sources
 
 # lazy, in _build_graph
+token = uuid.uuid4().hex                         # names unique per call (see Decisions)
+cut_mask, cut_image = f"cut-mask-{token}", f"cut-image-{token}"
+group, stats = f"group-{token}", f"stats-{token}"
 mask_cuts, mask_sources = plan_cuts(plans, mask.chunks)
 image_cuts, image_sources = plan_cuts(plans, image.chunks[1:])
 layer = {}
@@ -984,8 +1002,8 @@ def pieces_of(sources, inputs):  # in _group_tile and _tile_statistics, before a
 
 
 # compute, in aggregate_stats
-results = dask.compute(*array.to_delayed().ravel())   # in (t, c) order
-# each result goes to the rows of tile t and the channels of chunk c; the rows are then sorted by id
+values = array.persist().compute()   # the chunks without a final task, then joined in one array
+# the rows are then sorted by id
 ```
 
 Files: [`harpy/aggregation/distribution/_aggregator.py`](../../src/harpy/aggregation/distribution/_aggregator.py),
@@ -1001,6 +1019,14 @@ Decisions, proposed 2026-12-26, to confirm:
       of shape (instances in tile order, channels, statistics), with one chunk per tile and channel
       chunk, as today. Both methods build it. Not taken: tasks written as tuples, the older form,
       which Dask converts to `Task`.
+- [ ] The names of the tasks of the layer, cut, group and statistics, end in one `uuid4` per call
+      of `_build_graph`, as `dask.delayed` names the tasks of today. Two arrays whose tasks share
+      names compute each other's results, without an error: one graph keeps one layer per name,
+      and a distributed scheduler reuses a key that is still in memory. The prototype named them
+      from a `tokenize` of the mask, the image, the statistics and the number of tiles; the second
+      independent review computed two `index` subsets with as many tiles together, and the second
+      array got the values of the first. Not taken: a `tokenize` of every input (the tiles, their
+      owned ids, `nan_policy`, `depth` and the rest), as an input left out fails silently.
 - [ ] Per block of the mask, and per block of the image in each channel chunk, the tile with the
       largest piece of the block receives it whole, the first in plan order on ties. If other tiles
       reach into the block, one cut task copies their pieces (`np.array`, as a view keeps the whole
@@ -1011,16 +1037,18 @@ Decisions, proposed 2026-12-26, to confirm:
       tile with the largest piece is the tile of the block's own chunk for all but 4 blocks. The
       prototype gave every block whole to that tile, and cut the 37 blocks whose chunk owns no
       instance.
-- [x] A guard: when the pieces of the other tiles together hold more pixels than the block, every
-      tile receives the block whole, as today, and the block has no cut task. Every tile that uses
-      a cut receives the whole tuple, so a cut larger than its block would send each of them more
-      than the block itself: with instances larger than the chunks, a block reached by k tiles with
-      large pieces could send up to (k − 1)² blocks' worth, against k whole blocks today. With the
-      guard, no tile receives more from a block than today. On the dataset it does not apply: a
-      cut holds 19% of its block at most. Prototyped on a crop of 2048² pixels rechunked to 64² and
-      to 32² pixels, where the cells are large for the chunks: without the guard, 190 of 1,024 and
-      468 of 4,096 blocks would send more as a cut than whole, up to 1.6 and 1.8 times; with it
-      none, and the medians equal those of today. Confirmed 2026-12-26.
+- [x] A guard: when the pieces of the other tiles together hold as many pixels as the block or
+      more, every tile receives the block whole, as today, and the block has no cut task. Every
+      tile that uses a cut receives the whole tuple, so a cut larger than its block would send each
+      of them more than the block itself: with instances larger than the chunks, a block reached
+      by k tiles with large pieces could send up to (k − 1)² blocks' worth, against k whole blocks
+      today. With the guard, no tile receives more from a block than today. On the dataset it does
+      not apply: a cut holds 19% of its block at most. Prototyped on a crop of 2048² pixels
+      rechunked to 64² and to 32² pixels, where the cells are large for the chunks: without the
+      guard, 190 of 1,024 and 468 of 4,096 blocks would send more as a cut than whole, up to 1.6
+      and 1.8 times; with it none, and the medians equal those of today. Confirmed 2026-12-26.
+      "As many or more", not "more", since the second independent review: a cut exactly as large
+      as its block would copy the block and send as much as the block whole.
 
   For example, the block of chunk 1 in the row of three chunks of change 2: tiles 0 and 2 reach
   into it, as tile 1 reaches into chunks 0 and 2. With cells small for the chunks, as on the
@@ -1035,7 +1063,7 @@ Decisions, proposed 2026-12-26, to confirm:
     tile 0:   |===|                         needs a, 5% of the block
     tile 2:                         |===|   needs c, 5% of the block
 
-    cut of block 1 = (a, c): 10% of the block, not more than 100%: the cut is kept
+    cut of block 1 = (a, c): 10% of the block, less than 100%: the cut is kept
     tiles 0 and 2 each receive the whole cut (a, c)
     received: 1 + 0.1 + 0.1 = 1.2 blocks, against 3 today
   ```
@@ -1054,7 +1082,7 @@ Decisions, proposed 2026-12-26, to confirm:
                       \_______/
                       in both a and c
 
-    cut of block 1 = (a, c): 140% of the block, more than 100%: no cut
+    cut of block 1 = (a, c): 140% of the block, 100% or more: no cut
     without the guard, received: 1 + 1.4 + 1.4 = 3.8 blocks, against 3 today
     with the guard, every tile receives the block whole: 3 blocks, as today
   ```
@@ -1069,32 +1097,71 @@ Decisions, proposed 2026-12-26, to confirm:
 - [ ] Not taken for the pieces: one task per piece, which sends a tile only its own piece but adds
       a task per piece; and `da.overlap` with one depth for every chunk, as one large instance
       would widen every block.
-- [ ] `aggregate_stats` computes the chunks with one `dask.compute(*stats.to_delayed().ravel())`
-      and puts them in place in one NumPy array; sorting, the NaN report and the DataFrames stay as
-      today. With threads, that took about 1 s more than computing the chunk keys with the
-      scheduler directly, and held the same memory.
+- [x] `aggregate_stats` computes the array with `stats.persist().compute()`: the chunks without a
+      final task, then joined in one NumPy array; sorting, the NaN report and the DataFrames stay
+      as today. Not taken: `dask.compute(*stats.to_delayed().ravel())` and putting the chunks in
+      place by hand, the first form, which held as much on the dataset but grows with the square
+      of the number of chunks (see change 3); and `stats.compute()`, the plain form, which held
+      1.4 to 1.6 times as much. Confirmed 2026-12-27, as the gain depends on Dask's order, not on
+      its API, but never costs correctness: should Dask's order change, `persist().compute()`
+      falls back to the results and the memory of `stats.compute()`. A code comment says so, and
+      a test checks the shape of the graph (see Tests). The comment, in `aggregate_stats`:
+
+  ```python
+  # Persist, then compute, instead of stats.compute(). compute() adds one task that gathers every
+  # chunk into one array, and Dask then orders the whole graph around that task: with it, the peak
+  # memory was 1.4 to 1.6 times as high in our measurements. persist() computes the chunks as
+  # separate outputs, without that task, and the compute() after it only joins the chunks it kept.
+  # dask.compute(*stats.to_delayed().ravel()) also leaves the task out, but its time grows with the
+  # square of the number of chunks (tiles x channel chunks). The gain comes from Dask's ordering,
+  # not from its API: if it goes, this still gives the results and the memory of stats.compute().
+  # test_aggregate_stats_without_final_task fails when the task comes back.
+  ```
+
 - [ ] `aggregate_stats_lazy` returns the array, as today; how it is computed is the caller's.
-- [ ] No bands, priorities or other ordering hints: none is needed on the dataset. See Open.
 - [ ] With `depth`, nothing else changes: the pieces follow the tiles.
 
 Open:
 
-- [ ] Memory on larger images. With the top half of the dataset, the peak with threads was
-      1.63 GiB, against 2.18 GiB for the whole: it grows, by less than the image. The timing task
-      measures an image twice as wide. If memory grows in proportion there, ordering hints in the
-      one graph come next: chaining the rows of tiles, which held the fewest blocks of the
-      single-graph shapes in the small copy of the review, or `dask.annotate(priority=...)`, which
-      a distributed scheduler follows and the threaded one does not. Bands come last, and on a
-      cluster as futures with a few bands in flight.
+- [ ] Memory on larger images, and whether an order is needed. Proposed at first as a decision:
+      no bands, priorities or other ordering hints, as none was needed on the dataset. The second
+      independent review found that, in Dask's order, the memory held grows with the area of the
+      image. On synthetic grids of chunks of 64² pixels, 1 channel, the image blocks held at the
+      peak:
+
+  | Grid of chunks         | Order of the threaded scheduler | `dask.order`, followed strictly | Row by row, each block read when first needed |
+  | ---------------------- | ------------------------------- | ------------------------------- | --------------------------------------------- |
+  | 32 × 32                | 127                             | 733                             | 219                                           |
+  | 64 × 32, twice as tall | 230                             | 1,298                           | 215                                           |
+  | 64 × 64                |                                 | 2,464, 20% of all               | 443                                           |
+
+  Only the order row by row is bounded, by the width of a row. The threaded scheduler runs the
+  tasks that became ready last first, and a distributed scheduler follows the priorities of
+  `dask.order` strictly, which may be why the cluster held 4.5 GiB against 2.2 GiB with threads.
+  On the dataset, the top half held 1.63 GiB with threads, against 2.18 GiB for the whole. The
+  timing task measures an image twice as wide and one twice as tall. If memory grows in proportion
+  there, an order comes next: chaining the rows of tiles, which held the fewest blocks of the
+  single-graph shapes in the small copy of the first review, or `dask.annotate(priority=...)`,
+  which a distributed scheduler follows and the threaded one does not. The second review expects
+  priorities on our layer not to help on a cluster, as the reads are in the layers of the caller
+  and a distributed scheduler queues them by their own priority (not checked). Bands come last,
+  and on a cluster as futures with a few bands in flight. No reason to hold back the four changes:
+  on the dataset, today's tile path holds more.
+
 - [ ] The memory of `aggregate_stats_lazy`. Computed with `compute()`, the array held 3.5 GiB,
       against 2.2 GiB for its chunks, with threads. `dask.array.to_zarr` also computes arrays, one
       per write (`dask.compute` in `da.store`), each with a final task over its chunks, so it may
-      hold as much. The timing task measures it, and the docstring says what it finds.
+      hold as much. The second independent review measured it on synthetic grids, in the order of
+      the threaded scheduler: `da.store` held 1.4 to 1.6 times as much as the chunks computed (179
+      against 127 blocks, and 344 against 221). The timing task measures it on the dataset, and
+      the docstring says what it finds; also open: whether the docstring suggests `persist()`
+      first, as the statistics of every instance fit in memory where the image does not.
 - [ ] When a block is freed. A block that a tile receives whole stays in memory until its cut task
       and that tile have both run, and Dask's order may run that tile late: probably most of what
       remains of the memory, 2.2 GiB with threads. Not prototyped: cutting every piece, the largest
       too, so that a block is freed right after its cut, at the cost of one more copy of nearly
-      every block. Decided with the image twice as wide, together with the first item.
+      every block. Decided with the images twice as wide and twice as tall, together with the
+      first item.
 - [ ] Dask arrays as expressions. `da.Array(graph, name, chunks, dtype)` builds an array from a
       `HighLevelGraph`, the old way. In the locked dask 2026.11.0 the expression mode of dask
       arrays, the setting `array.query-planning`, is off by default, and `dask/array/__init__.py`
@@ -1103,12 +1170,22 @@ Open:
       decide: one helper builds the array, so that the switch touches one function, and a test
       runs with the setting on, in a process of its own, as Dask reads it once per process.
       `da.from_delayed` per chunk works in both modes, but brings back a graph layer per chunk.
+      Today's code already needs the old mode: in the expression mode dask arrays have no
+      `to_delayed`, which gives the mask blocks of the bounding-box pass
+      ([`_layout.py`](../../src/harpy/aggregation/distribution/_layout.py)) and the blocks of both
+      arrays in `_build_graph` (checked by the second independent review). So the helper takes
+      the keys of the blocks from `__dask_keys__()`, and the test with the setting on needs the
+      bounding-box pass changed too. There, `from_graph` worked when given the keys of the chunks
+      as one flat list of tuples.
 - [ ] The number of tasks with many channel chunks. One cut task per block and channel chunk: with
       40 channels in chunks of 1 channel on the dataset, about 66,000 cut tasks next to 67,000
       statistics tasks and 1,677 group tasks, twice the 69,000 tasks of today. Dask's best
       practices put the overhead of a task at 200 µs to 1 ms on the scheduler. Channel chunks of
       several channels lower both counts; whether `DistributionAggregator` recommends them, or
-      warns about chunks of 1 channel, is open.
+      warns about chunks of 1 channel, is open. Also open, from the second independent review:
+      whether to skip the image cuts when the blocks of a channel chunk are small, as with threads
+      a cut only lowers the memory held, or to prefer one task per tile over every channel chunk
+      (see the next item).
 - [ ] Where the traffic between workers goes. Of the 18.2 GiB sent on the cluster with changes 1 to
       3, from the transfer log of the workers: whole image blocks 7.4 GiB (40%), grouping results
       4.5 to 4.9 GiB (25%), image cuts 2.9 GiB (16%), whole mask blocks 1.8 to 2.0 GiB (10%) and
@@ -1129,35 +1206,64 @@ Code:
 - [ ] `_aggregator.py`: `_build_graph` builds the layer; a function for the cut tasks;
       `_group_tile` and `_tile_statistics` receive per piece a whole block, or a cut and the
       position of their piece in it, from which `assemble_tile` takes the piece; `aggregate_stats`
-      computes the chunks. The comment in `_build_graph` on blocks as separate arguments goes.
+      computes with `persist().compute()`. The comment in `_build_graph` on blocks as separate
+      arguments goes.
 - [ ] `_group_tile` returns int32 positions and index for tiles of fewer than 2³¹ pixels, with the
       dtype from a small helper. `_tile_statistics` and `sort_by_instance` take int32 as they are:
       the image is indexed with the positions in NumPy, and `sort_by_instance` converts the index
       to uint64 before its numba sort, so nothing compiles again.
-- [ ] Check that the oldest Dask that Harpy's dependencies allow has `dask.task_spec`.
+- [ ] The statistics tasks receive `owned_ids` only under `nan_policy="raise"`, the one place
+      `_tile_statistics` reads them. Each statistics task is stored in the graph with its
+      arguments: on synthetic tiles of 27 ids about 1 KB, so with the 243 ids per tile of the
+      dataset likely about 2 KB, and about 13 MB at 4 channel chunks, above the 10 MB at which a
+      distributed scheduler warns of a large graph (130 MB at 40). As large today.
+- [x] Check that the oldest Dask that Harpy's dependencies allow has `dask.task_spec`. It does:
+      2025.12.0, required by spatialdata 0.7.3 and ome-zarr 0.14.0 (checked by the second
+      independent review). `pyproject.toml` now requires `dask>=2025.12.0` itself, as the code
+      imports `dask.task_spec`.
 - [ ] Class Notes: the peak-memory paragraph. A task receives whole the blocks of which its tile
       has the largest piece, and copies of its pieces of the others; a cut task holds its block and
       the copies.
 - [ ] Timing task, logged here: on the dataset, with threads and on a `LocalCluster` of 4 processes
       × 3 threads, the time, the peak memory and the bytes sent between workers, with the share of
       the grouping results from the transfer log of the workers, against the prototype;
-      `aggregate_stats_lazy` written with `to_zarr`; an image twice as wide, made of the
-      dataset and a copy of it with its labels shifted past the largest id; the 4 channels repeated
-      to 16; and the image chunked differently from the mask.
+      `aggregate_stats_lazy` written with `to_zarr`; an image twice as wide and one twice as tall,
+      made of the dataset and a copy of it with its labels shifted past the largest id; the 4
+      channels repeated to 16; and the image chunked differently from the mask. On the cluster, as
+      the second independent review advised: the bytes sent as a share of the bytes the tasks
+      receive, with 2 and with 4 workers, as with W workers and the reads placed on any worker,
+      about (W − 1)/W of the inputs of a task travel; the peak memory of each worker, not only of
+      all together; and
+      time differences within the spread of the runs count as none. `ru_maxrss` is in bytes on
+      macOS and in KiB on Linux.
 
 Tests:
 
 - [ ] The function of the cut plan, in 2D and 3D: every piece of every tile is a whole block or
       exactly one entry of one cut; every block goes whole to at most one tile, unless the guard
-      applies; a block whose cut would hold more pixels than the block goes whole to every tile
-      and has no cut; a block that one tile needs has no cut; ties go to the first tile; a chunk
-      that owns no instance but that the tiles of its neighbours reach into.
+      applies; a block whose cut would hold more pixels than the block, or exactly as many, goes
+      whole to every tile and has no cut; a block that one tile needs has no cut; ties go to the
+      first tile; a chunk that owns no instance but that the tiles of its neighbours reach into.
 - [ ] The helper of the index dtype: int32 below 2³¹ pixels, int64 from 2³¹ on.
 - [ ] `test_distribution.py` and `test_reference.py` as they are: they compare with scipy in 2D
       and 3D, with the image chunked as the mask and differently, a bar across many chunks,
-      `index`, `depth` and each `nan_policy`.
+      `index`, `depth` and each `nan_policy`. Except the test that calls `_group_tile` with its
+      arguments of today, which follows its new arguments.
 - [ ] The graph of `aggregate_stats_lazy` has one layer besides those of the mask and the image,
       so that a layer per tile does not come back.
+- [ ] Two arrays of `aggregate_stats_lazy` computed together, in one `dask.compute`, each give
+      their own values: from the same mask and image with two values of `nan_policy`, and with
+      two `index` subsets that give as many tiles.
+- [ ] `test_aggregate_stats_without_final_task`: `aggregate_stats` runs the statistics tasks with
+      their chunks as the outputs, and no task over all of them. A scheduler set with
+      `dask.config.set(scheduler=...)` records each call and runs it with `dask.get`; it receives
+      an expression, whose graph `__dask_graph__()` gives. The call in which the statistics tasks
+      run, those with dependencies, asks for every chunk of the array, and no task of its graph
+      depends on all of them. It fails if the code goes back to `stats.compute()`, or if a Dask
+      release adds such a task to `persist`. Checked in a scratch script, on a toy array of 12
+      chunks in dask 2026.11.0: `compute()` made one call, asking for 1 key, of a task over all 12
+      chunks; `persist().compute()` made one call asking for the 12 chunks, without such a task,
+      then one that joins the kept chunks.
 
 Docs:
 
@@ -2197,3 +2303,71 @@ In this order, running the focused tests of each step:
   int32 indices; it does not, as it converts the index to uint64 in NumPy before its numba sort,
   and `_tile_statistics` indexes the image with the positions in NumPy, so both take int32 as
   they are. The prototype ran them unchanged on int32 grouping results, with equal medians.
+- 2026-12-27: a second independent review of
+  [Tiles as one graph layer, with pieces](#tiles-as-one-graph-layer-with-pieces), before
+  implementation, by an agent given the code, the section and the installed Dask, but not this
+  Log. It found no error in the cut plan: results bitwise equal to those of today's
+  `_build_graph` in 2D and 3D, with the image chunked differently from the mask, two channel
+  chunks, `depth` 0 and 3, an `index` subset, float32 with NaN, a bar across many chunks, chunks
+  that own nothing, exact ties and a chunk of size 0, with and without the guard, in int32 and
+  int64. The one layer works with culling, `persist`, `to_delayed`, `da.store` and `to_zarr`, and
+  is the construct that fits: `blockwise` and `map_blocks` cannot give each tile its own blocks,
+  and `map_overlap` needs one depth. Its findings, taken into the section: the task names of the
+  prototype, from a `tokenize` that left out `index`, `nan_policy` and `depth`, collided, and two
+  arrays computed together got each other's values, so a decision gives them a `uuid4`, with a
+  test; `dask.compute(*stats.to_delayed().ravel())` takes a time that grows with the square of
+  the number of chunks, so change 3 uses `persist().compute()`; in Dask's order the memory held
+  grows with the area of the image, so the decision of no ordering hints is back in Open, with
+  the review's table, and the timing task adds an image twice as tall; the cluster numbers are a
+  favourable case, said above the results table, and the timing task measures the bytes sent as
+  a share of those received, with 2 and 4 workers, and the peak of each worker; the guard
+  compares with "as many or more"; today's code already needs the old mode of dask arrays, as it
+  uses `to_delayed`; the statistics tasks receive `owned_ids` only under `"raise"`, as the graph
+  can pass the 10 MB at which a distributed scheduler warns; the test that calls `_group_tile`
+  follows its new arguments; and two questions in Open, on skipping image cuts with many channel
+  chunks and on suggesting `persist()` for `aggregate_stats_lazy`. Not taken into the section:
+  Dask estimates the bytes of a tuple of more than 10 items from a sample of 10
+  (`dask/sizeof.py`), so those of large cuts are estimates, which only steer where tasks run; and
+  the oldest Dask that Harpy's dependencies allow, 2025.12.0 through spatialdata 0.7.3 and
+  ome-zarr 0.14.0, has `dask.task_spec`, while Harpy declares no Dask bound of its own: whether
+  to add `dask>=2025.12.0` is to decide.
+
+  The time of computing many chunks, on trivial chunks with threads (script of the review, rerun):
+
+  | Chunks | `dask.compute(*chunks)` | `x.compute()` | `x.persist().compute()` |
+  | ------ | ----------------------- | ------------- | ----------------------- |
+  | 13,416 | 2.4 s                   | 0.6 s         | 0.8 s                   |
+  | 26,832 | 8.0 s                   | 1.1 s         | 1.4 s                   |
+  | 53,664 | 29.2 s                  |               | 3.0 s                   |
+
+  On the dataset, the prototype with the four changes, two runs of each, alternating; medians
+  equal in every run:
+
+  | Computed with                | Threads: time | Threads: peak RSS | Cluster: time | Cluster: memory of the workers | Cluster: sent between workers |
+  | ---------------------------- | ------------- | ----------------- | ------------- | ------------------------------ | ----------------------------- |
+  | `dask.compute` of the chunks | 18.7, 19.3 s  | 2.15, 2.05 GiB    | 25.9, 25.4 s  | 4.01, 3.90 GiB                 | 16.97, 16.89 GiB              |
+  | `persist().compute()`        | 17.4, 17.4 s  | 2.06, 1.92 GiB    | 25.2, 26.1 s  | 3.89, 3.78 GiB                 | 16.80, 16.89 GiB              |
+
+  The same on the dataset, within the spread of the runs. The cluster held 3.8 to 4.0 GiB in this
+  session, against 4.5 to 4.7 GiB for the same variant in the entry of the int32 prototype.
+
+- 2026-12-27: `pyproject.toml` requires `dask>=2025.12.0` itself, as the code will import
+  `dask.task_spec`; the oldest Dask that spatialdata 0.7.3 and ome-zarr 0.14.0 allow already was
+  2025.12.0, and it has `dask.task_spec`, so the code task of that check is done. `uv.lock` is not
+  updated: it lists the dependencies of the project, and `uv lock` is left to the maintainer; the
+  locked dask 2026.11.0 meets the bound.
+- 2026-12-27: in [Tiles as one graph layer, with pieces](#tiles-as-one-graph-layer-with-pieces),
+  `persist().compute()` in `aggregate_stats` confirmed, after asking whether it is a workaround.
+  It is one, as is `dask.compute(*stats.to_delayed().ravel())`: both leave out the task that
+  `compute()` adds to gather the chunks, around which Dask orders the whole graph. The number of
+  chunks that makes the second slow is not unusual: tiles × channel chunks, with one channel per
+  chunk as in multiplex images, about 67,000 for 40 channels on an image the size of the
+  dataset. `stats.compute()`, the plain form, held 1.4 to 1.6 times as much. Taken, as the gain
+  costs one line and never correctness: should Dask's order change, it falls back to the
+  results and the memory of `stats.compute()`. The decision now holds the code comment that says
+  so, and Tests a test of the shape of the graph, `test_aggregate_stats_without_final_task`: a
+  scheduler that records each call finds that the statistics tasks run with their chunks as the
+  outputs and no task over all of them. Checked in a scratch script on a toy array of 12 chunks:
+  with `compute()` one call asks for 1 key, of a task over all 12 chunks; with
+  `persist().compute()` one call asks for the 12 chunks, without such a task, and a second joins
+  them. The scheduler receives an expression, not a dict, whose graph `__dask_graph__()` gives.

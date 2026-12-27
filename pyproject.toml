@@ -45,6 +45,8 @@ classifiers = [
 dependencies = [
     "anndata>=0.13",
     "spatialdata>=0.7.3",
+    # dask.task_spec, for the graph of DistributionAggregator
+    "dask>=2025.12.0",
     "distributed",
     "scanpy>=1.11.1",
     "scikit-learn>=1.3.1",
