@@ -60,14 +60,15 @@ chunk stays in memory until the last of those tiles has run; on a cluster, each 
 another worker receives a copy of the whole chunk.
 
 The remedy. Per chunk, one tile receives the chunk whole: the tile with the largest piece of it,
-the first in tile order on ties, usually the chunk's own tile. The pieces that the other tiles
-need are copied out of the chunk by one small task, the cut of that chunk. The slices it copies
-are known before the graph is built, from the bounding boxes of the instances, and are written
-into the task; its only input from another task is the chunk, so it can run as soon as the chunk
-is read. It returns the copies keyed by tile; each of the other tiles receives them all and takes
-its own. One cut per chunk, not one task per piece, keeps the number of tasks low. `plan_cuts`
-writes this down as a `ChunkPlan` per chunk; the docstring of `ChunkPlan` works through a row of
-three chunks.
+the first in tile order on ties, usually the chunk's own tile. The largest piece is not cut too: it
+is usually most of the chunk, so its copy would cost nearly a whole chunk more and free little. The
+pieces that the other tiles need are copied out of the chunk by one small task, the cut of that
+chunk. The slices it copies are known before the graph is built, from the bounding boxes of the
+instances, and are written into the task; its only input from another task is the chunk, so it can
+run as soon as the chunk is read. It returns the copies keyed by tile; each of the other tiles
+receives them all and takes its own. One cut per chunk, not one task per piece, keeps the number of
+tasks low. `plan_cuts` writes this down as a `ChunkPlan` per chunk; the docstring of `ChunkPlan`
+works through a row of three chunks.
 
 What it solves. A chunk is held only until its cut and one tile have run, and the other tiles
 receive copies of their strips instead of whole chunks.
