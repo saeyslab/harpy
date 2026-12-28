@@ -80,8 +80,9 @@ _DenseChunks = Literal["auto", "storage"] | int
 # into shards of about _STORED_SHARD_BYTES.
 #
 # The docstrings of the public table writers (write_table and the functions
-# that refer to it) and docs/development/storage.md state this value as 4 MiB;
-# update them if it changes.
+# that refer to it), docs/development/storage.md, and the example of
+# DistributionAggregator.aggregate_stats_lazy, which writes its array with
+# dask.array.to_zarr, state this value as 4 MiB; update them if it changes.
 _STORED_CHUNK_BYTES = 4 * 1024 * 1024
 # _STORED_SHARD_BYTES sets the shards of the matrices Harpy writes to Zarr v3
 # stores while AnnData's auto_shard_zarr_v3 setting is on, its default: as many
