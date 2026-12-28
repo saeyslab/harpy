@@ -6,18 +6,25 @@ aggregator with itself, and check its messages, errors and components.
 """
 
 import math
+import os
 import re
+import subprocess
+import sys
+import textwrap
 from collections import defaultdict
 
+import dask
 import dask.array as da
 import numpy as np
 import pandas as pd
 import pytest
+from dask.core import flatten, get_dependencies
+from dask.utils import key_split
 from loguru import logger
 from scipy import ndimage
 
 from harpy.aggregation import DistributionAggregator
-from harpy.aggregation.distribution._aggregator import _group_tile, _index_dtype
+from harpy.aggregation.distribution._aggregator import _cut, _group_tile, _index_dtype
 from harpy.aggregation.distribution._layout import (
     ChunkPlan,
     assign_owner_chunks,
@@ -201,6 +208,30 @@ def test_invalid_arguments():
             method(nan_policy="ignore")
 
 
+def test_dask_arrays_as_expressions_raise_a_clear_error():
+    # Dask reads 'array.query-planning' once per process, when dask.array is first imported
+    code = textwrap.dedent(
+        """
+        import dask.array as da
+
+        from harpy.aggregation import DistributionAggregator
+
+        assert da.array_expr_enabled(), "DASK_ARRAY__QUERY_PLANNING=True did not turn the setting on"
+        mask = da.ones((8, 8), dtype="int32", chunks=4)
+        DistributionAggregator(mask, mask[None].astype("float32"))
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env={**os.environ, "DASK_ARRAY__QUERY_PLANNING": "True"},
+        capture_output=True,
+        text=True,
+    )
+    last_line = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else ""
+    assert last_line.startswith("NotImplementedError: Dask's setting 'array.query-planning' is on"), result.stderr
+    assert "DASK_ARRAY__QUERY_PLANNING=False" in last_line
+
+
 def test_empty_mask():
     mask = da.zeros((1, 32, 32), dtype=np.int32, chunks=16)
     image = da.ones((2, 1, 32, 32), dtype=np.uint16, chunks=16)
@@ -224,7 +255,7 @@ def test_group_tile_finds_the_owned_pixels(dtype, largest_id):
     owned_ids = np.array([3, 9, largest_id], dtype=dtype)  # 0 is background, 7 is owned by another chunk
     tile = (slice(0, 20), slice(0, 30))  # the whole mask, one chunk
     pixel_positions, instance_index, counts = _group_tile(
-        [((0, 0), tile, tile)], mask.shape, mask.dtype, owned_ids, mask
+        0, [((0, 0), tile, tile)], mask.shape, mask.dtype, owned_ids, mask
     )
     flat = mask.reshape(-1)
     expected_positions = np.flatnonzero(np.isin(flat, owned_ids))
@@ -401,6 +432,154 @@ def test_plan_cuts_never_sends_more_than_whole_chunks(shape, chunks):
             assert with_cuts == before_cuts
     total_with_cuts = sum(with_cuts for _, with_cuts in received.values())
     assert total_with_cuts < sum(before_cuts for before_cuts, _ in received.values())
+
+
+def _assert_dependents_follow_the_plans(graph, dependents, chunk_plans, read_prefix, cut_prefix, tile_keys):
+    """
+    Per chunk, the tasks that depend on its read task, and on its cut task, are those its `ChunkPlan` gives.
+
+    `read_prefix` and `cut_prefix` are the keys of the read and the cut tasks without the chunk index, and
+    `tile_keys[t]` the key of the task of tile t that receives the chunk or its cut.
+    """
+    for chunk, chunk_plan in chunk_plans.items():
+        read_key, cut_key = (*read_prefix, *chunk), (*cut_prefix, *chunk)
+        whole = {tile_keys[t] for t in chunk_plan.whole}
+        if chunk_plan.cut:
+            assert dependents[read_key] == whole | {cut_key}, chunk
+            assert dependents[cut_key] == {tile_keys[t] for t in chunk_plan.cut}, chunk
+        else:
+            assert dependents[read_key] == whole, chunk
+            assert cut_key not in graph, chunk
+
+
+def test_cuts_in_the_graph_of_aggregate_stats_lazy():
+    """
+    What the cuts solve, in the graph: a chunk goes to its cut and to the tiles in `whole`, and nowhere else.
+
+    The only tasks that depend on the read task of a chunk are its cut task and the tiles in `whole`, and every other
+    tile that needs the chunk depends on the cut. As Dask releases a result once all its dependents have run, a chunk
+    is held only until its cut and the tiles in `whole` have run, as "What it solves" in the module docstring of
+    `_layout.py` says. The cut returns, per tile, a copy of its piece that shares no memory with the chunk, so a copy
+    does not keep the chunk in memory. For the mask, whose chunks go to the tasks that group the tiles, and for the
+    image in each channel chunk, whose chunks go to the statistics tasks. The image is chunked differently from the
+    mask, so that its cuts follow plans of their own: with the same chunks, the test would also pass for a graph that
+    cut the image by the plans of the mask.
+    """
+    mask = da.from_array(_synthetic_mask(), chunks=(1, 40, 50))
+    image = da.from_array(_image(mask.shape, n_channels=2, dtype=np.uint16), chunks=(1, 1, 32, 64))
+    _, stats, _ = DistributionAggregator(mask, image).aggregate_stats_lazy(stats_funcs=("median",))
+    graph = dict(stats.__dask_graph__())
+    dependents = defaultdict(set)
+    for key in graph:
+        for dependency in get_dependencies(graph, key):  # also for the chunks of `da.from_array`, stored as arrays
+            dependents[dependency].add(key)
+
+    boxes = compute_instance_boxes(mask)
+    plans = plan_tiles(boxes, assign_owner_chunks(boxes, mask.chunks), np.arange(boxes.ids.size), mask.chunks, None)
+    tiles = [plan.tile for plan in plans]
+    mask_plans, image_plans = plan_cuts(tiles, mask.chunks), plan_cuts(tiles, image.chunks[1:])
+    assert any(chunk_plan.cut for chunk_plan in mask_plans.values())
+    assert any(chunk_plan.cut for chunk_plan in image_plans.values())
+
+    token = stats.name.removeprefix("stats-")
+    group_keys = [(f"group-{token}", t) for t in range(len(tiles))]
+    _assert_dependents_follow_the_plans(graph, dependents, mask_plans, (mask.name,), (f"cut-mask-{token}",), group_keys)
+    for c in range(image.numblocks[0]):
+        stats_keys = [(stats.name, t, c, 0) for t in range(len(tiles))]
+        _assert_dependents_follow_the_plans(
+            graph, dependents, image_plans, (image.name, c), (f"cut-image-{token}", c), stats_keys
+        )
+
+    for array, chunk_plans, channel in ((mask, mask_plans, ()), (image, image_plans, (0,))):
+        for chunk, chunk_plan in chunk_plans.items():
+            if not chunk_plan.cut:
+                continue
+            chunk_array = array.blocks[(*channel, *chunk)].compute()
+            copies = _cut(chunk_array, chunk_plan.cut)
+            assert copies.keys() == chunk_plan.cut.keys()
+            for t, in_chunk in chunk_plan.cut.items():
+                np.testing.assert_array_equal(copies[t], chunk_array[(Ellipsis, *in_chunk)])
+                assert not np.shares_memory(copies[t], chunk_array)
+
+
+def test_aggregate_stats_lazy_adds_one_graph_layer():
+    """The graph of `aggregate_stats_lazy` has one layer besides those of the mask and the image, not one per tile."""
+    mask = da.from_array(_synthetic_mask(), chunks=(1, 48, 48))
+    image = da.from_array(_image(mask.shape, n_channels=2, dtype=np.uint16), chunks=(1, 1, 48, 48))
+    _, stats, _ = DistributionAggregator(mask, image).aggregate_stats_lazy(stats_funcs=("median",))
+    assert stats.numblocks[0] > 1  # several tiles
+    new_layers = stats.dask.layers.keys() - mask.dask.layers.keys() - image.dask.layers.keys()
+    assert new_layers == {stats.name}
+
+
+@pytest.mark.parametrize("differ_in", ["nan_policy", "index"])
+def test_two_arrays_computed_together_keep_their_own_values(differ_in):
+    """
+    Two arrays of `aggregate_stats_lazy`, computed in one `dask.compute`, each give the values they give alone.
+
+    The tasks of each call are named with a uuid4 of their own. Names derived from the mask, the image and the number
+    of tiles alone would be equal for two arrays of the same mask and image with as many tiles, and one array would
+    get the values of the other, without an error. Here the arrays differ in `nan_policy`, or in two `index` subsets
+    with one instance per owner chunk, so with as many tiles.
+    """
+    mask_array = _synthetic_mask()
+    image_array = np.random.default_rng(2).normal(100, 30, size=(2, *mask_array.shape)).astype(np.float32)
+    ids = np.unique(mask_array)[1:]
+    for instance in ids[:5]:
+        image_array[0][tuple(np.argwhere(mask_array == instance)[:2].T)] = np.nan
+    aggregator = DistributionAggregator(
+        mask_dask_array=da.from_array(mask_array, chunks=(1, 48, 48)),
+        image_dask_array=da.from_array(image_array, chunks=(1, 1, 48, 48)),
+    )
+    if differ_in == "nan_policy":
+        kwargs = [{"nan_policy": "propagate"}, {"nan_policy": "omit"}]
+    else:
+        owned = aggregator.instance_table.groupby(["chunk_z", "chunk_y", "chunk_x"])["cell_ID"].agg(list)
+        owned = owned[owned.map(len) >= 2]  # chunks that own two instances or more
+        kwargs = [{"index": np.array([o[0] for o in owned])}, {"index": np.array([o[1] for o in owned])}]
+    arrays = [aggregator.aggregate_stats_lazy(stats_funcs=("median", "mad"), **kw)[1] for kw in kwargs]
+    assert arrays[0].chunks == arrays[1].chunks
+
+    together = dask.compute(*arrays)
+    alone = [array.compute() for array in arrays]
+    assert not np.array_equal(alone[0], alone[1], equal_nan=True)
+    for computed_together, computed_alone in zip(together, alone, strict=True):
+        np.testing.assert_array_equal(computed_together, computed_alone)
+
+
+def test_aggregate_stats_without_final_task():
+    """
+    `aggregate_stats` runs the statistics tasks with their chunks as the outputs, and no task over all of them.
+
+    A scheduler that records each call shows the call in which the statistics tasks run, those with dependencies: it
+    asks for every chunk of the array, and no task of its graph depends on all of them. With `stats.compute()`, one
+    task gathers every chunk into one array, and Dask orders the graph around it, which held more memory (see the
+    comment in `aggregate_stats`). This fails if the code goes back to `stats.compute()`, or if a Dask release adds
+    such a task to `persist`.
+    """
+    mask = da.from_array(_synthetic_mask(), chunks=(1, 48, 48))
+    image = da.from_array(_image(mask.shape, n_channels=2, dtype=np.uint16), chunks=(1, 1, 48, 48))
+    calls = []
+
+    def recording_get(dsk, keys, **kwargs):
+        """Record the graph and the requested keys of each call, then run it synchronously."""
+        graph = dict(dsk.__dask_graph__()) if hasattr(dsk, "__dask_graph__") else dict(dsk)
+        calls.append((graph, set(flatten(keys)) if isinstance(keys, list) else {keys}))
+        return dask.get(dsk, keys, **kwargs)
+
+    with dask.config.set(scheduler=recording_get):
+        DistributionAggregator(mask, image).aggregate_stats(stats_funcs=("median",))
+
+    def statistics_tasks(graph):
+        return {key for key in graph if key_split(key) == "stats" and get_dependencies(graph, key)}
+
+    runs = [(graph, keys) for graph, keys in calls if statistics_tasks(graph)]
+    assert len(runs) == 1
+    graph, keys = runs[0]
+    chunk_keys = statistics_tasks(graph)
+    assert len(chunk_keys) > 2  # several tiles, two channel chunks
+    assert chunk_keys <= keys
+    assert not [key for key in graph if chunk_keys <= get_dependencies(graph, key)]
 
 
 @pytest.mark.parametrize("dtype", [np.bool_, np.uint8, np.int8, np.uint16, np.int16, np.uint32, np.int32, np.float16])

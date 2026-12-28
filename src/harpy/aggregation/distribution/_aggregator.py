@@ -327,15 +327,21 @@ class DistributionAggregator:
             tile 2            |         |   x  x  x
 
         Tile 1 receives chunk (0, 1) whole, ``===``, and the copies of P and R from the cuts of
-        chunks (0, 0) and (0, 2), ``---``. In channel chunk c, its two tasks are::
+        chunks (0, 0) and (0, 2), ``---``. A box is a task, and each arrow into it one of its inputs.
+        In channel chunk c, its two tasks are::
 
-            mask (0, 0) ------> cut-mask (0, 0) -----P---+
-            mask (0, 1) =================================+===> group (1,)
-            mask (0, 2) ------> cut-mask (0, 2) -----R---+         |
-                                                                   |
-            image (c, 0, 0) --> cut-image (c, 0, 0) --P--+         v
-            image (c, 0, 1) =============================+===> stats (1, c, 0)
-            image (c, 0, 2) --> cut-image (c, 0, 2) --R--+
+                                                         +-----------------+
+            mask (0, 0) ------> cut-mask (0, 0) ---P---> |                 |
+            mask (0, 1) ======================= Q =====> |    group (1,)   |
+            mask (0, 2) ------> cut-mask (0, 2) ---R---> |                 |
+                                                         +--------+--------+
+                                                                  |
+                                                                  v
+                                                         +-----------------+
+            image (c, 0, 0) --> cut-image (c, 0, 0) -P-> |                 |
+            image (c, 0, 1) ===================== Q ===> | stats (1, c, 0) |
+            image (c, 0, 2) --> cut-image (c, 0, 2) -R-> |                 |
+                                                         +-----------------+
 
         Every task of the layer, with its inputs; tiles 0 and 2 receive chunks (0, 0) and (0, 2)
         whole::
