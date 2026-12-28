@@ -1176,7 +1176,7 @@ Open:
       every chunk. Decided with the images twice as wide and twice as tall, together with the
       first item. Decided 2026-12-28, with the first item: not for now, the tile with the largest
       piece keeps receiving the chunk whole, as the memory grew far less than the image.
-- [ ] Dask arrays as expressions. `da.Array(graph, name, chunks, dtype)` builds an array from a
+- [x] Dask arrays as expressions. `da.Array(graph, name, chunks, dtype)` builds an array from a
       `HighLevelGraph`, the old way. In the locked dask 2026.11.0 the expression mode of dask
       arrays, the setting `array.query-planning`, is off by default, and `dask/array/__init__.py`
       says: "Eventually, this default will flip to True". Then `da.Array` takes an expression, and
@@ -1190,7 +1190,13 @@ Open:
       helper builds the array, so that the switch touches one function, and the layer takes the
       keys of the chunks from `__dask_keys__()`. Deferred: a test with the setting on, in a
       process of its own as Dask reads the setting once per process, as it needs the bounding-box
-      pass changed too, outside this section.
+      pass changed too, outside this section. Decided 2026-12-28: no support for the mode while it
+      is unfinished, but a clear error. Support for both modes would add code for little gain: it
+      needs the private `from_graph`, and in dask 2026.11 arrays in the mode also lack `.blocks`,
+      and one with unknown chunk sizes fails to compute. `DistributionAggregator.__init__` raises a
+      `NotImplementedError` when `dask.array.array_expr_enabled()` is true, and says how to turn the
+      setting off; `test_dask_arrays_as_expressions_raise_a_clear_error` checks it in a process of
+      its own (see the [Log](#log), 2026-12-28).
 - [ ] The number of tasks with many channel chunks. One cut task per chunk and channel chunk: with
       40 channels in chunks of 1 channel on the dataset, about 66,000 cut tasks next to 67,000
       statistics tasks and 1,677 group tasks, twice the 69,000 tasks of today. Dask's best
@@ -2641,4 +2647,26 @@ In this order, running the focused tests of each step:
   that their copies do not add to its peak: 21.0 bytes per tile pixel again, measured as in the
   entry above, instead of 24.2. The size of the graph, 11 to 12 MiB twice as wide or with 16
   channels, above the 10 MB at which a distributed scheduler warns, joins the Open item on the
-  number of tasks. `test_distribution.py` and `test_reference.py` (137) pass.
+  number of tasks. `test_distribution.py` and `test_reference.py` (137) pass. Later the same day,
+  the example went back to 2¹⁴ rows, with a comment that a chunk takes 64 KiB per channel and
+  statistic: the derivation of 4 MiB drew attention from what the example shows, to persist
+  before writing. The comment in `_storage/_anndata.py` no longer lists it.
+
+- 2026-12-28: in [Tiles as one graph layer, with pieces](#tiles-as-one-graph-layer-with-pieces),
+  the Open item on dask arrays as expressions decided: no support for the mode while it is
+  unfinished, and a clear error instead. With the setting `array.query-planning` on, the
+  aggregator failed at `to_delayed` in the bounding-box pass. A version for both modes, tried in a
+  scratch script, built the bounding-box pass as tasks on the keys of the mask chunks and used
+  `from_graph` with the setting on; it gave the medians of NumPy in both modes on a small
+  synthetic mask. It was left out: it needs `from_graph` of the private module
+  `dask.array._array_expr`, and in dask 2026.11 arrays in the mode also lack `.blocks`, and one
+  with unknown chunk sizes fails to compute. `DistributionAggregator.__init__` now raises a
+  `NotImplementedError` when `dask.array.array_expr_enabled()`, Dask's public check for other
+  libraries, is true. The message says how to turn the setting off before `dask.array` is first
+  imported: the environment variable `DASK_ARRAY__QUERY_PLANNING=False`, or `dask.config.set`.
+  `test_dask_arrays_as_expressions_raise_a_clear_error` turns the setting on in a process of its
+  own, as Dask reads it once per process, and checks the message; it takes about 2.5 s, most of it
+  the import of harpy. The docstring of `_array_from_layer` now says in plainer words why the
+  function exists, names `compute_instance_boxes` as the other place a switch changes, and adds
+  that the aggregator raises until then. `test_distribution.py` and `test_reference.py` (138)
+  pass.
