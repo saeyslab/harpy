@@ -746,7 +746,7 @@ what `_group_tile` returns.
   Building the graph takes 3.5 s, and Dask's optimization of it in `compute` about 9.5 s, of a run
   of 29 to 30 s with 12 threads.
 - Proposed: the same tasks, written straight into one layer of a `HighLevelGraph`, whose tasks
-  refer to the keys of the mask and image blocks, and wrapped in one dask array with one chunk per
+  refer to the keys of the mask and image chunks, and wrapped in one dask array with one chunk per
   tile and channel chunk, as today.
 - Fixes: the graph is built in 0.1 to 0.3 s, and its optimization takes no measurable time. A run
   takes 15 to 17 s instead of 26 to 30 s with threads, and 24 to 27 s instead of 38 to 46 s on the
@@ -762,28 +762,28 @@ today: a graph layer per call                       proposed: one layer for all 
   -> thousands of layers, optimized in compute        -> one dask array, a chunk per (stats, ...)
 ```
 
-**Change 2: cut tasks, so that a tile receives pieces instead of whole blocks.**
+**Change 2: cut tasks, so that a tile receives pieces instead of whole chunks.**
 
-A cut task is a new, small task per block: it runs after the block is read, and copies out the
-pieces of the block that the tiles of other chunks need, as one tuple. The cutting itself is not
-new: today each tile's task cuts its pieces out of whole blocks, in `assemble_tile`. With cut tasks
-it happens before the pieces are handed to the tiles.
+A cut task is a new, small task per chunk: it runs after the chunk is read, and copies out the
+pieces of the chunk that the tiles of other chunks need, returned keyed by tile. The cutting
+itself is not new: today each tile's task cuts its pieces out of whole chunks, in `assemble_tile`.
+With cut tasks it happens before the pieces are handed to the tiles.
 
-- Today: a task receives every block its tile overlaps, whole: up to 9 in 2D, and 65% of the tiles
-  of the dataset overlap 9. A block stays in memory until the last tile that needs it has run, and
-  Dask's order runs neighbouring tiles far apart, so at the peak 28% of the blocks are held: 6.3 to
-  7.2 GiB with threads. Threads share the blocks; on a cluster, each task on another worker
-  receives a copy of every whole block it needs: 46 GiB sent between 4 workers, twice the dataset.
-- Proposed: the tile with the largest piece of a block receives the block whole; every other tile
-  that reaches into the block receives a copy of its piece, from the block's cut task. Copies, as a
-  NumPy view keeps the whole block in memory. When the pieces of the other tiles together hold
-  as many pixels as the block or more, every tile receives the block whole, as today (the guard).
-- Fixes: a block is held until its cut task and one tile have run, not until every tile that needs
-  it has; the copies, 9% of a block in the median and 19% at most, until their tiles have run. For
+- Today: a task receives every chunk its tile overlaps, whole: up to 9 in 2D, and 65% of the tiles
+  of the dataset overlap 9. A chunk stays in memory until the last tile that needs it has run, and
+  Dask's order runs neighbouring tiles far apart, so at the peak 28% of the chunks are held: 6.3 to
+  7.2 GiB with threads. Threads share the chunks; on a cluster, each task on another worker
+  receives a copy of every whole chunk it needs: 46 GiB sent between 4 workers, twice the dataset.
+- Proposed: the tile with the largest piece of a chunk receives the chunk whole; every other tile
+  that reaches into the chunk receives a copy of its piece, from the chunk's cut task. Copies, as a
+  NumPy view keeps the whole chunk in memory. When the pieces of the other tiles together hold
+  as many pixels as the chunk or more, every tile receives the chunk whole, as today (the guard).
+- Fixes: a chunk is held until its cut task and one tile have run, not until every tile that needs
+  it has; the copies, 9% of a chunk in the median and 19% at most, until their tiles have run. For
   the mask and per channel, the tasks receive 2.9 G pixels in all instead of 13.0 G, counting the
   whole cut for every tile that uses it. Measured, with one graph layer: 3.5 GiB instead of 6.2 to
   6.7 GiB with threads, and 17.5 GiB sent between the workers of the cluster instead of 45 GiB. The
-  guard never applies on the dataset; on chunks small for their cells, it keeps every block from
+  guard never applies on the dataset; on chunks small for their cells, it keeps every chunk from
   sending more as a cut than whole (see its decision).
 
 For example, in a row of three chunks, tile 1 holds the instances that chunk 1 owns; some cross
@@ -803,24 +803,24 @@ What the tasks of tile 1 receive:
 
 | Task                                                  | Today, it receives                                                                           | With the cuts, it receives                                                                                                                                                                       |
 | ----------------------------------------------------- | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `_group_tile` of tile 1, once for all channel chunks  | mask blocks 0, 1 and 2, whole                                                                | the cut of mask block 0, and takes strip A from it; mask block 1 whole; and the cut of mask block 2, and takes strip C from it                                                                   |
-| `_tile_statistics` of tile 1, one per channel chunk c | the result of `_group_tile` of tile 1, and image blocks 0, 1 and 2 of channel chunk c, whole | the result of `_group_tile` of tile 1, and of channel chunk c: the cut of image block 0, and takes strip A from it; image block 1 whole; and the cut of image block 2, and takes strip C from it |
+| `_group_tile` of tile 1, once for all channel chunks  | mask chunks 0, 1 and 2, whole                                                                | the cut of mask chunk 0, and takes strip A from it; mask chunk 1 whole; and the cut of mask chunk 2, and takes strip C from it                                                                   |
+| `_tile_statistics` of tile 1, one per channel chunk c | the result of `_group_tile` of tile 1, and image chunks 0, 1 and 2 of channel chunk c, whole | the result of `_group_tile` of tile 1, and of channel chunk c: the cut of image chunk 0, and takes strip A from it; image chunk 1 whole; and the cut of image chunk 2, and takes strip C from it |
 
-Who receives mask block 0:
+Who receives mask chunk 0:
 
-| Task                                                        | Today, it receives | With the cuts, it receives                                                                          |
-| ----------------------------------------------------------- | ------------------ | --------------------------------------------------------------------------------------------------- |
-| `_cut` of mask block 0 (new)                                |                    | the block whole; it returns copies of the strips that the other tiles need, here strip A for tile 1 |
-| `_group_tile` of tile 0                                     | the block whole    | the block whole: tile 0 has the largest piece of it                                                 |
-| `_group_tile` of tile 1                                     | the block whole    | the cut, and takes strip A from it                                                                  |
-| `_group_tile` of every other tile that reaches into chunk 0 | the block whole    | the cut, and takes its own strip from it                                                            |
+| Task                                                        | Today, it receives | With the cuts, it receives                                                                                         |
+| ----------------------------------------------------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------ |
+| `_cut` of mask chunk 0 (new)                                |                    | the chunk whole; it returns copies of the strips that the other tiles need, keyed by tile, here strip A for tile 1 |
+| `_group_tile` of tile 0                                     | the chunk whole    | the chunk whole: tile 0 has the largest piece of it                                                                |
+| `_group_tile` of tile 1                                     | the chunk whole    | the cut, and takes strip A from it                                                                                 |
+| `_group_tile` of every other tile that reaches into chunk 0 | the chunk whole    | the cut, and takes its own strip from it                                                                           |
 
-Image block 0 goes the same way, once per channel chunk: to its own cut task, whole to
+Image chunk 0 goes the same way, once per channel chunk: to its own cut task, whole to
 `_tile_statistics` of tile 0, and as the cut to `_tile_statistics` of tile 1 and of the other tiles
 that reach into chunk 0.
 
-Likewise, tile 1 has the largest piece of block 1 and receives it whole, and tile 2 that of
-block 2.
+Likewise, tile 1 has the largest piece of chunk 1 and receives it whole, and tile 2 that of
+chunk 2.
 
 **Change 3: `aggregate_stats` computes the chunks of the array, not the array.**
 
@@ -864,8 +864,8 @@ proposed:  _tile_statistics (0, 0) --> kept by persist --+
   grouping results wait at any time. Not the halving it seemed: the grouping results still send
   4.8 to 4.9 GiB, as more of them travel, 2,238 instead of 1,546. The scheduler runs a task where
   most of its input bytes are: in int64 the grouping result was often the largest input of a
-  statistics task and drew the task to it; in int32 the whole image block draws more, so fewer
-  image blocks travel and more grouping results do.
+  statistics task and drew the task to it; in int32 the whole image chunk draws more, so fewer
+  image chunks travel and more grouping results do.
 
 ```text
 _group_tile of tile t --> positions, instance indices --+--> _tile_statistics, channel chunk 0
@@ -877,12 +877,12 @@ Not taken: the bands of the first version, one `dask.compute` per band of rows o
 bounded the memory with threads, but Dask's best practices advise against calling `compute` again
 and again: each call waits for the slowest task of its band, so the workers of a cluster idle at
 the end of every band. On a cluster the bands were slower than one compute and sent the most, 50
-to 51 GiB, as each band reads and sends the blocks at its border again. Their byte budget was
+to 51 GiB, as each band reads and sends the chunks at its border again. Their byte budget was
 counted on the client, not per worker, and only `aggregate_stats` could use them.
 
 The changes one after the other, against today and the bands, on the dataset: the bounding-box
-pass included, two to four runs each. The rows up to changes 1 to 3 gave a block whole to the tile
-of its own chunk, the last two to the tile with the largest piece, as proposed, with the guard,
+pass included, two to four runs each. The rows up to changes 1 to 3 gave a chunk whole to its own
+tile, the last two to the tile with the largest piece, as proposed, with the guard,
 which does not apply on the dataset. The cluster is a `LocalCluster` of 4 worker processes × 3
 threads, 7 GiB each, on the same machine. That is a favourable case, as the second independent
 review pointed out: its transfers cost little time, with more workers a larger share of the inputs
@@ -909,22 +909,22 @@ What the code builds:
 EAGER, on the client, in NumPy: as today, plus the cut plan
   mask --one pass--> boxes --> owner chunks --> plans: per tile t, its owner chunk, its slices
                                                 and its owned ids
-  plans --> cut plan, for the chunks of the mask and for the spatial chunks of the image;
-            per block b:
-              whole[b]    the tile with the largest piece of b, the first on ties
-              cut[b]      the slices of b that the other tiles need; empty if one tile needs b,
-                          or if they hold as many pixels as b or more (every tile gets b whole)
-              sources[t]  per piece of tile t: "block b whole" or "entry k of cut b"
+  plans --> cut plan, for the chunks of the mask and for the spatial chunks of the image:
+            per chunk b, a ChunkPlan
+              whole       the tiles that receive b whole: the one with the largest piece of b,
+                          the first on ties; or every tile that needs b, if one tile needs it or
+                          if the pieces of the others hold as many pixels as b or more (the guard)
+              cut         per other tile t, the slices of its piece of b; empty: no cut task
 
 LAZY, one graph layer of these tasks, wrapped in one dask array
-  (mask, *b)          read mask block b                     da.from_zarr; not in the layer
-  (image, c, *b)      read image block b, channel chunk c   da.from_zarr; not in the layer
-  (cut-mask, *b)      cut of mask block b, if cut[b]        -> a tuple of copies, one per entry
-  (cut-image, c, *b)  cut of image block b, channel chunk c, if cut[b] of the image
-  (group, t)          group of tile t: its mask pieces, from whole blocks and cuts
+  (mask, *b)          read mask chunk b                     da.from_zarr; not in the layer
+  (image, c, *b)      read image chunk b, channel chunk c   da.from_zarr; not in the layer
+  (cut-mask, *b)      cut of mask chunk b, if its cut is not empty -> {t: copy of the piece of t}
+  (cut-image, c, *b)  cut of image chunk b, channel chunk c, if its cut is not empty
+  (group, t)          group of tile t: its mask pieces, from whole chunks and cuts
                       -> pixel positions, instance index, counts
   (stats, t, c, 0)    statistics of tile t, channel chunk c: group t, and the image pieces of
-                      channel chunk c, from whole blocks and cuts -> owned × channels of c × n_out
+                      channel chunk c, from whole chunks and cuts -> owned × channels of c × n_out
   the array: name "stats", chunks (owned per tile, channel chunks, (n_out,)); its chunk (t, c, 0)
   is task (stats, t, c, 0); every name ends in one uuid4 per call
 
@@ -938,67 +938,64 @@ In pseudo code, where `Task(...)` stands for `Task(key, ...)` with the key it is
 
 ```python
 # eager, NumPy only (new, in _layout.py); called for the mask and for the image
-def plan_cuts(plans, chunks):
-    users = defaultdict(list)                   # block -> [(t, in_block, in_tile)], plan order
-    for t, plan in enumerate(plans):
-        for block, in_block, in_tile in tile_pieces(chunks, plan.tile):
-            users[block].append((t, in_block, in_tile))
-    cuts, sources = {}, defaultdict(list)
-    for block, entries in users.items():
-        k = argmax(size(in_block) for _, in_block, _ in entries)       # the first on ties
-        others = entries[:k] + entries[k + 1 :]
-        if sum(size(in_block) for _, in_block, _ in others) >= block_size(block):  # the guard
-            whole, others = entries, []          # every tile gets the block whole, as today
+def plan_cuts(tiles, chunks):
+    users = defaultdict(list)                   # chunk -> [(t, in_chunk)], in tile order
+    for t, tile in enumerate(tiles):
+        for chunk, in_chunk, _ in tile_pieces(chunks, tile):
+            users[chunk].append((t, in_chunk))
+    chunk_plans = {}
+    for chunk, chunk_users in users.items():
+        sizes = [size(in_chunk) for _, in_chunk in chunk_users]
+        k = sizes.index(max(sizes))                                     # the first on ties
+        others = chunk_users[:k] + chunk_users[k + 1 :]
+        if not others or sum(sizes) - sizes[k] >= chunk_size(chunk):    # one tile, or the guard
+            chunk_plans[chunk] = ChunkPlan(whole=tuple(t for t, _ in chunk_users), cut={})
         else:
-            whole = [entries[k]]
-        cuts[block] = [in_block for _, in_block, _ in others]          # empty: no cut task
-        for t, in_block, in_tile in whole:
-            sources[t].append((block, None, in_block, in_tile))        # the whole block
-        for entry, (t, in_block, in_tile) in enumerate(others):
-            sources[t].append((block, entry, in_block, in_tile))       # an entry of the cut
-    return cuts, sources
+            chunk_plans[chunk] = ChunkPlan(whole=(chunk_users[k][0],), cut=dict(others))
+    return chunk_plans
 
 # lazy, in _build_graph
 token = uuid.uuid4().hex                         # names unique per call (see Decisions)
 cut_mask, cut_image = f"cut-mask-{token}", f"cut-image-{token}"
 group, stats = f"group-{token}", f"stats-{token}"
-mask_cuts, mask_sources = plan_cuts(plans, mask.chunks)
-image_cuts, image_sources = plan_cuts(plans, image.chunks[1:])
+tiles = [plan.tile for plan in plans]
+mask_plans, image_plans = plan_cuts(tiles, mask.chunks), plan_cuts(tiles, image.chunks[1:])
 layer = {}
-for b, slices in mask_cuts.items():
-    if slices:
-        layer[(cut_mask, *b)] = Task(_cut, TaskRef((mask.name, *b)), slices)
+for b, chunk_plan in mask_plans.items():
+    if chunk_plan.cut:
+        layer[(cut_mask, *b)] = Task(_cut, TaskRef((mask.name, *b)), chunk_plan.cut)
 for c in range(n_channel_chunks):
-    for b, slices in image_cuts.items():
-        if slices:
-            layer[(cut_image, c, *b)] = Task(_cut, TaskRef((image.name, c, *b)), slices)
-for t, plan in enumerate(plans):
+    for b, chunk_plan in image_plans.items():
+        if chunk_plan.cut:
+            layer[(cut_image, c, *b)] = Task(_cut, TaskRef((image.name, c, *b)), chunk_plan.cut)
+for t, tile in enumerate(tiles):
+    mask_pieces, image_pieces = tile_pieces(mask.chunks, tile), tile_pieces(image.chunks[1:], tile)
     layer[(group, t)] = Task(
-        _group_tile, shape[t], owned_ids[t], mask_sources[t],
-        *refs(mask_sources[t], block=(mask.name,), cut=(cut_mask,)),
+        _group_tile, t, shape[t], owned_ids[t], mask_pieces,
+        *refs(t, mask_pieces, mask_plans, whole=(mask.name,), cut=(cut_mask,)),
     )
     for c in range(n_channel_chunks):
         layer[(stats, t, c, 0)] = Task(
-            _tile_statistics, TaskRef((group, t)), ..., image_sources[t],
-            *refs(image_sources[t], block=(image.name, c), cut=(cut_image, c)),
+            _tile_statistics, t, TaskRef((group, t)), ..., image_pieces,
+            *refs(t, image_pieces, image_plans, whole=(image.name, c), cut=(cut_image, c)),
         )
 graph = HighLevelGraph.from_collections(stats, layer, dependencies=[mask, image])
 array = da.Array(graph, stats, chunks=(owned_per_tile, image.chunks[0], (n_out,)), dtype=np.float32)
 
 
-def refs(sources, block, cut):
-    """One TaskRef per piece: to the whole block, or to the cut that holds the piece."""
-    return [TaskRef((*block, *b) if entry is None else (*cut, *b)) for b, entry, _, _ in sources]
+def refs(t, pieces, chunk_plans, whole, cut):
+    """One TaskRef per piece of tile t: to the whole chunk, or to the cut of the chunk."""
+    return [TaskRef((*whole, *b) if t in chunk_plans[b].whole else (*cut, *b)) for b, _, _ in pieces]
 
 
 # the tasks
-def _cut(block, slices):
-    return tuple(np.array(block[(..., *s)]) for s in slices)   # copies: a view keeps the block
+def _cut(chunk, cut):
+    return {t: np.array(chunk[(..., *s)]) for t, s in cut.items()}  # copies: a view keeps the chunk
 
 
-def pieces_of(sources, inputs):  # in _group_tile and _tile_statistics, before assemble_tile
-    for (b, entry, in_block, in_tile), x in zip(sources, inputs):
-        yield (x[(..., *in_block)] if entry is None else x[entry]), in_tile
+def pieces_of(t, pieces, inputs):  # in _group_tile and _tile_statistics, before assemble_tile
+    for (b, in_chunk, in_tile), x in zip(pieces, inputs):  # x: a chunk, or the copies of a cut
+        yield (x[t] if isinstance(x, dict) else x[(..., *in_chunk)]), in_tile
 
 
 # compute, in aggregate_stats
@@ -1011,15 +1008,15 @@ Files: [`harpy/aggregation/distribution/_aggregator.py`](../../src/harpy/aggrega
 [`_tests/test_aggregation/`](../../src/harpy/_tests/test_aggregation/) (`test_distribution.py`),
 [`docs/development/aggregation.md`](../../docs/development/aggregation.md).
 
-Decisions, proposed 2026-12-26, to confirm:
+Decisions, proposed 2026-12-26, all confirmed by 2026-12-27:
 
-- [ ] `_build_graph` writes every task of the tiles, the cut, group and statistics tasks, with
+- [x] `_build_graph` writes every task of the tiles, the cut, group and statistics tasks, with
       `Task` and `TaskRef` of the public module `dask.task_spec`, in one layer of a
       `HighLevelGraph` that depends on the mask and the image. It wraps the layer in one dask array
       of shape (instances in tile order, channels, statistics), with one chunk per tile and channel
       chunk, as today. Both methods build it. Not taken: tasks written as tuples, the older form,
-      which Dask converts to `Task`.
-- [ ] The names of the tasks of the layer, cut, group and statistics, end in one `uuid4` per call
+      which Dask converts to `Task`. Confirmed 2026-12-27.
+- [x] The names of the tasks of the layer, cut, group and statistics, end in one `uuid4` per call
       of `_build_graph`, as `dask.delayed` names the tasks of today. Two arrays whose tasks share
       names compute each other's results, without an error: one graph keeps one layer per name,
       and a distributed scheduler reuses a key that is still in memory. The prototype named them
@@ -1027,64 +1024,69 @@ Decisions, proposed 2026-12-26, to confirm:
       independent review computed two `index` subsets with as many tiles together, and the second
       array got the values of the first. Not taken: a `tokenize` of every input (the tiles, their
       owned ids, `nan_policy`, `depth` and the rest), as an input left out fails silently.
-- [ ] Per block of the mask, and per block of the image in each channel chunk, the tile with the
-      largest piece of the block receives it whole, the first in plan order on ties. If other tiles
-      reach into the block, one cut task copies their pieces (`np.array`, as a view keeps the whole
-      block in memory) and returns them as one tuple; each of those tiles receives the tuple and
-      takes its own piece. A block that one tile needs has no cut task. The image follows its own
-      chunks, as `tile_pieces` does today, so it may still be chunked differently from the mask.
-      On the dataset this gives 1,657 cut tasks for the mask and as many per channel chunk, and the
-      tile with the largest piece is the tile of the block's own chunk for all but 4 blocks. The
-      prototype gave every block whole to that tile, and cut the 37 blocks whose chunk owns no
-      instance.
-- [x] A guard: when the pieces of the other tiles together hold as many pixels as the block or
-      more, every tile receives the block whole, as today, and the block has no cut task. Every
-      tile that uses a cut receives the whole tuple, so a cut larger than its block would send each
-      of them more than the block itself: with instances larger than the chunks, a block reached
-      by k tiles with large pieces could send up to (k − 1)² blocks' worth, against k whole blocks
-      today. With the guard, no tile receives more from a block than today. On the dataset it does
-      not apply: a cut holds 19% of its block at most. Prototyped on a crop of 2048² pixels
+      Confirmed 2026-12-27.
+- [x] Per chunk of the mask, and per chunk of the image in each channel chunk, the tile with the
+      largest piece of the chunk receives it whole, the first in plan order on ties. If other tiles
+      reach into the chunk, one cut task copies their pieces (`np.array`, as a view keeps the whole
+      chunk in memory) and returns them keyed by tile; each of those tiles receives all the copies
+      and takes its own. A chunk that one tile needs has no cut task. Planned per chunk, as a
+      `ChunkPlan` of the tiles that receive it whole and, per other tile, the slices of its piece;
+      first planned per tile, with the position of each piece in a tuple that the cut returned,
+      which was harder to follow (changed 2026-12-27), and named `BlockPlan` until chunk became the
+      one term for both the place and the data (2026-12-28). The image follows its own chunks, as
+      `tile_pieces` does today, so it may still be chunked differently from the mask. On the
+      dataset this gives 1,657 cut tasks for the mask and as many per channel chunk, and the tile
+      with the largest piece is the chunk's own tile for all but 4 chunks. The prototype gave every
+      chunk whole to its own tile, and cut the 37 chunks that own no instance. Confirmed
+      2026-12-27.
+- [x] A guard: when the pieces of the other tiles together hold as many pixels as the chunk or
+      more, every tile receives the chunk whole, as today, and the chunk has no cut task. Every
+      tile that uses a cut receives all its copies, so a cut larger than its chunk would send each
+      of them more than the chunk itself: with instances larger than the chunks, a chunk reached
+      by k tiles with large pieces could send up to (k − 1)² chunks' worth, against k whole chunks
+      today. With the guard, no tile receives more from a chunk than today. On the dataset it does
+      not apply: a cut holds 19% of its chunk at most. Prototyped on a crop of 2048² pixels
       rechunked to 64² and to 32² pixels, where the cells are large for the chunks: without the
-      guard, 190 of 1,024 and 468 of 4,096 blocks would send more as a cut than whole, up to 1.6
+      guard, 190 of 1,024 and 468 of 4,096 chunks would send more as a cut than whole, up to 1.6
       and 1.8 times; with it none, and the medians equal those of today. Confirmed 2026-12-26.
       "As many or more", not "more", since the second independent review: a cut exactly as large
-      as its block would copy the block and send as much as the block whole.
+      as its chunk would copy the chunk and send as much as the chunk whole.
 
-  For example, the block of chunk 1 in the row of three chunks of change 2: tiles 0 and 2 reach
-  into it, as tile 1 reaches into chunks 0 and 2. With cells small for the chunks, as on the
-  dataset, their pieces are strips, and the cut is kept:
+  For example, chunk 1 in the row of three chunks of change 2: tiles 0 and 2 reach into it, as
+  tile 1 reaches into chunks 0 and 2. With cells small for the chunks, as on the dataset, their
+  pieces are strips, and the cut is kept:
 
   ```text
-                   block of chunk 1
+                       chunk 1
               +-------------------------+
               | a |                 | c |
               +-------------------------+
-    tile 1:   |=========================|   the largest piece: receives the block whole
-    tile 0:   |===|                         needs a, 5% of the block
-    tile 2:                         |===|   needs c, 5% of the block
+    tile 1:   |=========================|   the largest piece: receives the chunk whole
+    tile 0:   |===|                         needs a, 5% of the chunk
+    tile 2:                         |===|   needs c, 5% of the chunk
 
-    cut of block 1 = (a, c): 10% of the block, less than 100%: the cut is kept
-    tiles 0 and 2 each receive the whole cut (a, c)
-    received: 1 + 0.1 + 0.1 = 1.2 blocks, against 3 today
+    cut of chunk 1 = {tile 0: a, tile 2: c}: 10% of the chunk, less than 100%: the cut is kept
+    tiles 0 and 2 each receive the whole cut, and take a and c from it
+    received: 1 + 0.1 + 0.1 = 1.2 chunks, against 3 today
   ```
 
   With cells large for the chunks, the pieces are large and overlap, and the cut copies the
   overlap twice, once in each piece:
 
   ```text
-                   block of chunk 1
+                       chunk 1
               +-------------------------+
               |                         |
               +-------------------------+
-    tile 1:   |=========================|   the largest piece: receives the block whole
-    tile 0:   |=================|           needs a, 70% of the block
-    tile 2:           |=================|   needs c, 70% of the block
+    tile 1:   |=========================|   the largest piece: receives the chunk whole
+    tile 0:   |=================|           needs a, 70% of the chunk
+    tile 2:           |=================|   needs c, 70% of the chunk
                       \_______/
                       in both a and c
 
-    cut of block 1 = (a, c): 140% of the block, 100% or more: no cut
-    without the guard, received: 1 + 1.4 + 1.4 = 3.8 blocks, against 3 today
-    with the guard, every tile receives the block whole: 3 blocks, as today
+    cut of chunk 1 = {tile 0: a, tile 2: c}: 140% of the chunk, 100% or more: no cut
+    without the guard, received: 1 + 1.4 + 1.4 = 3.8 chunks, against 3 today
+    with the guard, every tile receives the chunk whole: 3 chunks, as today
   ```
 
 - [x] `_group_tile` returns `pixel_positions` and `instance_index` as int32 when the tile has fewer
@@ -1094,9 +1096,9 @@ Decisions, proposed 2026-12-26, to confirm:
       to 0.4 GiB less memory; nothing with threads. The grouping results themselves still send 4.8
       to 4.9 GiB, a quarter of all, as more of them travel (see change 4, and Open). A small gain
       for a cast, so taken. Confirmed 2026-12-26.
-- [ ] Not taken for the pieces: one task per piece, which sends a tile only its own piece but adds
+- [x] Not taken for the pieces: one task per piece, which sends a tile only its own piece but adds
       a task per piece; and `da.overlap` with one depth for every chunk, as one large instance
-      would widen every block.
+      would widen every chunk. Confirmed 2026-12-27.
 - [x] `aggregate_stats` computes the array with `stats.persist().compute()`: the chunks without a
       final task, then joined in one NumPy array; sorting, the NaN report and the DataFrames stay
       as today. Not taken: `dask.compute(*stats.to_delayed().ravel())` and putting the chunks in
@@ -1118,18 +1120,19 @@ Decisions, proposed 2026-12-26, to confirm:
   # test_aggregate_stats_without_final_task fails when the task comes back.
   ```
 
-- [ ] `aggregate_stats_lazy` returns the array, as today; how it is computed is the caller's.
-- [ ] With `depth`, nothing else changes: the pieces follow the tiles.
+- [x] `aggregate_stats_lazy` returns the array, as today; how it is computed is the caller's.
+      Confirmed 2026-12-27.
+- [x] With `depth`, nothing else changes: the pieces follow the tiles. Confirmed 2026-12-27.
 
 Open:
 
 - [ ] Memory on larger images, and whether an order is needed. Proposed at first as a decision:
       no bands, priorities or other ordering hints, as none was needed on the dataset. The second
       independent review found that, in Dask's order, the memory held grows with the area of the
-      image. On synthetic grids of chunks of 64² pixels, 1 channel, the image blocks held at the
+      image. On synthetic grids of chunks of 64² pixels, 1 channel, the image chunks held at the
       peak:
 
-  | Grid of chunks         | Order of the threaded scheduler | `dask.order`, followed strictly | Row by row, each block read when first needed |
+  | Grid of chunks         | Order of the threaded scheduler | `dask.order`, followed strictly | Row by row, each chunk read when first needed |
   | ---------------------- | ------------------------------- | ------------------------------- | --------------------------------------------- |
   | 32 × 32                | 127                             | 733                             | 219                                           |
   | 64 × 32, twice as tall | 230                             | 1,298                           | 215                                           |
@@ -1140,7 +1143,7 @@ Open:
   `dask.order` strictly, which may be why the cluster held 4.5 GiB against 2.2 GiB with threads.
   On the dataset, the top half held 1.63 GiB with threads, against 2.18 GiB for the whole. The
   timing task measures an image twice as wide and one twice as tall. If memory grows in proportion
-  there, an order comes next: chaining the rows of tiles, which held the fewest blocks of the
+  there, an order comes next: chaining the rows of tiles, which held the fewest chunks of the
   single-graph shapes in the small copy of the first review, or `dask.annotate(priority=...)`,
   which a distributed scheduler follows and the threaded one does not. The second review expects
   priorities on our layer not to help on a cluster, as the reads are in the layers of the caller
@@ -1153,61 +1156,68 @@ Open:
       per write (`dask.compute` in `da.store`), each with a final task over its chunks, so it may
       hold as much. The second independent review measured it on synthetic grids, in the order of
       the threaded scheduler: `da.store` held 1.4 to 1.6 times as much as the chunks computed (179
-      against 127 blocks, and 344 against 221). The timing task measures it on the dataset, and
+      against 127 chunks, and 344 against 221). The timing task measures it on the dataset, and
       the docstring says what it finds; also open: whether the docstring suggests `persist()`
       first, as the statistics of every instance fit in memory where the image does not.
-- [ ] When a block is freed. A block that a tile receives whole stays in memory until its cut task
+- [ ] When a chunk is freed. A chunk that a tile receives whole stays in memory until its cut task
       and that tile have both run, and Dask's order may run that tile late: probably most of what
       remains of the memory, 2.2 GiB with threads. Not prototyped: cutting every piece, the largest
-      too, so that a block is freed right after its cut, at the cost of one more copy of nearly
-      every block. Decided with the images twice as wide and twice as tall, together with the
+      too, so that a chunk is freed right after its cut, at the cost of one more copy of nearly
+      every chunk. Decided with the images twice as wide and twice as tall, together with the
       first item.
 - [ ] Dask arrays as expressions. `da.Array(graph, name, chunks, dtype)` builds an array from a
       `HighLevelGraph`, the old way. In the locked dask 2026.11.0 the expression mode of dask
       arrays, the setting `array.query-planning`, is off by default, and `dask/array/__init__.py`
       says: "Eventually, this default will flip to True". Then `da.Array` takes an expression, and
-      a graph of our own needs `from_graph` of the private module `dask.array._array_expr`. To
-      decide: one helper builds the array, so that the switch touches one function, and a test
-      runs with the setting on, in a process of its own, as Dask reads it once per process.
+      a graph of our own needs `from_graph` of the private module `dask.array._array_expr`.
       `da.from_delayed` per chunk works in both modes, but brings back a graph layer per chunk.
       Today's code already needs the old mode: in the expression mode dask arrays have no
-      `to_delayed`, which gives the mask blocks of the bounding-box pass
-      ([`_layout.py`](../../src/harpy/aggregation/distribution/_layout.py)) and the blocks of both
-      arrays in `_build_graph` (checked by the second independent review). So the helper takes
-      the keys of the blocks from `__dask_keys__()`, and the test with the setting on needs the
-      bounding-box pass changed too. There, `from_graph` worked when given the keys of the chunks
-      as one flat list of tuples.
-- [ ] The number of tasks with many channel chunks. One cut task per block and channel chunk: with
+      `to_delayed`, which gives the mask chunks of the bounding-box pass
+      ([`_layout.py`](../../src/harpy/aggregation/distribution/_layout.py)) and the chunks of both
+      arrays in `_build_graph` (checked by the second independent review). There, `from_graph`
+      worked when given the keys of the chunks as one flat list of tuples. Decided 2026-12-27: one
+      helper builds the array, so that the switch touches one function, and the layer takes the
+      keys of the chunks from `__dask_keys__()`. Deferred: a test with the setting on, in a
+      process of its own as Dask reads the setting once per process, as it needs the bounding-box
+      pass changed too, outside this section.
+- [ ] The number of tasks with many channel chunks. One cut task per chunk and channel chunk: with
       40 channels in chunks of 1 channel on the dataset, about 66,000 cut tasks next to 67,000
       statistics tasks and 1,677 group tasks, twice the 69,000 tasks of today. Dask's best
       practices put the overhead of a task at 200 µs to 1 ms on the scheduler. Channel chunks of
       several channels lower both counts; whether `DistributionAggregator` recommends them, or
       warns about chunks of 1 channel, is open. Also open, from the second independent review:
-      whether to skip the image cuts when the blocks of a channel chunk are small, as with threads
+      whether to skip the image cuts when the chunks of a channel chunk are small, as with threads
       a cut only lowers the memory held, or to prefer one task per tile over every channel chunk
       (see the next item).
 - [ ] Where the traffic between workers goes. Of the 18.2 GiB sent on the cluster with changes 1 to
-      3, from the transfer log of the workers: whole image blocks 7.4 GiB (40%), grouping results
-      4.5 to 4.9 GiB (25%), image cuts 2.9 GiB (16%), whole mask blocks 1.8 to 2.0 GiB (10%) and
-      mask cuts 1.45 GiB (8%). The cuts are a quarter; the rest are whole blocks and grouping results
-      that travel because the reads land on any worker, and nothing keeps the mask and image
-      blocks of a chunk and the tasks of its tile on one worker. Not prototyped: one task per tile
-      that groups the mask and computes every channel chunk, so that no grouping result travels, at
-      the cost of the image blocks of every channel in one task; and placing the tasks of a tile
-      together, which `MomentAggregator` would gain from too (13.6 GiB sent, see the
-      [Log](#log)).
+      3, from the transfer log of the workers: whole image chunks 7.4 GiB (40%), grouping results
+      4.5 to 4.9 GiB (25%), image cuts 2.9 GiB (16%), whole mask chunks 1.8 to 2.0 GiB (10%) and
+      mask cuts 1.45 GiB (8%). The cuts are a quarter; the rest are whole chunks and grouping results
+      that travel because the reads land on any worker, and nothing keeps a chunk of the mask, the
+      chunks of the image at the same place and the tasks of its tile on one worker. Not
+      prototyped: one task per tile that groups the mask and computes every channel chunk, so that
+      no grouping result travels, at the cost of the image chunks of every channel in one task; and
+      placing the tasks of a tile together, which `MomentAggregator` would gain from too (13.6 GiB
+      sent, see the [Log](#log)).
 
 Code:
 
-- [ ] `_layout.py`: a function that, from the plans and the chunks of an array, gives per block
-      the tile that receives it whole and the pieces its cut copies for the others, with the
-      position of each in the cut, and the guard. NumPy only; called for the mask and for the
-      image.
-- [ ] `_aggregator.py`: `_build_graph` builds the layer; a function for the cut tasks;
-      `_group_tile` and `_tile_statistics` receive per piece a whole block, or a cut and the
-      position of their piece in it, from which `assemble_tile` takes the piece; `aggregate_stats`
-      computes with `persist().compute()`. The comment in `_build_graph` on blocks as separate
-      arguments goes.
+- [x] `_layout.py`: a function that, from the plans and the chunks of an array, gives per chunk
+      the tile that receives it whole and the pieces its cut copies for the others, and the
+      guard. NumPy only; called for the mask and for the image. Done as
+      `plan_cuts(tiles, chunks)`, which takes the tiles of the plans, so that tests can give tiles
+      by hand, and returns a `ChunkPlan` per chunk that a tile overlaps: `whole`, the tiles that
+      receive the chunk whole, and `cut`, per other tile the slices of its piece, which the cut
+      task copies and returns keyed by tile. The pieces of each tile still come from
+      `tile_pieces`. The module docstring says why chunks are cut and draws the guard, with the
+      drawing of large cells under its decision; the docstring of `ChunkPlan` works through the
+      row of three chunks of change 2.
+- [ ] `_aggregator.py`: `_build_graph` builds the layer from the `ChunkPlan`s; a function for the
+      cut tasks, which returns the copies keyed by tile; `_group_tile` and `_tile_statistics` take
+      their tile's index and receive per piece a whole chunk, from which `assemble_tile` takes the
+      piece, or the copies of a cut, from which they take their own; `aggregate_stats` computes
+      with `persist().compute()`. The comment in `_build_graph` on the chunks as separate arguments
+      goes.
 - [ ] `_group_tile` returns int32 positions and index for tiles of fewer than 2³¹ pixels, with the
       dtype from a small helper. `_tile_statistics` and `sort_by_instance` take int32 as they are:
       the image is indexed with the positions in NumPy, and `sort_by_instance` converts the index
@@ -1221,8 +1231,8 @@ Code:
       2025.12.0, required by spatialdata 0.7.3 and ome-zarr 0.14.0 (checked by the second
       independent review). `pyproject.toml` now requires `dask>=2025.12.0` itself, as the code
       imports `dask.task_spec`.
-- [ ] Class Notes: the peak-memory paragraph. A task receives whole the blocks of which its tile
-      has the largest piece, and copies of its pieces of the others; a cut task holds its block and
+- [ ] Class Notes: the peak-memory paragraph. A task receives whole the chunks of which its tile
+      has the largest piece, and copies of its pieces of the others; a cut task holds its chunk and
       the copies.
 - [ ] Timing task, logged here: on the dataset, with threads and on a `LocalCluster` of 4 processes
       × 3 threads, the time, the peak memory and the bytes sent between workers, with the share of
@@ -1239,11 +1249,15 @@ Code:
 
 Tests:
 
-- [ ] The function of the cut plan, in 2D and 3D: every piece of every tile is a whole block or
-      exactly one entry of one cut; every block goes whole to at most one tile, unless the guard
-      applies; a block whose cut would hold more pixels than the block, or exactly as many, goes
-      whole to every tile and has no cut; a block that one tile needs has no cut; ties go to the
-      first tile; a chunk that owns no instance but that the tiles of its neighbours reach into.
+- [x] The function of the cut plan, in 2D and 3D: every tile that needs a chunk receives it whole
+      or its piece from the cut, not both; every chunk goes whole to at most one tile, unless the
+      guard applies; a chunk whose cut would hold more pixels than the chunk, or exactly as many,
+      goes whole to every tile and has no cut; a chunk that one tile needs has no cut; ties go to
+      the first tile; a chunk that owns no instance but that the tiles of its neighbours reach
+      into. In `test_distribution.py`: the row of three chunks of change 2, with a cut and with
+      the guard at exactly as many pixels; a tie in a chunk that owns no instance; and every piece
+      of every tile on synthetic masks, in 2D and 3D and with chunks of 8 × 8 pixels, where the
+      guard applies in each case.
 - [ ] The helper of the index dtype: int32 below 2³¹ pixels, int64 from 2³¹ on.
 - [ ] `test_distribution.py` and `test_reference.py` as they are: they compare with scipy in 2D
       and 3D, with the image chunked as the mask and differently, a bar across many chunks,
@@ -2371,3 +2385,58 @@ In this order, running the focused tests of each step:
   with `compute()` one call asks for 1 key, of a task over all 12 chunks; with
   `persist().compute()` one call asks for the 12 chunks, without such a task, and a second joins
   them. The scheduler receives an expression, not a dict, whose graph `__dask_graph__()` gives.
+- 2026-12-28: in [Tiles as one graph layer, with pieces](#tiles-as-one-graph-layer-with-pieces),
+  the remaining decisions confirmed on 2026-12-27 (one layer of `dask.task_spec` tasks, task
+  names from a `uuid4`, the cut tasks, the forms not taken for the pieces, `aggregate_stats_lazy`
+  as today and `depth`), and the first code task done: the cut plan in `_layout.py`, with its
+  tests. `plan_cuts(tiles, chunks)` returns a `BlockPlan` per block that a tile overlaps, keyed by
+  its chunk index: `whole`, the tiles that receive the block whole, and `cut`, per other tile the
+  slices of its piece, which the cut task will return keyed by tile. It was first written per
+  tile, as a `CutPlan` of pieces, each `None` for a whole block or its position in a tuple that
+  the cut returned; that was hard to follow, and a plan per block says what happens to each
+  read, which is what the graph decides. The tests are the row of three chunks of change 2, with
+  a cut and with the guard at exactly as many pixels; a tie in a chunk that owns no instance; and
+  the plans of synthetic masks in 2D and 3D, where every tile that needs a block is in `whole`
+  or a key of `cut`. Those first expected the guard only with chunks of 8 × 8 pixels; it also
+  applies with chunks of 40 × 50 in 2D and 2 × 30 × 40 in 3D, where tiles of bars and rings
+  overlap, so the test asks for it in each case. `test_distribution.py`: 27 passed. The
+  docstrings went through several rounds: the module docstring explains the cuts in three parts,
+  the problem, the remedy and what it solves, followed by the guard and its drawing of large
+  cells; the docstring of `BlockPlan` holds the worked example, the row of three chunks with each
+  tile drawn over its columns, as the module docstring had a second copy of it that disagreed on
+  the cut of the middle block. It also says why the plan is per block, how to read one, and that
+  a tile is numbered by its position in plan order, not by its chunk: the two agree in the
+  example but not in general, as a chunk that owns no instance has no tile. `plan_cuts`, run on
+  the tiles of the drawing, gives the plans it shows.
+- 2026-12-28: one term, chunk, for both the place in the grid of an array and the NumPy array a
+  task receives for it. The terms of the tiles had a chunk for the place, named by its index and
+  known before anything is read, and a block for its data; `plan_cuts` took `chunks` and planned
+  per block, and its code named a chunk index `block` and a slice within the chunk `in_block`,
+  where `tile_pieces` and `assemble_tile` said chunk index and `in_chunk`. The distinction needs
+  no word of its own, as the context always says which is meant, and Dask does not keep it either:
+  `map_blocks` passes a `block_id` that its `block_info` calls `chunk-location`. Chunk, not block:
+  the glossaries of `aggregation.md` and `moments.md` define only Chunk and already use it for the
+  data; owner chunk, the `chunk_y` and `chunk_x` of `instance_table`, `X.chunks` and Zarr say
+  chunk; and `aggregation.md` calls the result of a statistics task a block. `BlockPlan` is now
+  `ChunkPlan`, a plan per chunk next to the `TilePlan` per tile; `_block_instance_boxes` is
+  `_chunk_instance_boxes`; and the arguments that hold NumPy arrays are named `arrays` in
+  `assemble_tile`, `_group_tile` and `_tile_statistics`, as `chunks` stays the layout of an array,
+  as in Dask. Changed in `_layout.py`, `distribution/_aggregator.py`, `_partials.py` (whose
+  `_group_labels` now takes `mask_chunk`, passed by position by every caller), the tests of the
+  cut plan, and the tiles section of this spec, about 140 uses; the Log keeps block as written.
+  `test_distribution.py`, `test_moments.py` and `test_reference.py`: 175 passed. Then also in
+  `moments/_aggregator.py`, which called `_group_labels` with a `mask_block` and named its
+  arguments per block in functions named per chunk: `delayed_mask` and `delayed_image` for the
+  results of `to_delayed`, `_chunk_partial(mask_chunk, ..., *image_chunks)` and
+  `_chunk_image_stats(group, image_chunk, ...)`, both called by position; and in
+  `test_moments.py`, whose `record` follows `_chunk_partial`. `test_moments.py`: 52 passed. Not
+  changed: the glossaries, which define a chunk as "a block of the mask" in plain words; and
+  `storage.md`, whose Block and Stored chunk tell a Dask piece from a Zarr one.
+- 2026-12-28: the module docstring of `_layout.py` says in words what `tile_pieces` gives for a
+  piece: which chunk it comes from, where it lies within that chunk and where it goes within the
+  tile. It wrote the tuple out in the sentence, "(chunk index, slice within the chunk, slice
+  within the tile)", and then named its slices by position, "the first slice of each chunk" and
+  "at the second", which sent the reader back to count and read as if a chunk had several
+  slices. The three phrases match the columns of the table of the example below it; the order of
+  the tuple stays where code needs it, in the comment of the `Piece` alias and in the docstring
+  of `tile_pieces`.
