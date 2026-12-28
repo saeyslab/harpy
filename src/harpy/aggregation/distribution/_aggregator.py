@@ -1,22 +1,26 @@
 from __future__ import annotations
 
+import uuid
 from collections.abc import Sequence
 
-import dask
 import dask.array as da
 import numpy as np
 import pandas as pd
+from dask.highlevelgraph import HighLevelGraph
+from dask.task_spec import Task, TaskRef
 from loguru import logger as log
 from numpy.typing import NDArray
 
 from harpy.aggregation._nan_policy import NanPolicy, check_nan_policy, report_nan_pixels
 from harpy.aggregation.distribution._layout import (
+    ChunkPlan,
     InstanceBoxes,
     Piece,
     TilePlan,
     assemble_tile,
     assign_owner_chunks,
     compute_instance_boxes,
+    plan_cuts,
     plan_tiles,
     required_depth,
     tile_pieces,
@@ -118,6 +122,16 @@ class DistributionAggregator:
         depth: int | Sequence[int] | None = None,
         instance_key: str = _INSTANCE_KEY,
     ):
+        # compute_instance_boxes uses to_delayed and _array_from_layer builds a da.Array from a HighLevelGraph:
+        # neither works when dask arrays are expressions
+        if da.array_expr_enabled():
+            raise NotImplementedError(
+                "Dask's setting 'array.query-planning' is on, so dask arrays are expressions, which "
+                "DistributionAggregator does not support yet. Turn the setting off before dask.array is first "
+                "imported, which importing harpy does: set the environment variable "
+                "DASK_ARRAY__QUERY_PLANNING=False, or run dask.config.set({'array.query-planning': False}) "
+                "first in your script."
+            )
         if not np.issubdtype(mask_dask_array.dtype, np.integer):
             raise ValueError(
                 f"'mask_dask_array' has dtype '{mask_dask_array.dtype}', but labels need an integer dtype. "
@@ -207,7 +221,15 @@ class DistributionAggregator:
         check_nan_policy(nan_policy)
         # the graph computes the "omit" values and the number of NaN pixels per instance and channel
         instance_ids, stats, names = self._build_graph(stats_funcs, q, index, nan_policy=None)
-        stats = stats.compute()
+        # Persist, then compute, instead of stats.compute(). compute() adds one task that gathers every
+        # chunk into one array, and Dask then orders the whole graph around that task: with it, the peak
+        # memory was 1.4 to 1.6 times as high in our measurements. persist() computes the chunks as
+        # separate outputs, without that task, and the compute() after it only joins the chunks it kept.
+        # dask.compute(*stats.to_delayed().ravel()) also leaves the task out, but its time grows with the
+        # square of the number of chunks (tiles x channel chunks). The gain comes from Dask's ordering,
+        # not from its API: if it goes, this still gives the results and the memory of stats.compute().
+        # test_aggregate_stats_without_final_task fails when the task comes back.
+        stats = stats.persist().compute()
         order = np.argsort(instance_ids, kind="stable")
         instance_ids = instance_ids[order]
         stats = stats[order]
@@ -235,6 +257,17 @@ class DistributionAggregator:
 
         Use this to write large results to disk, e.g. with :func:`dask.array.to_zarr` after a
         rechunk to regular chunks. The bounding-box pass (step 1) is computed eagerly.
+
+        Persist the array before computing or writing it, as :meth:`aggregate_stats` does: the
+        statistics of every instance fit in memory where the image may not. Computed with
+        ``compute()`` or written with :func:`dask.array.to_zarr` as it is, the array held 1.5 to 2
+        times the peak memory of :meth:`aggregate_stats` in our measurements::
+
+            instance_ids, stats, names = aggregator.aggregate_stats_lazy(stats_funcs=("median",))
+            stats = stats.persist()
+            # Zarr needs chunks of one size: 2**14 rows, 64 KiB per channel and statistic
+            stats.rechunk((2**14, -1, -1)).to_zarr("stats.zarr")
+            np.save("instance_ids.npy", instance_ids)  # the rows of `stats` are in tile order, not sorted by id
 
         Parameters
         ----------
@@ -268,6 +301,59 @@ class DistributionAggregator:
 
         With `nan_policy` `None`, the tasks compute the ``"omit"`` values and add one entry along
         the last axis, after those of `names`: the number of NaN pixels per instance and channel.
+
+        Every task is written into one graph layer, in three kinds:
+
+        - per chunk of the mask, and per chunk of the image in each channel chunk, a cut task if
+          its `ChunkPlan` has a cut (`plan_cuts`): it copies the pieces that tiles other than the
+          one receiving the chunk whole need;
+        - per tile, a group task: it assembles the tile of the mask and finds the pixels of each
+          owned instance, once for all channel chunks;
+        - per tile and channel chunk, a statistics task: it assembles the tile of the image and
+          computes the statistics of the owned instances.
+
+        The array has one chunk per statistics task: chunk ``(t, c, 0)`` holds the owned instances
+        of tile t, the channels of channel chunk c, and every statistic.
+
+        Examples
+        --------
+        The row of three chunks of the `ChunkPlan` example, with the image chunked as the mask
+        along y and x::
+
+            columns   0 1 2 3 | 4 5 6 7 | 8 9 10 11
+            chunk     (0, 0)  | (0, 1)  | (0, 2)
+            tile 0    x x x   |         |
+            tile 1          P | Q Q Q Q | R
+            tile 2            |         |   x  x  x
+
+        Tile 1 receives chunk (0, 1) whole, ``===``, and the copies of P and R from the cuts of
+        chunks (0, 0) and (0, 2), ``---``. In channel chunk c, its two tasks are::
+
+            mask (0, 0) ------> cut-mask (0, 0) -----P---+
+            mask (0, 1) =================================+===> group (1,)
+            mask (0, 2) ------> cut-mask (0, 2) -----R---+         |
+                                                                   |
+            image (c, 0, 0) --> cut-image (c, 0, 0) --P--+         v
+            image (c, 0, 1) =============================+===> stats (1, c, 0)
+            image (c, 0, 2) --> cut-image (c, 0, 2) --R--+
+
+        Every task of the layer, with its inputs; tiles 0 and 2 receive chunks (0, 0) and (0, 2)
+        whole::
+
+            task                   inputs
+            cut-mask (0, 0)        mask (0, 0)
+            cut-mask (0, 2)        mask (0, 2)
+            group (0,)             mask (0, 0)
+            group (1,)             cut-mask (0, 0), mask (0, 1), cut-mask (0, 2)
+            group (2,)             mask (0, 2)
+            cut-image (c, 0, 0)    image (c, 0, 0)
+            cut-image (c, 0, 2)    image (c, 0, 2)
+            stats (0, c, 0)        group (0,), image (c, 0, 0)
+            stats (1, c, 0)        group (1,), cut-image (c, 0, 0), image (c, 0, 1), cut-image (c, 0, 2)
+            stats (2, c, 0)        group (2,), image (c, 0, 2)
+
+        The names carry the token of the call, e.g. ``cut-mask-<token>``; the cut tasks return
+        their copies keyed by tile, here ``{1: copy of P}``.
         """
         spec = build_stat_spec(stats_funcs, q)
         n_out = len(spec.names) + (nan_policy is None)
@@ -285,43 +371,63 @@ class DistributionAggregator:
                 spec.names,
             )
 
-        delayed_mask = self._mask.to_delayed()
-        delayed_image = self._image.to_delayed()
+        # One uuid4 per call, as dask.delayed names its tasks: two arrays whose tasks share names would compute
+        # each other's results, without an error, when computed together.
+        token = uuid.uuid4().hex
+        cut_mask_name, cut_image_name = f"cut-mask-{token}", f"cut-image-{token}"
+        group_name, stats_name = f"group-{token}", f"stats-{token}"
+        mask_keys = self._mask.__dask_keys__()
+        image_keys = self._image.__dask_keys__()
+        tiles = [plan.tile for plan in plans]
+        mask_plans = plan_cuts(tiles, self._mask.chunks)
+        # the image follows its own chunks, which may differ from those of the mask
+        image_plans = plan_cuts(tiles, self._image.chunks[1:])
         channel_chunks = self._image.chunks[0]
         channel_starts = np.cumsum((0, *channel_chunks[:-1]))
-        parts: list[list[da.Array]] = [[] for _ in channel_chunks]
-        for plan in plans:
+
+        layer = _cut_tasks(mask_plans, mask_keys, (cut_mask_name,))
+        for c in range(len(channel_chunks)):
+            layer |= _cut_tasks(image_plans, image_keys[c], (cut_image_name, c))
+        for t, plan in enumerate(plans):
             owned_ids = boxes.ids[plan.rows]
             shape = tuple(tile_slice.stop - tile_slice.start for tile_slice in plan.tile)
             mask_pieces = tile_pieces(self._mask.chunks, plan.tile)
-            # the chunks go in as separate arguments: for a list argument holding Delayed objects, dask
-            # culls the whole graph on every call, which dominates graph construction for many tiles
-            group = dask.delayed(_group_tile)(
+            group_key = (group_name, t)
+            layer[group_key] = Task(
+                group_key,
+                _group_tile,
+                t,
                 mask_pieces,
                 shape,
                 self._mask.dtype,
                 owned_ids,
-                *[delayed_mask[chunk] for chunk, _, _ in mask_pieces],
+                *_piece_inputs(t, mask_pieces, mask_plans, mask_keys, (cut_mask_name,)),
             )
-            # the image is cut to the same tile as the mask, so that the flat pixel positions of `group` index
-            # it too; the image may be chunked differently from the mask
+            # the image is cut to the same tile as the mask, so that the flat pixel positions of the group task
+            # index it too
             image_pieces = tile_pieces(self._image.chunks[1:], plan.tile)
             for c, channel_chunk in enumerate(channel_chunks):
-                stats = dask.delayed(_tile_statistics)(
-                    group,
+                stats_key = (stats_name, t, c, 0)
+                layer[stats_key] = Task(
+                    stats_key,
+                    _tile_statistics,
+                    t,
+                    TaskRef(group_key),
                     image_pieces,
                     (channel_chunk, *shape),
                     self._image.dtype,
                     spec,
-                    owned_ids,
+                    owned_ids if nan_policy == "raise" else None,  # only "raise" reads them
                     nan_policy,
                     int(channel_starts[c]),
-                    *[delayed_image[(c, *chunk)] for chunk, _, _ in image_pieces],
+                    *_piece_inputs(t, image_pieces, image_plans, image_keys[c], (cut_image_name, c)),
                 )
-                parts[c].append(da.from_delayed(stats, shape=(owned_ids.size, channel_chunk, n_out), dtype=np.float32))
 
         instance_ids = np.concatenate([boxes.ids[plan.rows] for plan in plans])
-        stats = da.concatenate([da.concatenate(p, axis=0) for p in parts], axis=1)
+        owned_per_tile = tuple(plan.rows.size for plan in plans)
+        stats = _array_from_layer(
+            stats_name, layer, [self._mask, self._image], (owned_per_tile, channel_chunks, (n_out,))
+        )
         return instance_ids, stats, spec.names
 
     def _instance_boxes(self) -> InstanceBoxes:
@@ -383,6 +489,96 @@ def _normalize_depth(depth: int | Sequence[int] | None, ndim: int) -> tuple[int,
     return depth
 
 
+def _chunk_key(keys: list, chunk: tuple[int, ...]) -> tuple:
+    """The key of the chunk at index `chunk`, from keys nested by chunk index, as `__dask_keys__()` gives them."""
+    for i in chunk:
+        keys = keys[i]
+    return keys
+
+
+def _cut_tasks(chunk_plans: dict[tuple[int, ...], ChunkPlan], chunk_keys: list, cut_prefix: tuple) -> dict[tuple, Task]:
+    """
+    The cut tasks of an array: one per chunk whose plan has a cut, keyed ``(*cut_prefix, *chunk index)``.
+
+    `chunk_keys` are the keys of the chunks, nested by chunk index as `__dask_keys__()` gives them: of
+    the mask, or of the image in one channel chunk.
+    """
+    tasks = {}
+    for chunk, chunk_plan in chunk_plans.items():
+        if chunk_plan.cut:
+            key = (*cut_prefix, *chunk)
+            tasks[key] = Task(key, _cut, TaskRef(_chunk_key(chunk_keys, chunk)), chunk_plan.cut)
+    return tasks
+
+
+def _piece_inputs(
+    t: int,
+    pieces: list[Piece],
+    chunk_plans: dict[tuple[int, ...], ChunkPlan],
+    chunk_keys: list,
+    cut_prefix: tuple,
+) -> list[TaskRef]:
+    """
+    One reference per piece of tile `t`: to the chunk, if `t` receives it whole, or else to the cut of the chunk.
+
+    `chunk_keys` and `cut_prefix` as in `_cut_tasks`.
+    """
+    return [
+        TaskRef(_chunk_key(chunk_keys, chunk) if t in chunk_plans[chunk].whole else (*cut_prefix, *chunk))
+        for chunk, _, _ in pieces
+    ]
+
+
+def _array_from_layer(
+    name: str,
+    layer: dict[tuple, Task],
+    dependencies: list[da.Array],
+    chunks: tuple[tuple[int, ...], ...],
+) -> da.Array:
+    """
+    The float32 dask array whose chunk ``(i, j, k)`` is the task ``(name, i, j, k)`` of `layer`.
+
+    The only place where the aggregator builds a dask array from tasks it wrote itself. Today `da.Array`
+    takes a `HighLevelGraph`. Dask plans to turn dask arrays into expressions (the setting
+    ``array.query-planning``, off by default for now), and then `da.Array` takes an expression instead:
+    this function has to change then, as does `compute_instance_boxes`, which uses `to_delayed`. Until
+    both change, `DistributionAggregator.__init__` raises an error when the setting is on.
+    """
+    graph = HighLevelGraph.from_collections(name, layer, dependencies=dependencies)
+    return da.Array(graph, name, chunks=chunks, dtype=np.float32)
+
+
+def _cut(chunk: NDArray, cut: dict[int, tuple[slice, ...]]) -> dict[int, NDArray]:
+    """
+    The cut task of a chunk: a copy of the piece of each tile in `cut`, keyed by tile.
+
+    Copies, as a view would keep the whole chunk in memory. Leading (channel) axes are copied whole.
+    The module docstring of `_layout.py` says what the cuts are for.
+    """
+    return {t: chunk[(Ellipsis, *in_chunk)].copy() for t, in_chunk in cut.items()}
+
+
+def _pieces_from_inputs(
+    t: int, pieces: list[Piece], inputs: Sequence[NDArray | dict[int, NDArray]]
+) -> tuple[list[Piece], list[NDArray]]:
+    """
+    The pieces of tile `t` and their arrays, for `assemble_tile`, from what its task received per piece.
+
+    Per piece, a task receives the chunk whole, or the copies of the chunk's cut keyed by tile (`_cut`),
+    of which it takes its own. That copy is the piece itself, so its slice within the chunk becomes the
+    whole copy.
+    """
+    taken_pieces, arrays = [], []
+    for (chunk, in_chunk, in_tile), received in zip(pieces, inputs, strict=True):
+        if isinstance(received, dict):
+            taken_pieces.append((chunk, tuple(slice(None) for _ in in_chunk), in_tile))
+            arrays.append(received[t])
+        else:
+            taken_pieces.append((chunk, in_chunk, in_tile))
+            arrays.append(received)
+    return taken_pieces, arrays
+
+
 def _index_dtype(n_pixels: int) -> np.dtype:
     """
     The dtype of the positions and instance index that `_group_tile` returns for a tile of `n_pixels` pixels.
@@ -395,17 +591,19 @@ def _index_dtype(n_pixels: int) -> np.dtype:
 
 
 def _group_tile(
+    t: int,
     pieces: list[Piece],
     shape: tuple[int, ...],
     dtype: np.dtype,
     owned_ids: NDArray,
-    *arrays: NDArray,
+    *inputs: NDArray | dict[int, NDArray],
 ) -> tuple[NDArray[np.signedinteger], NDArray[np.signedinteger], NDArray[np.intp]]:
     """
-    Group the pixels of the tile by owned instance: their flat positions, instance index, and count.
+    Group the pixels of tile `t` by owned instance: their flat positions, instance index, and count.
 
-    `arrays` are the chunks of the mask that the tile overlaps, whole, one per piece;
-    `assemble_tile` stitches the tile from them.
+    `inputs` holds one entry per piece of the mask: its chunk whole, or the copies of the chunk's cut,
+    of which the tile takes its own (`_pieces_from_inputs`); `assemble_tile` stitches the tile from
+    them.
 
     The only place where the statistics read the mask. The mask in the tile is flattened with
     ``reshape(-1)``, row by row (C order: x changes first, then y, then z); `pixel_positions` are the
@@ -421,7 +619,7 @@ def _group_tile(
     it too. `pixel_positions` and `instance_index` have the dtype of `_index_dtype`, int32 unless
     the tile has 2**31 pixels or more.
     """
-    flat = assemble_tile(shape, dtype, pieces, arrays).reshape(-1)
+    flat = assemble_tile(shape, dtype, *_pieces_from_inputs(t, pieces, inputs)).reshape(-1)
     n_owned = owned_ids.size
     # A binary search of each label in the sorted `owned_ids`: `candidate_index` is the position the label
     # would take there, clipped to the last position for labels past the last owned id. A pixel is owned
@@ -436,28 +634,34 @@ def _group_tile(
     # over the owned id range was at most 1.6x faster, and its size grows with that range.
     candidate_index = np.minimum(np.searchsorted(owned_ids, flat), n_owned - 1)
     pixel_positions = np.flatnonzero(owned_ids[candidate_index] == flat)
+    instance_index = candidate_index[pixel_positions]
+    # freed before the casts: 8 bytes per tile pixel, which the copies of the casts would add to the peak
+    del candidate_index
     index_dtype = _index_dtype(flat.size)
-    instance_index = candidate_index[pixel_positions].astype(index_dtype, copy=False)
+    instance_index = instance_index.astype(index_dtype, copy=False)
     pixel_positions = pixel_positions.astype(index_dtype, copy=False)
     return pixel_positions, instance_index, np.bincount(instance_index, minlength=n_owned)
 
 
 def _tile_statistics(
+    t: int,
     group: tuple[NDArray[np.signedinteger], NDArray[np.signedinteger], NDArray[np.intp]],
     pieces: list[Piece],
     shape: tuple[int, ...],
     dtype: np.dtype,
     spec: StatSpec,
-    owned_ids: NDArray,
+    owned_ids: NDArray | None,
     nan_policy: NanPolicy | None,
     channel_offset: int,
-    *arrays: NDArray,
+    *inputs: NDArray | dict[int, NDArray],
 ) -> NDArray[np.float32]:
     """
-    Compute the statistics of the tile's instances in one chunk of channels, after `nan_policy`.
+    Compute the statistics of the instances of tile `t` in one chunk of channels, after `nan_policy`.
 
-    `arrays` are the chunks of the image that the tile overlaps in this chunk of channels, whole,
-    one per piece; `assemble_tile` stitches the tile from them.
+    `inputs` holds one entry per piece of the image in this chunk of channels: its chunk whole, or the
+    copies of the chunk's cut, of which the tile takes its own (`_pieces_from_inputs`);
+    `assemble_tile` stitches the tile from them. `owned_ids` are read only by ``"raise"``, to name
+    the instances in its error, and are `None` under the other policies.
 
     The result has shape ``(owned instances, channels in this chunk, len(spec.names))``. Per channel,
     it gathers the values of the owned pixels, counts their NaN, sorts them per instance with
@@ -474,7 +678,7 @@ def _tile_statistics(
     out = np.full((counts.size, n_channels, n_stats + (nan_policy is None)), np.nan, dtype=np.float32)
     nan_pixels = np.zeros((counts.size, n_channels), dtype=np.int64)
     if pixel_positions.size > 0:
-        image = assemble_tile(shape, dtype, pieces, arrays).reshape(n_channels, -1)
+        image = assemble_tile(shape, dtype, *_pieces_from_inputs(t, pieces, inputs)).reshape(n_channels, -1)
         offsets = np.zeros(counts.size, dtype=np.intp)
         np.cumsum(counts[:-1], out=offsets[1:])
         for c in range(n_channels):
