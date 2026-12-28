@@ -1262,9 +1262,13 @@ Code:
       2025.12.0, required by spatialdata 0.7.3 and ome-zarr 0.14.0 (checked by the second
       independent review). `pyproject.toml` now requires `dask>=2025.12.0` itself, as the code
       imports `dask.task_spec`.
-- [ ] Class Notes: the peak-memory paragraph. A task receives whole the chunks of which its tile
+- [x] Class Notes: the peak-memory paragraph. A task receives whole the chunks of which its tile
       has the largest piece, and copies of its pieces of the others; a cut task holds its chunk and
-      the copies.
+      the copies. Done 2026-12-28: a paragraph on the pieces, the cuts and the guard, then the peak
+      memory per kind of task, with the figures of the timing task: the statistics task 21 to 30
+      bytes per owned pixel by the dtype of the image, and 8 per owned pixel of grouping results;
+      the group task 21 bytes per pixel of the tile, and its result, 8 bytes per owned pixel, held
+      until the last chunk of channels of the tile has run; the cut task its chunk and the copies.
 - [x] Timing task, logged here: on the dataset, with threads and on a `LocalCluster` of 4 processes
       × 3 threads, the time, the peak memory and the bytes sent between workers, with the share of
       the grouping results from the transfer log of the workers, against the prototype;
@@ -1336,10 +1340,17 @@ Tests:
 
 Docs:
 
-- [ ] `docs/development/aggregation.md`: the Tile term, which says that a task receives every
+- [x] `docs/development/aggregation.md`: the Tile term, which says that a task receives every
       chunk its tile overlaps, whole; the cut tasks in the flowchart and in the table of steps; and
-      the drawing above.
-- [ ] [Limitations](#limitations): the bullet on whole chunks.
+      the drawing above. Done 2026-12-28: the Tile term says its tasks stitch it from its pieces,
+      and a fourth term, Cut; a paragraph "Pieces and cuts" after the tiles (c), with the row of
+      three chunks of change 2, drawn as in the docstring of `ChunkPlan`, and the guard in words;
+      `plan_cuts` and `_cut` as steps 4 and 5 of the flowchart and of the table of steps, so that
+      the group, statistics and stacking steps are now 6 to 8; and in the walkthrough of the small
+      mask, the cut of chunk (0, 1), which copies rows 0–2 of column 4 for tile (0, 0), checked
+      with `plan_cuts` on that mask.
+- [x] [Limitations](#limitations): the bullet on whole chunks. Done 2026-12-28: a task receives
+      whole the chunks of which its tile has the largest piece, and the cuts of the others.
 
 ## Histograms instead of tiles, for images of 32 bits or less
 
@@ -1697,9 +1708,10 @@ In this order, running the focused tests of each step:
 4. [x] [Move the aggregators to `harpy.aggregation`](#move-the-aggregators-to-harpyaggregation),
        before section 3, which imports them.
 5. [x] [Docs page: how `DistributionAggregator` works](#docs-page-how-distributionaggregator-works).
-6. [ ] [Tiles as one graph layer, with pieces](#tiles-as-one-graph-layer-with-pieces), once its
+6. [x] [Tiles as one graph layer, with pieces](#tiles-as-one-graph-layer-with-pieces), once its
        decisions are confirmed, before section 3: cells, the main use of sections 3 and 4, run on
-       the tiles.
+       the tiles. Two of its Open items stay open: the number of tasks with many channel chunks,
+       and where the traffic between workers goes.
 7. [ ] [Histograms instead of tiles](#histograms-instead-of-tiles-for-images-of-32-bits-or-less),
        before section 3, so that the notes of sections 3 and 4 describe both paths once, and their
        tests, which compare with `DistributionAggregator`, run on both.
@@ -1716,10 +1728,13 @@ In this order, running the focused tests of each step:
 - `DistributionAggregator` has no per-task byte budget, unlike `max_task_bytes` of
   `MomentAggregator`. A task holds its tile for every channel of one image chunk, so the
   channel chunking of the image sets its memory.
-- A task receives every chunk its tile overlaps, whole, and cuts its pieces out of them inside the
-  task, so its peak memory is those chunks, not the tile alone: up to 3 chunks per axis (9 in 2D,
-  27 in 3D) when the instances are smaller than the chunks, more when they are larger. The class
-  docstring counts them since 2026-12-23; before, it gave the tile alone.
+- A task receives whole the chunks of which its tile has the largest piece, usually its own chunk
+  only, and of the other chunks its tile overlaps the cut: the copies of the pieces of every tile
+  that uses that cut, not only its own. Its peak memory is those, and a copy of the tile stitched
+  from them, not the tile alone. When the instances are large for the chunks, the guard gives
+  every tile that needs a chunk the chunk whole, as before the cuts. The class Notes count them
+  since 2026-12-28; from 2026-12-23 they gave every chunk the tile overlaps, whole, and before
+  that the tile alone.
 - With `depth` not exposed, an instance with a large bounding box is read whole by one task. For
   labels whose instances are scattered over the image, such as pixel-cluster labels, that is the
   whole image. This applies only when distribution statistics are requested; pixel clustering uses
@@ -2670,3 +2685,38 @@ In this order, running the focused tests of each step:
   function exists, names `compute_instance_boxes` as the other place a switch changes, and adds
   that the aggregator raises until then. `test_distribution.py` and `test_reference.py` (138)
   pass.
+
+- 2026-12-28: the documentation of
+  [Tiles as one graph layer, with pieces](#tiles-as-one-graph-layer-with-pieces), which completes
+  step 6 of the [Implementation order](#implementation-order). Two of its Open items stay open:
+  the number of tasks with many channel chunks, and where the traffic between workers goes.
+  - The docstring of `_build_graph` lists the three kinds of task of the layer, cut, group and
+    statistics, and says which chunk of the array each statistics task is. Its Examples take the
+    row of three chunks of the docstring of `ChunkPlan`: a drawing of the tasks of tile 1 in one
+    channel chunk, in three columns, read, cut and the tasks of the tile, with every task a box
+    that says what it does, arrows that say what travels, a whole chunk or a copy, and what each
+    task returns; and a table of every task of the layer with its inputs, listed from the graph
+    of that example built in a scratch script.
+  - The class Notes: a paragraph on the pieces, the cuts and the guard, and the peak memory per
+    kind of task, with the figures of the timing task (see the code task of the class Notes).
+  - `docs/development/aggregation.md`: five terms, with Piece and Cut new and the Tile term
+    rewritten; a paragraph "Pieces and cuts", with the row of three chunks drawn as in
+    `ChunkPlan`, the guard in words, and why the largest piece is not cut too: it is usually most
+    of the chunk, so a copy of it would cost nearly a whole chunk more and free only the pixels
+    that no tile needs. The flowchart and the table of steps add the cut plan and the cut tasks
+    as steps 4 and 5, so that grouping, statistics and stacking are steps 6 to 8. In the
+    walkthrough of the small mask, the tile drawings name their pieces, a and c for tile (0, 0)
+    and b for tile (0, 1); steps 4 and 5 show the one cut of that mask, of chunk (0, 1) for tile
+    (0, 0), checked with `plan_cuts`, in a table of the pieces and a drawing of the tasks in the
+    style of the one in `_build_graph`; steps 6 and 7 refer to the pieces.
+  - The module docstring of `_layout.py`, in "The remedy.", says why the largest piece is not cut
+    too; the [Limitations](#limitations) bullet on whole chunks follows the cuts.
+  - The docstring of `test_cuts_in_the_graph_of_aggregate_stats_lazy` refers to "What it solves"
+    in the module docstring of `_layout.py`, and says why the image is chunked differently from
+    the mask: with the same chunks, the test would also pass for a graph that cut the image by
+    the plans of the mask. A scratch script that planned the image with the chunks of the mask
+    made the test fail, with a `KeyError` while building the graph.
+
+  Pre-commit passes on every changed file; the class Notes parse as reStructuredText without
+  warnings. The docs were not built with Sphinx, so the mermaid flowchart is not checked
+  rendered. No code changed, so no tests ran.
