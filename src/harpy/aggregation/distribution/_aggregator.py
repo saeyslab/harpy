@@ -383,13 +383,24 @@ def _normalize_depth(depth: int | Sequence[int] | None, ndim: int) -> tuple[int,
     return depth
 
 
+def _index_dtype(n_pixels: int) -> np.dtype:
+    """
+    The dtype of the positions and instance index that `_group_tile` returns for a tile of `n_pixels` pixels.
+
+    int32 below 2**31 pixels, int64 from 2**31 on. Every statistics task of the tile receives them, one
+    per chunk of channels, and int32 halves them, to 8 bytes per owned pixel. A position is below
+    `n_pixels`, and so is an instance index, as each owned instance has a pixel in the tile.
+    """
+    return np.dtype(np.int32) if n_pixels < 2**31 else np.dtype(np.int64)
+
+
 def _group_tile(
     pieces: list[Piece],
     shape: tuple[int, ...],
     dtype: np.dtype,
     owned_ids: NDArray,
     *arrays: NDArray,
-) -> tuple[NDArray[np.intp], NDArray[np.intp], NDArray[np.intp]]:
+) -> tuple[NDArray[np.signedinteger], NDArray[np.signedinteger], NDArray[np.intp]]:
     """
     Group the pixels of the tile by owned instance: their flat positions, instance index, and count.
 
@@ -407,7 +418,8 @@ def _group_tile(
         7  9  7
 
     `_tile_statistics` flattens the image in the tile in the same order, so `pixel_positions` index
-    it too.
+    it too. `pixel_positions` and `instance_index` have the dtype of `_index_dtype`, int32 unless
+    the tile has 2**31 pixels or more.
     """
     flat = assemble_tile(shape, dtype, pieces, arrays).reshape(-1)
     n_owned = owned_ids.size
@@ -424,12 +436,14 @@ def _group_tile(
     # over the owned id range was at most 1.6x faster, and its size grows with that range.
     candidate_index = np.minimum(np.searchsorted(owned_ids, flat), n_owned - 1)
     pixel_positions = np.flatnonzero(owned_ids[candidate_index] == flat)
-    instance_index = candidate_index[pixel_positions]
+    index_dtype = _index_dtype(flat.size)
+    instance_index = candidate_index[pixel_positions].astype(index_dtype, copy=False)
+    pixel_positions = pixel_positions.astype(index_dtype, copy=False)
     return pixel_positions, instance_index, np.bincount(instance_index, minlength=n_owned)
 
 
 def _tile_statistics(
-    group: tuple[NDArray[np.intp], NDArray[np.intp], NDArray[np.intp]],
+    group: tuple[NDArray[np.signedinteger], NDArray[np.signedinteger], NDArray[np.intp]],
     pieces: list[Piece],
     shape: tuple[int, ...],
     dtype: np.dtype,

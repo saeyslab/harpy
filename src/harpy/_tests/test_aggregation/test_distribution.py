@@ -17,7 +17,7 @@ from loguru import logger
 from scipy import ndimage
 
 from harpy.aggregation import DistributionAggregator
-from harpy.aggregation.distribution._aggregator import _group_tile
+from harpy.aggregation.distribution._aggregator import _group_tile, _index_dtype
 from harpy.aggregation.distribution._layout import (
     ChunkPlan,
     assign_owner_chunks,
@@ -232,6 +232,20 @@ def test_group_tile_finds_the_owned_pixels(dtype, largest_id):
     np.testing.assert_array_equal(pixel_positions, expected_positions)
     np.testing.assert_array_equal(instance_index, [position_of[int(label)] for label in flat[expected_positions]])
     np.testing.assert_array_equal(counts, [(flat == label).sum() for label in owned_ids])
+    assert pixel_positions.dtype == instance_index.dtype == np.int32  # a tile of fewer than 2**31 pixels
+
+
+@pytest.mark.parametrize(
+    ("n_pixels", "expected"),
+    [(1, np.int32), (2**31 - 1, np.int32), (2**31, np.int64), (2**40, np.int64)],
+)
+def test_index_dtype_switches_to_int64_at_2_31_pixels(n_pixels, expected):
+    """
+    The positions and instance index of a tile are int32 below 2**31 pixels and int64 from 2**31 on.
+
+    The largest position in a tile of 2**31 - 1 pixels is 2**31 - 2, which fits int32.
+    """
+    assert _index_dtype(n_pixels) == expected
 
 
 @pytest.mark.parametrize(
