@@ -1269,6 +1269,9 @@ Code:
       bytes per owned pixel by the dtype of the image, and 8 per owned pixel of grouping results;
       the group task 21 bytes per pixel of the tile, and its result, 8 bytes per owned pixel, held
       until the last chunk of channels of the tile has run; the cut task its chunk and the copies.
+      Later the same day, the Notes were shortened to the tile and the sort, with a link to
+      `docs/development/aggregation.md` for the steps and the cuts, which it already describes;
+      the peak memory per kind of task stays, as the page refers to the Notes for it.
 - [x] Timing task, logged here: on the dataset, with threads and on a `LocalCluster` of 4 processes
       × 3 threads, the time, the peak memory and the bytes sent between workers, with the share of
       the grouping results from the transfer log of the workers, against the prototype;
@@ -2699,6 +2702,11 @@ In this order, running the focused tests of each step:
     of that example built in a scratch script.
   - The class Notes: a paragraph on the pieces, the cuts and the guard, and the peak memory per
     kind of task, with the figures of the timing task (see the code task of the class Notes).
+    Later the same day, the Notes were shortened to the tile and the sort, with a link to
+    `docs/development/aggregation.md` for the steps and the cuts, which it already describes;
+    the peak memory per kind of task stays, as the page refers to the Notes for it. The docstring
+    of `aggregate_stats_lazy` no longer calls the bounding-box pass "step 1", as the Notes no
+    longer number their steps.
   - `docs/development/aggregation.md`: five terms, with Piece and Cut new and the Tile term
     rewritten; a paragraph "Pieces and cuts", with the row of three chunks drawn as in
     `ChunkPlan`, the guard in words, and why the largest piece is not cut too: it is usually most
