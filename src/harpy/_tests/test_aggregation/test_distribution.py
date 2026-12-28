@@ -5,7 +5,9 @@ Contract and component tests of `DistributionAggregator`.
 aggregator with itself, and check its messages, errors and components.
 """
 
+import math
 import re
+from collections import defaultdict
 
 import dask.array as da
 import numpy as np
@@ -16,6 +18,14 @@ from scipy import ndimage
 
 from harpy.aggregation import DistributionAggregator
 from harpy.aggregation.distribution._aggregator import _group_tile
+from harpy.aggregation.distribution._layout import (
+    ChunkPlan,
+    assign_owner_chunks,
+    compute_instance_boxes,
+    plan_cuts,
+    plan_tiles,
+    tile_pieces,
+)
 from harpy.aggregation.distribution._order_statistics import (
     build_stat_spec,
     instance_mad,
@@ -222,6 +232,92 @@ def test_group_tile_finds_the_owned_pixels(dtype, largest_id):
     np.testing.assert_array_equal(pixel_positions, expected_positions)
     np.testing.assert_array_equal(instance_index, [position_of[int(label)] for label in flat[expected_positions]])
     np.testing.assert_array_equal(counts, [(flat == label).sum() for label in owned_ids])
+
+
+@pytest.mark.parametrize(
+    ("tile_2", "guarded"),
+    [((slice(0, 4), slice(7, 12)), False), ((slice(0, 4), slice(6, 12)), True)],
+    ids=["cut", "guard"],
+)
+def test_plan_cuts_row_of_three_chunks(tile_2, guarded):
+    """
+    A mask of 4 x 12 pixels in chunks of 4 x 4, where tiles 0 and 2 reach into chunk 1 and tile 1 covers it whole.
+
+    Tile 0 needs columns 4:6 of the mask from chunk 1, 8 pixels, and tile 2 columns 7:8, 4 pixels, or 6:8, 8
+    pixels. The cut of chunk 1 then holds 12 pixels, fewer than the 16 of the chunk, or 16, as many, and the guard
+    gives the chunk whole to every tile.
+    """
+    chunks = ((4,), (4, 4, 4))
+    tiles = [(slice(0, 4), slice(0, 6)), (slice(0, 4), slice(4, 8)), tile_2]
+    if guarded:
+        chunk_1 = ChunkPlan(whole=(0, 1, 2), cut={})
+    else:
+        # tile 1 has the largest piece of chunk 1 and receives it whole
+        chunk_1 = ChunkPlan(whole=(1,), cut={0: (slice(0, 4), slice(0, 2)), 2: (slice(0, 4), slice(3, 4))})
+    # chunks 0 and 2 have one tile each
+    assert plan_cuts(tiles, chunks) == {
+        (0, 0): ChunkPlan(whole=(0,), cut={}),
+        (0, 1): chunk_1,
+        (0, 2): ChunkPlan(whole=(2,), cut={}),
+    }
+
+
+def test_plan_cuts_tie_in_a_chunk_without_tile():
+    """Chunk 1 owns no instance; tiles 0 and 1 reach 2 columns into it each, and the first receives it whole."""
+    chunks = ((4,), (4, 4, 4))
+    tiles = [(slice(0, 4), slice(0, 6)), (slice(0, 4), slice(6, 12))]
+    assert plan_cuts(tiles, chunks) == {
+        (0, 0): ChunkPlan(whole=(0,), cut={}),
+        (0, 1): ChunkPlan(whole=(0,), cut={1: (slice(0, 4), slice(2, 4))}),
+        (0, 2): ChunkPlan(whole=(1,), cut={}),
+    }
+
+
+@pytest.mark.parametrize(
+    ("shape", "chunks"),
+    [((160, 200), (40, 50)), ((160, 200), (8, 8)), ((4, 120, 160), (2, 30, 40))],
+    ids=["2D", "2D, chunks small for the cells", "3D"],
+)
+def test_plan_cuts_gives_every_piece_one_source(shape, chunks):
+    """
+    On a synthetic mask, every tile that needs a chunk receives it whole, or its piece from the cut of the chunk.
+
+    A chunk goes whole to the first tile with its largest piece and is cut for the others, unless one tile needs it,
+    or the guard applies: then every tile receives it whole. The tiles of the bar and the ring reach far into the
+    chunks around them, and chunks of 8 x 8 pixels are small for every cell, so the guard applies to some chunks in
+    each case.
+    """
+    array = _synthetic_mask((1, *shape))[0] if len(shape) == 2 else _synthetic_mask(shape)
+    mask = da.from_array(array, chunks=chunks)
+    boxes = compute_instance_boxes(mask)
+    plans = plan_tiles(boxes, assign_owner_chunks(boxes, mask.chunks), np.arange(boxes.ids.size), mask.chunks, None)
+    chunk_plans = plan_cuts([p.tile for p in plans], mask.chunks)
+
+    users = defaultdict(list)  # chunk -> (tile, slices of its piece within the chunk), in tile order
+    for t, plan in enumerate(plans):
+        for chunk, in_chunk, _ in tile_pieces(mask.chunks, plan.tile):
+            users[chunk].append((t, in_chunk))
+    assert chunk_plans.keys() == users.keys()
+
+    guarded = 0
+    for chunk, chunk_users in users.items():
+        whole, cut = chunk_plans[chunk].whole, chunk_plans[chunk].cut
+        tiles = [t for t, _ in chunk_users]
+        assert sorted((*whole, *cut)) == tiles  # each tile once: in `whole` or a key of `cut`
+        chunk_size = math.prod(axis_chunks[i] for axis_chunks, i in zip(mask.chunks, chunk, strict=True))
+        sizes = [math.prod(s.stop - s.start for s in in_chunk) for _, in_chunk in chunk_users]
+        if cut:
+            assert whole == (tiles[sizes.index(max(sizes))],)
+            assert cut == {t: in_chunk for t, in_chunk in chunk_users if t not in whole}
+            assert sum(sizes) - max(sizes) < chunk_size
+        else:
+            # one tile needs the chunk, or the guard applies: every tile receives it whole
+            assert whole == tuple(tiles)
+            if len(tiles) > 1:
+                assert sum(sizes) - max(sizes) >= chunk_size
+                guarded += 1
+    assert any(chunk_plan.cut for chunk_plan in chunk_plans.values())
+    assert guarded > 0
 
 
 @pytest.mark.parametrize("dtype", [np.bool_, np.uint8, np.int8, np.uint16, np.int16, np.uint32, np.int32, np.float16])

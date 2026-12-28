@@ -41,7 +41,7 @@ def _mask(shape=(1, 120, 150), n_seeds=120, radius=6, seed=0) -> np.ndarray:
     return mask
 
 
-def _raise(block: np.ndarray) -> np.ndarray:
+def _raise(chunk: np.ndarray) -> np.ndarray:
     raise RuntimeError("the image was read")
 
 
@@ -221,10 +221,10 @@ def test_index_subset_order_and_missing_labels():
 @pytest.mark.parametrize("engine", ["numba", "numpy"])
 @pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.uint32, np.int32, np.int64, np.uint64])
 def test_group_labels_matches_unique(dtype, engine):
-    block = np.random.default_rng(7).choice(np.array([0, 3, 7, 200], dtype=dtype), size=(2, 30, 40))
-    labels, counts, instance_index = _group_labels(block, engine)
-    expected_labels, expected_index, expected_counts = np.unique(block, return_inverse=True, return_counts=True)
-    assert labels.dtype == block.dtype
+    chunk = np.random.default_rng(7).choice(np.array([0, 3, 7, 200], dtype=dtype), size=(2, 30, 40))
+    labels, counts, instance_index = _group_labels(chunk, engine)
+    expected_labels, expected_index, expected_counts = np.unique(chunk, return_inverse=True, return_counts=True)
+    assert labels.dtype == chunk.dtype
     np.testing.assert_array_equal(labels, expected_labels)
     np.testing.assert_array_equal(counts, expected_counts)
     np.testing.assert_array_equal(instance_index, expected_index.reshape(-1))
@@ -234,7 +234,7 @@ def test_group_labels_matches_unique(dtype, engine):
     ("dtype", "largest_label"),
     [
         (np.int32, 200),  # lookup table
-        (np.int64, 5_000_000),  # pd.factorize: the label range is too large for a block this small
+        (np.int64, 5_000_000),  # pd.factorize: the label range is too large for a chunk this small
         (np.uint64, 2**63 + 5),  # pd.factorize: the mask is uint64
     ],
     ids=["lookup table", "sparse labels", "uint64 above 2**63"],
@@ -244,9 +244,9 @@ def test_group_labels_counts_runs_and_a_remainder(dtype, largest_label, engine):
     """Runs of equal labels, as in a mask, over a number of pixels that the four copies of the counts do not divide."""
     rng = np.random.default_rng(7)
     run_labels = rng.choice(np.array([0, 3, 7, largest_label], dtype=dtype), size=100)
-    block = np.repeat(run_labels, rng.integers(3, 12, size=100))[: 3 * 7 * 11].reshape(3, 7, 11)  # 231 pixels
-    labels, counts, instance_index = _group_labels(block, engine)
-    expected_labels, expected_index, expected_counts = np.unique(block, return_inverse=True, return_counts=True)
+    chunk = np.repeat(run_labels, rng.integers(3, 12, size=100))[: 3 * 7 * 11].reshape(3, 7, 11)  # 231 pixels
+    labels, counts, instance_index = _group_labels(chunk, engine)
+    expected_labels, expected_index, expected_counts = np.unique(chunk, return_inverse=True, return_counts=True)
     np.testing.assert_array_equal(labels, expected_labels)
     np.testing.assert_array_equal(counts, expected_counts)
     np.testing.assert_array_equal(instance_index, expected_index.reshape(-1))
@@ -255,7 +255,7 @@ def test_group_labels_counts_runs_and_a_remainder(dtype, largest_label, engine):
 @pytest.mark.parametrize(
     ("dtype", "largest_label"),
     [
-        (np.int64, 5_000_000),  # the label range is too large for a lookup table over a block this small
+        (np.int64, 5_000_000),  # the label range is too large for a lookup table over a chunk this small
         (np.uint64, 2**63 + 5),  # ids of 2**63 and more wrap in the int64 arithmetic of the lookup table
     ],
     ids=["sparse labels", "uint64 above 2**63"],
@@ -263,10 +263,10 @@ def test_group_labels_counts_runs_and_a_remainder(dtype, largest_label, engine):
 @pytest.mark.parametrize("engine", ["numba", "numpy"])
 def test_group_labels_without_lookup_table_matches_unique(dtype, largest_label, engine):
     """Labels a lookup table cannot hold go through pd.factorize, with the same result as np.unique."""
-    block = np.random.default_rng(7).choice(np.array([0, 3, 7, largest_label], dtype=dtype), size=(2, 30, 40))
-    labels, counts, instance_index = _group_labels(block, engine)
-    expected_labels, expected_index, expected_counts = np.unique(block, return_inverse=True, return_counts=True)
-    assert labels.dtype == block.dtype
+    chunk = np.random.default_rng(7).choice(np.array([0, 3, 7, largest_label], dtype=dtype), size=(2, 30, 40))
+    labels, counts, instance_index = _group_labels(chunk, engine)
+    expected_labels, expected_index, expected_counts = np.unique(chunk, return_inverse=True, return_counts=True)
+    assert labels.dtype == chunk.dtype
     np.testing.assert_array_equal(labels, expected_labels)
     np.testing.assert_array_equal(counts, expected_counts)
     np.testing.assert_array_equal(instance_index, expected_index.reshape(-1))
@@ -275,11 +275,11 @@ def test_group_labels_without_lookup_table_matches_unique(dtype, largest_label, 
 def test_use_lookup_table_limits():
     """The table of 16 bytes per id may take 8 bytes per pixel or 8 MiB, whichever is larger."""
     dtype = np.dtype(np.int32)
-    # a small block: the 8 MiB floor decides
+    # a small chunk: the 8 MiB floor decides
     largest = (8 << 20) // 16
     assert _use_lookup_table(largest, 600, dtype)
     assert not _use_lookup_table(largest + 1, 600, dtype)
-    # a large block, 4 times the pixels of the floor: 8 bytes per pixel decides
+    # a large chunk, 4 times the pixels of the floor: 8 bytes per pixel decides
     n_pixels = 1 << 22
     largest = 8 * n_pixels // 16
     assert _use_lookup_table(largest, n_pixels, dtype)
@@ -293,7 +293,7 @@ def test_use_lookup_table_never_for_uint64():
 
 
 def test_use_lookup_table_never_for_2_31_pixels():
-    """The table counts in int32, so a block of 2**31 pixels or more goes through pd.factorize."""
+    """The table counts in int32, so a chunk of 2**31 pixels or more goes through pd.factorize."""
     dtype = np.dtype(np.int32)
     assert _use_lookup_table(1, 2**31 - 1, dtype)
     assert not _use_lookup_table(1, 2**31, dtype)
@@ -314,16 +314,16 @@ def test_channel_batches_follow_max_task_bytes(monkeypatch):
     stats = (*STATS, "min", "max", "center_of_mass")
     expected = MomentAggregator(mask_da, image_da).aggregate_stats(stats)
 
-    blocks_per_task = []
+    chunks_per_task = []
 
-    def record(mask_block, offset, request, engine, *image_blocks):
-        blocks_per_task.append(len(image_blocks))
-        return _chunk_partial(mask_block, offset, request, engine, *image_blocks)
+    def record(mask_chunk, offset, request, engine, *image_chunks):
+        chunks_per_task.append(len(image_chunks))
+        return _chunk_partial(mask_chunk, offset, request, engine, *image_chunks)
 
     monkeypatch.setattr("harpy.aggregation.moments._aggregator._chunk_partial", record)
     # one channel of a spatial chunk is 40 * 50 * 2 bytes, so a task gets at most two channel chunks
     actual = MomentAggregator(mask_da, image_da, max_task_bytes="8000B").aggregate_stats(stats)
-    assert sorted(blocks_per_task) == [1] * 9 + [2] * 18  # 9 spatial chunks, channel batches [0, 1], [2, 3], [4]
+    assert sorted(chunks_per_task) == [1] * 9 + [2] * 18  # 9 spatial chunks, channel batches [0, 1], [2, 3], [4]
     for e, a, name in zip(expected, actual, stats, strict=True):
         pd.testing.assert_frame_equal(a, e, check_exact=True, obj=name)
 

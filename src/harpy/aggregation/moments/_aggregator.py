@@ -133,7 +133,7 @@ class MomentAggregator:
     engine
         Per-chunk kernels and merge of partial results. ``"numba"`` (default) runs compiled
         loops that release the GIL, so Dask threads run them in parallel. numba has no float16,
-        so a task copies the float16 image blocks it reads to float32, which needs twice their
+        so a task copies the float16 image chunks it reads to float32, which needs twice their
         size in extra memory; the statistics are the same. ``"numpy"`` uses
         :func:`numpy.bincount` and :func:`numpy.minimum.at`, which hold the GIL and allocate
         temporaries per channel, and merges with numpy expressions, which allocate temporaries
@@ -276,28 +276,28 @@ class MomentAggregator:
                 f"Pass 'image_dask_array' when creating it, or request only {list(_MASK_STATS)}."
             )
 
-        mask_blocks = self._mask.to_delayed().ravel()
-        # (channel chunks, spatial chunks), same spatial order as mask_blocks
-        image_blocks = np.empty((0, mask_blocks.size), dtype=object)
+        delayed_mask = self._mask.to_delayed().ravel()
+        # (channel chunks, spatial chunks), same spatial order as delayed_mask
+        delayed_image = np.empty((0, delayed_mask.size), dtype=object)
         batches = [[]]
         if request.reads_image:
-            image_blocks = self._image.to_delayed().reshape(self._image.numblocks[0], -1)
+            delayed_image = self._image.to_delayed().reshape(self._image.numblocks[0], -1)
             channel_nbytes = int(np.prod(self._image.chunksize[1:])) * self._image.dtype.itemsize
             batches = _channel_batches(self._image.chunks[0], channel_nbytes, self._max_task_bytes)
         starts = [np.cumsum((0, *sizes[:-1])) for sizes in self._mask.chunks]
         partials = []
-        for i, block_index in enumerate(np.ndindex(*self._mask.numblocks)):
+        for i, chunk_index in enumerate(np.ndindex(*self._mask.numblocks)):
             offset = None
             if request.center_of_mass:
-                offset = tuple(int(starts[axis][b]) for axis, b in enumerate(block_index))
+                offset = tuple(int(starts[axis][b]) for axis, b in enumerate(chunk_index))
             # One task per spatial chunk and batch of channel chunks groups the labels and handles
             # the channel chunks of its batch, so no label grouping is passed between tasks. The
-            # image blocks go in as separate arguments: for a list argument holding Delayed objects,
+            # image chunks go in as separate arguments: for a list argument holding Delayed objects,
             # dask culls the whole graph on every call. The batches of a spatial chunk are joined
-            # right away, so dask runs them together and can release the mask block.
+            # right away, so dask runs them together and can release the mask chunk.
             parts = [
                 dask.delayed(_chunk_partial)(
-                    mask_blocks[i], offset if b == 0 else None, request, self._engine, *image_blocks[batch, i]
+                    delayed_mask[i], offset if b == 0 else None, request, self._engine, *delayed_image[batch, i]
                 )
                 for b, batch in enumerate(batches)
             ]
@@ -441,19 +441,19 @@ def _channel_batches(channel_chunks: Sequence[int], channel_nbytes: int, budget:
 
 
 def _chunk_partial(
-    mask_block: NDArray,
+    mask_chunk: NDArray,
     offset: tuple[int, ...] | None,
     request: _Request,
     engine: str,
-    *image_blocks: NDArray,
+    *image_chunks: NDArray,
 ) -> _Partial:
-    """Statistics of one spatial chunk for the channel chunks in `image_blocks`, and its coordinate sums if `offset` is given."""
-    group = _group_labels(mask_block, engine)
+    """Statistics of one spatial chunk for the channel chunks in `image_chunks`, and its coordinate sums if `offset` is given."""
+    group = _group_labels(mask_chunk, engine)
     labels, counts, instance_index = group
-    channel_partials = [_chunk_image_stats(group, block, request, engine) for block in image_blocks]
+    channel_partials = [_chunk_image_stats(group, chunk, request, engine) for chunk in image_chunks]
     partial = _join_channels(*channel_partials) if channel_partials else _Partial(labels, counts)
     if offset is not None:
-        partial.coordinate_sum = _coordinate_sums(instance_index, mask_block.shape, labels.size, engine)
+        partial.coordinate_sum = _coordinate_sums(instance_index, mask_chunk.shape, labels.size, engine)
         partial.coordinate_sum += counts[:, None] * np.asarray(offset, dtype=np.float64)
     return partial
 
@@ -474,7 +474,7 @@ def _coordinate_kernel(instance_index, nz, ny, nx, k):  # pragma: no cover (comp
 
 
 def _coordinate_sums(instance_index: NDArray, shape: tuple[int, ...], k: int, engine: str) -> NDArray:
-    """Sum of the block-local ``z, y, x`` coordinates per label, shape ``(k, 3)``."""
+    """Sum of the chunk-local ``z, y, x`` coordinates per label, shape ``(k, 3)``."""
     if engine == "numba":
         return _coordinate_kernel(instance_index, *shape, k)
     out = np.empty((k, 3))
@@ -581,7 +581,7 @@ def _image_kernel(instance_index, values, k, order, minimum, maximum, bounds):  
 
 def _chunk_image_stats(
     group: tuple[NDArray, NDArray, NDArray],
-    image_block: NDArray,
+    image_chunk: NDArray,
     request: _Request,
     engine: str = "numba",
 ) -> _Partial:
@@ -590,7 +590,7 @@ def _chunk_image_stats(
     NaN values are left out (see module docstring); `valid` is set where it differs from `counts`.
     """
     labels, counts, instance_index = group
-    image = image_block.reshape(image_block.shape[0], -1)
+    image = image_chunk.reshape(image_chunk.shape[0], -1)
     if engine == "numba" and image.dtype == np.float16:
         # numba has no float16; float32 holds every float16 value exactly, so the partial results,
         # minimum and maximum included, are those of the float16 values, in float32

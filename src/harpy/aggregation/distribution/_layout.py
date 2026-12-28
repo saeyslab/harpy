@@ -12,13 +12,13 @@ whose index names it; a chunk that owns none has no tile. A tile always overlaps
 holds the midpoints of the bounding boxes of its instances, and can overlap others: those are the
 chunks of its pieces.
 
-A block is the NumPy array of one chunk, as Dask hands it to a task. A piece is the part of one
-chunk that lies inside a tile. `tile_pieces` gives each piece as (chunk index, slice within the
-chunk, slice within the tile); `assemble_tile` cuts each block with the first slice and copies the
-result into the tile at the second. For a mask of 8 × 8 pixels in chunks of 4 × 4, let chunk (0, 0)
-own one instance, whose bounding box covers rows 2:6 and columns 1:7: the midpoint of the box,
-(3.5, 3.5), lies in chunk (0, 0). The tile of chunk (0, 0) is then rows 2:6 and columns 1:7, and
-reaches into the three other chunks; its four pieces are A to D:
+Dask hands a task each chunk it depends on as one NumPy array, whole. A piece is the part of one
+chunk that lies inside a tile: `tile_pieces` says, for each piece, which chunk it comes from,
+where it lies within that chunk and where it goes within the tile, and `assemble_tile` copies
+each piece from its chunk to its place in the tile. For a mask of 8 × 8 pixels in chunks of
+4 × 4, let chunk (0, 0) own one instance, whose bounding box covers rows 2:6 and columns 1:7:
+the midpoint of the box, (3.5, 3.5), lies in chunk (0, 0). The tile of chunk (0, 0) is then
+rows 2:6 and columns 1:7, and reaches into the three other chunks; its four pieces are A to D:
 
     columns    0 1 2 3   4 5 6 7
               +-------+-------+
@@ -48,13 +48,52 @@ reaches into the three other chunks; its four pieces are A to D:
 
 `tile_pieces` finds the pieces per axis and combines them: the rows 2:6 cross row chunks 0 and 1,
 the columns 1:7 cross column chunks 0 and 1, so four pieces. A tile inside one chunk has one
-piece, and `assemble_tile` returns a view of its block. The image is cut to the same tile with its
+piece, and `assemble_tile` returns a view of that chunk. The image is cut to the same tile with its
 own pieces, as it may be chunked differently; its channel axis is copied whole.
+
+Cuts.
+
+The problem. A task takes its pieces out of chunks, but Dask hands a task the whole result of each
+task it depends on: to take a strip out of a neighbouring chunk, a tile's task must receive that
+whole chunk. Every chunk would then go whole to every tile that reaches into it. With threads, a
+chunk stays in memory until the last of those tiles has run; on a cluster, each of those tasks on
+another worker receives a copy of the whole chunk.
+
+The remedy. Per chunk, one tile receives the chunk whole: the tile with the largest piece of it,
+the first in tile order on ties, usually the chunk's own tile. The pieces that the other tiles
+need are copied out of the chunk by one small task, the cut of that chunk. The slices it copies
+are known before the graph is built, from the bounding boxes of the instances, and are written
+into the task; its only input from another task is the chunk, so it can run as soon as the chunk
+is read. It returns the copies keyed by tile; each of the other tiles receives them all and takes
+its own. One cut per chunk, not one task per piece, keeps the number of tasks low. `plan_cuts`
+writes this down as a `ChunkPlan` per chunk; the docstring of `ChunkPlan` works through a row of
+three chunks.
+
+What it solves. A chunk is held only until its cut and one tile have run, and the other tiles
+receive copies of their strips instead of whole chunks.
+
+The guard. Every tile that uses a cut receives all its copies, not only its own. With instances
+large for the chunks, the pieces of a chunk can overlap, and a cut can hold more pixels than its
+chunk:
+
+                          chunk 1
+                +-------------------------+
+      tile 1:   |=========================|   the largest piece: receives the chunk whole
+      tile 0:   |=================|           needs 70% of the chunk
+      tile 2:           |=================|   needs 70% of the chunk
+
+    the cut holds 140% of the chunk, and tiles 0 and 2 each receive it:
+    1 + 1.4 + 1.4 = 3.8 chunks, against 3 if every tile receives the chunk whole
+
+So when the pieces of a cut hold as many pixels as their chunk or more, every tile receives the
+chunk whole and the chunk has no cut.
 """
 
 from __future__ import annotations
 
 import itertools
+import math
+from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -93,6 +132,54 @@ class TilePlan:
     truncated: NDArray[np.bool_]  # owned instances not complete inside `tile`
 
 
+@dataclass(frozen=True)
+class ChunkPlan:
+    """
+    What to do with one chunk: which tiles receive it whole, and which slices its cut copies for which other tiles.
+
+    The plan is per chunk because a chunk is what Dask hands a task, and it hands it whole: one chunk is the output
+    of one read task. `plan_cuts` makes one plan per chunk that a tile overlaps, keyed by its chunk index. Read a
+    plan as: chunk (0, 0) goes whole to tile 0, and its cut copies these slices for tile 1. The module docstring
+    says why chunks are cut, and when not (the guard).
+
+    Attributes
+    ----------
+    whole
+        The tiles that receive the chunk whole, by their position in plan order: the tile with the largest piece of
+        the chunk; or every tile that needs the chunk, when one tile needs it or the guard applies.
+    cut
+        Per other tile that needs a piece of the chunk, keyed by its position in plan order as in `whole`, the
+        slices of that piece within the chunk. The cut task of the chunk copies them and returns the copies under
+        the same keys, and each of these tiles takes its own. Empty when the chunk has no cut task.
+
+    Examples
+    --------
+    A row of three chunks, with each tile drawn over the columns it covers. A tile is a box set by the instances
+    its chunk owns, not by the chunk grid: tile 0 is smaller than its chunk, and tile 1 reaches into both
+    neighbours. The plans are keyed by chunk index, here (0, 0) to (0, 2); every number inside a plan is a tile::
+
+        columns   0 1 2 3 | 4 5 6 7 | 8 9 10 11
+        chunk     (0, 0)  | (0, 1)  | (0, 2)
+        tile 0    x x x   |         |
+        tile 1          P | Q Q Q Q | R
+        tile 2            |         |   x  x  x
+
+        (0, 0)   ChunkPlan(whole=(0,), cut={1: slices of P})   goes whole to tile 0; its cut copies P for tile 1
+        (0, 1)   ChunkPlan(whole=(1,), cut={})                 goes whole to tile 1; no cut
+        (0, 2)   ChunkPlan(whole=(2,), cut={1: slices of R})   goes whole to tile 2; its cut copies R for tile 1
+
+    Tile 0 receives chunk (0, 0) whole, all four columns, and takes columns 0 to 2 from it. Tile 1 receives chunk
+    (0, 1) whole, which is its piece Q, and takes P and R, the copies under key 1, from the cuts of chunks (0, 0)
+    and (0, 2). Every tile that needs a chunk is either in `whole` or a key of `cut`, never both.
+
+    Tile t is the tile of `plans[t]`, the plans of `plan_tiles`, numbered by position, not by chunk: a chunk that
+    owns no instance has no tile, so the two numberings differ in general. Here they happen to agree.
+    """
+
+    whole: tuple[int, ...]
+    cut: dict[int, tuple[slice, ...]]
+
+
 def _chunk_starts(chunks: tuple[tuple[int, ...], ...]) -> list[NDArray[np.int64]]:
     return [np.r_[0, np.cumsum(c)[:-1]].astype(np.int64) for c in chunks]
 
@@ -110,10 +197,10 @@ def _sort_labels_with_positions(labels: NDArray, positions: NDArray[np.intp]) ->
     return labels[order], positions[order]
 
 
-def _block_instance_boxes(block: NDArray, offset: tuple[int, ...]) -> NDArray[np.int64]:
-    """Per instance in `block`: ``[id, area, min_0..min_n, max_0..max_n]`` in global coordinates."""
-    ndim = block.ndim
-    flat = block.reshape(-1)
+def _chunk_instance_boxes(chunk: NDArray, offset: tuple[int, ...]) -> NDArray[np.int64]:
+    """Per instance in `chunk`: ``[id, area, min_0..min_n, max_0..max_n]`` in global coordinates."""
+    ndim = chunk.ndim
+    flat = chunk.reshape(-1)
     positions = np.flatnonzero(flat)
     if positions.size == 0:
         return np.empty((0, 2 + 2 * ndim), dtype=np.int64)
@@ -122,7 +209,7 @@ def _block_instance_boxes(block: NDArray, offset: tuple[int, ...]) -> NDArray[np
     out = np.empty((starts.size, 2 + 2 * ndim), dtype=np.int64)
     out[:, 0] = labels[starts]
     out[:, 1] = np.diff(np.r_[starts, labels.size])
-    for axis, coordinate in enumerate(np.unravel_index(positions, block.shape)):
+    for axis, coordinate in enumerate(np.unravel_index(positions, chunk.shape)):
         out[:, 2 + axis] = np.minimum.reduceat(coordinate, starts) + offset[axis]
         out[:, 2 + ndim + axis] = np.maximum.reduceat(coordinate, starts) + offset[axis]
     return out
@@ -132,9 +219,11 @@ def compute_instance_boxes(mask: da.Array) -> InstanceBoxes:
     """One pass over `mask`: the area and bounding box of every non-zero instance."""
     ndim = mask.ndim
     starts = _chunk_starts(mask.chunks)
-    blocks = mask.to_delayed()
+    delayed_chunks = mask.to_delayed()
     tasks = [
-        dask.delayed(_block_instance_boxes)(blocks[index], tuple(int(starts[a][i]) for a, i in enumerate(index)))
+        dask.delayed(_chunk_instance_boxes)(
+            delayed_chunks[index], tuple(int(starts[a][i]) for a, i in enumerate(index))
+        )
         for index in np.ndindex(mask.numblocks)
     ]
     table = np.concatenate(dask.compute(*tasks), axis=0)
@@ -253,22 +342,64 @@ def tile_pieces(chunks: tuple[tuple[int, ...], ...], tile: tuple[slice, ...]) ->
     ]
 
 
+def _size(slices: tuple[slice, ...]) -> int:
+    return math.prod(s.stop - s.start for s in slices)
+
+
+def plan_cuts(
+    tiles: Sequence[tuple[slice, ...]], chunks: tuple[tuple[int, ...], ...]
+) -> dict[tuple[int, ...], ChunkPlan]:
+    """
+    Plan, per chunk, which tiles receive it whole and which pieces its cut copies for the other tiles.
+
+    The tile with the largest piece of a chunk receives it whole, the first in `tiles` order on ties; the pieces of
+    the others go into the cut of the chunk. A chunk that one tile needs has no cut, nor does one whose cut would
+    hold as many pixels as the chunk or more (the guard). `ChunkPlan` draws a cut, and the module docstring the guard.
+
+    Parameters
+    ----------
+    tiles
+        The tile of each plan, as slices of the whole array, in plan order.
+    chunks
+        The spatial chunks of the array: those of the mask, or those of the image without its channel axis.
+
+    Returns
+    -------
+    A `ChunkPlan` per chunk that a tile overlaps, keyed by its chunk index.
+    """
+    users: defaultdict[tuple[int, ...], list[tuple[int, tuple[slice, ...]]]] = defaultdict(list)
+    for t, tile in enumerate(tiles):
+        for chunk, in_chunk, _ in tile_pieces(chunks, tile):
+            users[chunk].append((t, in_chunk))  # in tile order
+    plans = {}
+    for chunk, chunk_users in users.items():
+        sizes = [_size(in_chunk) for _, in_chunk in chunk_users]
+        largest = sizes.index(max(sizes))  # the first on ties
+        others = chunk_users[:largest] + chunk_users[largest + 1 :]
+        chunk_size = math.prod(chunks[axis][i] for axis, i in enumerate(chunk))
+        if not others or sum(sizes) - sizes[largest] >= chunk_size:  # one tile, or the guard
+            plans[chunk] = ChunkPlan(whole=tuple(t for t, _ in chunk_users), cut={})
+        else:
+            plans[chunk] = ChunkPlan(whole=(chunk_users[largest][0],), cut=dict(others))
+    return plans
+
+
 def assemble_tile(
     shape: tuple[int, ...],
     dtype: np.dtype,
     pieces: Sequence[Piece],
-    blocks: Sequence[NDArray],
+    arrays: Sequence[NDArray],
 ) -> NDArray:
     """
-    Stitch a tile from its pieces, given the blocks of their chunks, one per piece.
+    Stitch a tile from its pieces, given the arrays of their chunks, one per piece.
 
-    Leading (e.g. channel) axes are copied whole. A tile inside one chunk is a view of its block.
+    Leading (e.g. channel) axes are copied whole. A tile inside one chunk is a view of that chunk.
     The module docstring draws an example.
     """
-    if len(blocks) == 1:
+    if len(arrays) == 1:
         _, in_chunk, _ = pieces[0]
-        return blocks[0][(Ellipsis, *in_chunk)]
+        return arrays[0][(Ellipsis, *in_chunk)]
     out = np.empty(shape, dtype=dtype)
-    for block, (_, in_chunk, in_tile) in zip(blocks, pieces, strict=True):
-        out[(Ellipsis, *in_tile)] = block[(Ellipsis, *in_chunk)]
+    for array, (_, in_chunk, in_tile) in zip(arrays, pieces, strict=True):
+        out[(Ellipsis, *in_tile)] = array[(Ellipsis, *in_chunk)]
     return out
