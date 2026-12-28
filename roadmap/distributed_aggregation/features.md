@@ -1218,10 +1218,13 @@ Code:
       piece, or the copies of a cut, from which they take their own; `aggregate_stats` computes
       with `persist().compute()`. The comment in `_build_graph` on the chunks as separate arguments
       goes.
-- [ ] `_group_tile` returns int32 positions and index for tiles of fewer than 2³¹ pixels, with the
+- [x] `_group_tile` returns int32 positions and index for tiles of fewer than 2³¹ pixels, with the
       dtype from a small helper. `_tile_statistics` and `sort_by_instance` take int32 as they are:
       the image is indexed with the positions in NumPy, and `sort_by_instance` converts the index
-      to uint64 before its numba sort, so nothing compiles again.
+      to uint64 before its numba sort, so nothing compiles again. Done as `_index_dtype(n_pixels)`
+      in `_aggregator.py`; `_group_tile` casts both after `np.flatnonzero`, and the counts stay
+      `np.intp`. The instance index fits as the positions do, as each owned instance has a pixel
+      in the tile.
 - [ ] The statistics tasks receive `owned_ids` only under `nan_policy="raise"`, the one place
       `_tile_statistics` reads them. Each statistics task is stored in the graph with its
       arguments: on synthetic tiles of 27 ids about 1 KB, so with the 243 ids per tile of the
@@ -1273,7 +1276,10 @@ Tests:
       only until its cut and one tile have run. Not tested: the release at run time, as a callback
       on the synchronous scheduler would test Dask's own counting, through `state["cache"]`, an
       internal of the local scheduler.
-- [ ] The helper of the index dtype: int32 below 2³¹ pixels, int64 from 2³¹ on.
+- [x] The helper of the index dtype: int32 below 2³¹ pixels, int64 from 2³¹ on. In
+      `test_distribution.py`: `test_index_dtype_switches_to_int64_at_2_31_pixels`, at 1, 2³¹ − 1,
+      2³¹ and 2⁴⁰ pixels; and `test_group_tile_finds_the_owned_pixels` checks that a small tile
+      returns int32.
 - [ ] `test_distribution.py` and `test_reference.py` as they are: they compare with scipy in 2D
       and 3D, with the image chunked as the mask and differently, a bar across many chunks,
       `index`, `depth` and each `nan_policy`. Except the test that calls `_group_tile` with its
@@ -2470,3 +2476,21 @@ In this order, running the focused tests of each step:
   cut task and the tiles in `whole` as dependents, the other tiles depend on the cut, and the cut
   returns copies that share no memory with the chunk. Not planned: a test of the release at run
   time, which would test Dask's own counting through an internal of the local scheduler.
+- 2026-12-28: the grouping results in int32, change 4 of
+  [Tiles as one graph layer, with pieces](#tiles-as-one-graph-layer-with-pieces), the second step
+  of its order after the cut plan. `_index_dtype(n_pixels)` in `_aggregator.py` gives int32 below
+  2³¹ pixels and int64 from 2³¹ on; `_group_tile` casts `pixel_positions` and `instance_index` to
+  it after `np.flatnonzero`, and the counts stay `np.intp`. The instance index fits wherever the
+  positions do, as the owned ids come from the boxes of the mask and the tile covers their boxes,
+  so each owned instance has a pixel in the tile. The type hints of the result of `_group_tile`
+  and of `group` in `_tile_statistics` say `np.signedinteger` instead of `np.intp`; nothing else
+  changes, as `sort_by_instance` converts the index to uint64 before its radix sort and its
+  `np.lexsort` path takes int32 too. New test `test_index_dtype_switches_to_int64_at_2_31_pixels`,
+  at 1, 2³¹ − 1, 2³¹ and 2⁴⁰ pixels; `test_group_tile_finds_the_owned_pixels` checks that a small
+  tile returns int32. The int64 path of `_group_tile` itself is not tested, as it needs a tile of
+  2³¹ pixels. `test_distribution.py` and `test_reference.py` (132) pass. The class Notes still
+  give the 20 to 30 bytes per owned pixel of a statistics task and the 21 bytes per tile pixel of
+  the grouping task, measured with int64 results: a statistics task now receives 8 bytes per owned
+  pixel of grouping results instead of 16, and the grouping task holds up to 4 bytes per owned
+  pixel more while it casts. Both figures are to be measured again with the class Notes task of
+  the step of `_aggregator.py`, which rewrites that paragraph.
