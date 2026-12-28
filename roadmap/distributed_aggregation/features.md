@@ -1258,6 +1258,21 @@ Tests:
       the guard at exactly as many pixels; a tie in a chunk that owns no instance; and every piece
       of every tile on synthetic masks, in 2D and 3D and with chunks of 8 × 8 pixels, where the
       guard applies in each case.
+- [x] The pixels the tasks receive per chunk, from the plan alone: the problem of the module
+      docstring, every tile that needs a chunk receiving it whole, against the plan, where every
+      tile that uses a cut receives all of it. A chunk with a cut sends fewer pixels, one without
+      as many; over the mask, fewer. This also checks the guard decision's claim that no tile
+      receives more from a chunk than today. In `test_distribution.py`: chunk 1 of the row of
+      three chunks, 40 pixels against 48 with the cut and 48 against 48 under the guard; and every
+      chunk of the synthetic masks of the test above.
+- [ ] What the cuts solve, in the graph of `aggregate_stats_lazy` on a small mask: the only tasks
+      that depend on the read task of a chunk are its cut task and the tiles in `whole`; every
+      other tile that needs the chunk depends on its cut; and the cut returns, per tile, a copy of
+      the shape of its piece that shares no memory with the chunk (`np.shares_memory`). As Dask
+      releases a result once all its dependents have run, this also shows that a chunk is held
+      only until its cut and one tile have run. Not tested: the release at run time, as a callback
+      on the synchronous scheduler would test Dask's own counting, through `state["cache"]`, an
+      internal of the local scheduler.
 - [ ] The helper of the index dtype: int32 below 2³¹ pixels, int64 from 2³¹ on.
 - [ ] `test_distribution.py` and `test_reference.py` as they are: they compare with scipy in 2D
       and 3D, with the image chunked as the mask and differently, a bar across many chunks,
@@ -2440,3 +2455,18 @@ In this order, running the focused tests of each step:
   slices. The three phrases match the columns of the table of the example below it; the order of
   the tuple stays where code needs it, in the comment of the `Piece` alias and in the docstring
   of `tile_pieces`.
+- 2026-12-28: tests for what the module docstring of `_layout.py` claims of the cuts. The tests of
+  the cut plan checked its rule, who receives a chunk whole and what its cut holds, not what that
+  gives. "The problem" says that every chunk goes whole to every tile that reaches into it; "What
+  it solves", that a chunk is held only until its cut and one tile have run, and that the other
+  tiles receive copies of their strips. Added to `test_distribution.py`, from the plan alone: the
+  pixels the tasks receive per chunk, whole to every tile against the plan, where every tile that
+  uses a cut receives all of it. In the row of three chunks, chunk 1 sends 40 pixels against 48
+  with the cut, and 48 against 48 under the guard; on the synthetic masks, in 2D and 3D and with
+  chunks of 8 × 8 pixels, a chunk with a cut sends fewer, one without as many, and the mask fewer
+  in all. This also checks the claim of the guard decision that no tile receives more from a
+  chunk than today, which no test checked. 11 tests of the cut plan passed. Added to Tests, for
+  the step of `_aggregator.py`: the graph shows the rest, as the read task of a chunk has only its
+  cut task and the tiles in `whole` as dependents, the other tiles depend on the cut, and the cut
+  returns copies that share no memory with the chunk. Not planned: a test of the release at run
+  time, which would test Dask's own counting through an internal of the local scheduler.

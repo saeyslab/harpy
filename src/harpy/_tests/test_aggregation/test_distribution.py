@@ -241,20 +241,20 @@ def test_group_tile_finds_the_owned_pixels(dtype, largest_id):
 )
 def test_plan_cuts_row_of_three_chunks(tile_2, guarded):
     """
-    A mask of 4 x 12 pixels in chunks of 4 x 4, where tiles 0 and 2 reach into chunk 1 and tile 1 covers it whole.
+    A mask of 4 x 12 pixels in chunks of 4 x 4, where tiles 0 and 2 reach into chunk (0, 1) and tile 1 covers it whole.
 
-    Tile 0 needs columns 4:6 of the mask from chunk 1, 8 pixels, and tile 2 columns 7:8, 4 pixels, or 6:8, 8
-    pixels. The cut of chunk 1 then holds 12 pixels, fewer than the 16 of the chunk, or 16, as many, and the guard
-    gives the chunk whole to every tile.
+    Tile 0 needs columns 4:6 of the mask from chunk (0, 1), 8 pixels, and tile 2 columns 7:8, 4 pixels, or 6:8, 8
+    pixels. The cut of chunk (0, 1) then holds 12 pixels, fewer than the 16 of the chunk, or 16, as many, and the
+    guard gives the chunk whole to every tile.
     """
     chunks = ((4,), (4, 4, 4))
     tiles = [(slice(0, 4), slice(0, 6)), (slice(0, 4), slice(4, 8)), tile_2]
     if guarded:
         chunk_1 = ChunkPlan(whole=(0, 1, 2), cut={})
     else:
-        # tile 1 has the largest piece of chunk 1 and receives it whole
+        # tile 1 has the largest piece of chunk (0, 1) and receives it whole
         chunk_1 = ChunkPlan(whole=(1,), cut={0: (slice(0, 4), slice(0, 2)), 2: (slice(0, 4), slice(3, 4))})
-    # chunks 0 and 2 have one tile each
+    # chunks (0, 0) and (0, 2) have one tile each
     assert plan_cuts(tiles, chunks) == {
         (0, 0): ChunkPlan(whole=(0,), cut={}),
         (0, 1): chunk_1,
@@ -263,7 +263,7 @@ def test_plan_cuts_row_of_three_chunks(tile_2, guarded):
 
 
 def test_plan_cuts_tie_in_a_chunk_without_tile():
-    """Chunk 1 owns no instance; tiles 0 and 1 reach 2 columns into it each, and the first receives it whole."""
+    """Chunk (0, 1) owns no instance; tiles 0 and 1 reach 2 columns into it each, and the first receives it whole."""
     chunks = ((4,), (4, 4, 4))
     tiles = [(slice(0, 4), slice(0, 6)), (slice(0, 4), slice(6, 12))]
     assert plan_cuts(tiles, chunks) == {
@@ -318,6 +318,75 @@ def test_plan_cuts_gives_every_piece_one_source(shape, chunks):
                 guarded += 1
     assert any(chunk_plan.cut for chunk_plan in chunk_plans.values())
     assert guarded > 0
+
+
+def _pixels_received(chunk_plans, chunks):
+    """
+    Per chunk, the pixels its tasks receive, before and with the cuts.
+
+    A pair: the pixels if every tile that needs the chunk receives it whole, and the pixels with the cut plan.
+    """
+    received = {}
+    for chunk, chunk_plan in chunk_plans.items():
+        chunk_size = math.prod(axis_chunks[i] for axis_chunks, i in zip(chunks, chunk, strict=True))
+        cut_size = sum(math.prod(s.stop - s.start for s in slices) for slices in chunk_plan.cut.values())
+        n_tiles = len(chunk_plan.whole) + len(chunk_plan.cut)
+        # every tile that uses the cut receives all of it, not only its own piece
+        with_cuts = len(chunk_plan.whole) * chunk_size + len(chunk_plan.cut) * cut_size
+        received[chunk] = (n_tiles * chunk_size, with_cuts)
+    return received
+
+
+@pytest.mark.parametrize(
+    ("tile_2", "expected"),
+    [((slice(0, 4), slice(7, 12)), (48, 40)), ((slice(0, 4), slice(6, 12)), (48, 48))],
+    ids=["cut", "guard"],
+)
+def test_plan_cuts_pixels_received_in_a_row_of_three_chunks(tile_2, expected):
+    """
+    The pixels that chunk (0, 1) sends, the middle one of a row of three chunks of 4 x 4 pixels.
+
+    The tiles are those of `test_plan_cuts_row_of_three_chunks`: tile 1 covers chunk (0, 1), 16 pixels, and tiles 0
+    and 2 reach into it, tile 0 for 8 pixels and tile 2 for 4, or 8. If every tile that needs the chunk receives it
+    whole, as before the cuts, it sends 3 x 16 = 48 pixels. With the cut, tile 1 receives it whole and tiles 0 and 2
+    each receive its cut of 8 + 4 = 12 pixels: 16 + 2 x 12 = 40. Under the guard the cut would hold 8 + 8 = 16
+    pixels, and every tile receives the chunk whole: 48, as before the cuts. Chunks (0, 0) and (0, 2) have one tile
+    each and send as many pixels either way.
+    """
+    chunks = ((4,), (4, 4, 4))
+    tiles = [(slice(0, 4), slice(0, 6)), (slice(0, 4), slice(4, 8)), tile_2]
+    received = _pixels_received(plan_cuts(tiles, chunks), chunks)
+    assert received == {(0, 0): (16, 16), (0, 1): expected, (0, 2): (16, 16)}
+
+
+@pytest.mark.parametrize(
+    ("shape", "chunks"),
+    [((160, 200), (40, 50)), ((160, 200), (8, 8)), ((4, 120, 160), (2, 30, 40))],
+    ids=["2D", "2D, chunks small for the cells", "3D"],
+)
+def test_plan_cuts_never_sends_more_than_whole_chunks(shape, chunks):
+    """
+    With the cut plan, the tasks receive no more pixels of a chunk than when every tile that needs it receives it whole.
+
+    `_pixels_received` gives two numbers per chunk. The first is what the tiles received before the cuts, when every
+    tile that needs a chunk received it whole, as "The problem" in the module docstring of `_layout.py` describes.
+    The second is what they receive with the cut plan: fewer pixels for a chunk with a cut, as the guard keeps its cut
+    smaller than the chunk, and as many for a chunk without one. Over the whole mask, fewer.
+    """
+    array = _synthetic_mask((1, *shape))[0] if len(shape) == 2 else _synthetic_mask(shape)
+    mask = da.from_array(array, chunks=chunks)
+    boxes = compute_instance_boxes(mask)
+    plans = plan_tiles(boxes, assign_owner_chunks(boxes, mask.chunks), np.arange(boxes.ids.size), mask.chunks, None)
+    chunk_plans = plan_cuts([p.tile for p in plans], mask.chunks)
+
+    received = _pixels_received(chunk_plans, mask.chunks)
+    for chunk, (before_cuts, with_cuts) in received.items():
+        if chunk_plans[chunk].cut:
+            assert with_cuts < before_cuts
+        else:
+            assert with_cuts == before_cuts
+    total_with_cuts = sum(with_cuts for _, with_cuts in received.values())
+    assert total_with_cuts < sum(before_cuts for before_cuts, _ in received.values())
 
 
 @pytest.mark.parametrize("dtype", [np.bool_, np.uint8, np.int8, np.uint16, np.int16, np.uint32, np.int32, np.float16])
