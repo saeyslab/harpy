@@ -77,28 +77,31 @@ class DistributionAggregator:
 
     Notes
     -----
-    The computation has three steps, drawn on :doc:`/development/aggregation`, with a flowchart of
-    how the results are collected:
+    Each instance is owned by one chunk of the mask, the chunk containing the midpoint of its
+    bounding box, and its statistics are computed from the tile of that chunk: the smallest box
+    that holds the bounding boxes of the instances the chunk owns. A tile extends beyond its chunk
+    exactly as far as those instances do, so instances that cross chunk borders are complete
+    without choosing a `depth`. Per tile and chunk of channels, one task sorts the pixel values of
+    the owned instances and reads every statistic from that one sort. :doc:`/development/aggregation`
+    describes the steps, how a tile receives its pieces of the chunks it overlaps, whole or as
+    copies cut out of them, and follows a small mask through the code.
 
-    1. One pass over the mask computes each instance's area and bounding box.
-    2. Each instance is owned by one chunk of the mask: the chunk containing the midpoint of
-       its bounding box. The tile of a chunk is the smallest box that holds the bounding
-       boxes of the instances the chunk owns; its tasks cut it out of the mask and out of the
-       image. A tile extends beyond its chunk exactly as far as those instances do, so
-       instances that cross chunk borders are complete without choosing a `depth`.
-    3. Per tile and per chunk of channels, one task gathers the pixel values of the owned
-       instances and sorts them per instance in one sort, a radix sort in numba. The median,
-       the quantiles and the IQR are read from the sorted values at their positions; the MAD is
-       read from the same sorted values, without a second sort. The mask of a tile is grouped
-       once and shared by the channel chunks.
+    Peak memory per task, whichever statistics are requested:
 
-    Peak memory per task is about the image chunks it receives plus 20 to 30 bytes per owned
-    pixel, whichever statistics are requested. In one chunk of channels, a task receives every
-    chunk its tile overlaps, whole, and a tile that crosses a chunk border also stitches a copy
-    of itself from them. Instances smaller than the chunks keep a tile within its chunk and
-    the neighbouring ones, up to 3 chunks per axis (9 in 2D, 27 in 3D); larger instances can
-    stretch it over more. The task that groups the mask in a tile, once for all its channel
-    chunks, needs about the mask chunks its tile overlaps plus 21 bytes per pixel of the tile.
+    - Per tile and chunk of channels, the task that computes the statistics: the image chunks and
+      copies of pieces of chunks it receives, a copy of the tile stitched from them when the tile
+      crosses a chunk border, the grouped mask of the tile at 8 bytes per owned pixel, and 21 to 30
+      bytes per owned pixel, depending on the dtype of the image.
+    - Per tile, the task that groups the mask, once for all its chunks of channels: the mask chunks
+      and copies it receives, a copy of the tile stitched from them when the tile crosses a chunk
+      border, and 21 bytes per pixel of the tile. Its result, 8 bytes per owned pixel, is held until
+      the last chunk of channels of the tile has run.
+    - Per chunk that other tiles reach into, the task that copies their pieces out of it: the chunk
+      and the copies, a small part of the chunk when the instances are small for the chunks.
+
+    A tile overlaps up to 3 chunks per axis (9 in 2D, 27 in 3D) when the instances are smaller than
+    the chunks; larger instances can stretch it over more. Chunks of fewer channels lower the memory
+    of the statistics tasks.
 
     Examples
     --------
@@ -256,7 +259,7 @@ class DistributionAggregator:
         Build the Dask graph for :meth:`aggregate_stats` without computing it.
 
         Use this to write large results to disk, e.g. with :func:`dask.array.to_zarr` after a
-        rechunk to regular chunks. The bounding-box pass (step 1) is computed eagerly.
+        rechunk to regular chunks. The bounding-box pass over the mask is computed eagerly.
 
         Persist the array before computing or writing it, as :meth:`aggregate_stats` does: the
         statistics of every instance fit in memory where the image may not. Computed with
@@ -326,22 +329,34 @@ class DistributionAggregator:
             tile 1          P | Q Q Q Q | R
             tile 2            |         |   x  x  x
 
-        Tile 1 receives chunk (0, 1) whole, ``===``, and the copies of P and R from the cuts of
-        chunks (0, 0) and (0, 2), ``---``. A box is a task, and each arrow into it one of its inputs.
-        In channel chunk c, its two tasks are::
+        Tile 1 receives chunk (0, 1) whole and the copies of P and R from the cuts of chunks (0, 0)
+        and (0, 2). In the drawing, ``===`` is a chunk sent whole and ``---`` a copy; a box is a task,
+        with what it does, and the arrow out of it is what it returns. Chunks (0, 0) and (0, 2) also go
+        whole to tiles 0 and 2, not drawn. In channel chunk c, the tasks of tile 1 and their cuts are::
 
-                                                         +-----------------+
-            mask (0, 0) ------> cut-mask (0, 0) ---P---> |                 |
-            mask (0, 1) ======================= Q =====> |    group (1,)   |
-            mask (0, 2) ------> cut-mask (0, 2) ---R---> |                 |
-                                                         +--------+--------+
-                                                                  |
-                                                                  v
-                                                         +-----------------+
-            image (c, 0, 0) --> cut-image (c, 0, 0) -P-> |                 |
-            image (c, 0, 1) ===================== Q ===> | stats (1, c, 0) |
-            image (c, 0, 2) --> cut-image (c, 0, 2) -R-> |                 |
-                                                         +-----------------+
+            read               cut                             tasks of tile 1
+
+                               +---------------------+         +--------------------------+
+            mask (0, 0) =====> | cut-mask (0, 0)     | -- P -> | group (1,)               |
+                               | copies P            |         | takes Q out of chunk     |
+                               +---------------------+         | (0, 1), stitches P, Q    |
+            mask (0, 1) ============= whole chunk ===========> | and R, groups the        |
+                               +---------------------+         | pixels by instance       |
+            mask (0, 2) =====> | cut-mask (0, 2)     | -- R -> |                          |
+                               | copies R            |         |                          |
+                               +---------------------+         +-------------+------------+
+                                                                             | positions, index, counts
+                               +---------------------+         +-------------v------------+
+            image (c, 0, 0) => | cut-image (c, 0, 0) | -- P -> | stats (1, c, 0)          |
+                               | copies P            |         | takes Q out of chunk     |
+                               +---------------------+         | (c, 0, 1), stitches P,   |
+            image (c, 0, 1) =========== whole chunk =========> | Q and R, sorts per       |
+                               +---------------------+         | instance, reads the      |
+            image (c, 0, 2) => | cut-image (c, 0, 2) | -- R -> | statistics               |
+                               | copies R            |         |                          |
+                               +---------------------+         +-------------+------------+
+                                                                             | chunk (1, c, 0) of the array:
+                                                                             v instances x channels x statistics
 
         Every task of the layer, with its inputs; tiles 0 and 2 receive chunks (0, 0) and (0, 2)
         whole::

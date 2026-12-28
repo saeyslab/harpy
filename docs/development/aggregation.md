@@ -8,7 +8,7 @@ instance at once. The aggregator therefore gives every instance to exactly one c
 and computes the instances of each chunk from a box of pixels that holds all of them: the tile of
 that chunk.
 
-The page uses three terms:
+The page uses five terms:
 
 - **Chunk**: a block of the mask, as Dask stores and loads it. The image may be chunked
   differently.
@@ -16,16 +16,22 @@ The page uses three terms:
   instance has one, and the tile of that chunk computes its statistics.
 - **Tile** of a chunk: the box of pixels its tasks cut out of the mask and out of the image, the
   smallest box that holds the bounding boxes of the instances the chunk owns. A tile can be smaller
-  than its chunk, reach into neighbouring chunks, and overlap other tiles. A task receives every
-  chunk its tile overlaps, whole, and stitches the tile from them. A tile is named after its chunk:
-  tile (0, 1) is the tile of chunk (0, 1). Every chunk that owns instances has one tile, and a chunk
-  that owns none has none. In the code it is `TilePlan.tile`, in coordinates of the whole mask.
+  than its chunk, reach into neighbouring chunks, and overlap other tiles. Its tasks stitch it from
+  its pieces, the parts of the chunks it overlaps. A tile is named after its chunk: tile (0, 1) is
+  the tile of chunk (0, 1). Every chunk that owns instances has one tile, and a chunk that owns
+  none has none. In the code it is `TilePlan.tile`, in coordinates of the whole mask.
+- **Piece** of a tile: the part of one chunk that lies inside the tile. A tile has one piece per
+  chunk it overlaps, and a tile inside one chunk has one piece. In the code it is `_layout.Piece`,
+  given by `_layout.tile_pieces`.
+- **Cut** of a chunk: a small task that copies out of the chunk the pieces that other tiles need,
+  so that only the tile with the largest piece of the chunk receives it whole. A chunk that one
+  tile needs has no cut. In the code it is `_aggregator._cut`, planned by `_layout.plan_cuts`.
 
 The code is in `src/harpy/aggregation/distribution/`: `_layout.py` computes the bounding boxes,
-owner chunks and tiles of (b) and (c), `_aggregator.py` builds the Dask graph and its tasks,
-and `_order_statistics.py` computes the statistics of one task (d); its module docstring describes
-the sort and how each statistic is read from it. The last section follows one small mask through
-these functions.
+owner chunks and tiles of (b) and (c), and plans the cuts; `_aggregator.py` builds the Dask graph
+and its tasks, and `_order_statistics.py` computes the statistics of one task (d); its module
+docstring describes the sort and how each statistic is read from it. The last section follows one
+small mask through these functions.
 
 ## From chunks to tasks
 
@@ -54,6 +60,43 @@ over the image, such as pixel clusters, a tile can be the whole image.
   {attr}`~harpy.aggregation.DistributionAggregator.instance_table` marks it as truncated.
 - With `index`, a chunk gets a tile for the requested instances it owns only, so its tile covers
   only those, and a chunk that owns none gets no tile and no tasks.
+
+**Pieces and cuts.** A tile that reaches into neighbouring chunks needs a piece of each: the part
+of the chunk inside the tile. Dask hands a task the whole output of every task it depends on, so
+if each tile took its pieces out of the chunks itself, every chunk would go whole to every tile
+that reaches into it, and stay in memory until the last of those tiles had run. Instead, per
+chunk, the tile with the largest piece receives the chunk whole, usually the chunk's own tile, and
+one small task, the cut of the chunk, copies out the pieces of the other tiles as soon as the
+chunk is read. A chunk is then held only until its cut and one tile have run, and the other tiles
+receive copies of their pieces instead of the whole chunk. In a row of three chunks, with each
+tile drawn over the pixels it covers:
+
+```text
+            chunk 0        chunk 1        chunk 2
+          +----------+   +----------+   +----------+
+  tile 0  | ######   |   |          |   |          |
+  tile 1  |       AAA|   |BBBBBBBBBB|   |CC        |
+  tile 2  |          |   |          |   |   ###### |
+          +----------+   +----------+   +----------+
+
+  chunk 0: whole to tile 0, which has the largest piece of it; its cut copies A for tile 1
+  chunk 1: whole to tile 1, the only tile that needs it; no cut
+  chunk 2: whole to tile 2; its cut copies C for tile 1
+  tile 1 stitches A, B and C: two copies, and chunk 1 whole
+```
+
+When the pieces of the other tiles together hold as many pixels as the chunk or more, as when the
+instances are large for the chunks, a cut would copy more than the chunk itself. Then every tile
+that needs the chunk receives it whole, and the chunk has no cut. The image is cut as the mask,
+along its own chunks, once per chunk of channels. The module docstring of `_layout.py` draws the
+guard, and the docstring of `_layout.ChunkPlan` the row of three chunks with its cut plans.
+
+A tile could also receive a copy of its largest piece, so that every chunk is freed as soon as its
+cut has run. But the largest piece is usually most of the chunk, as the other tiles reach only a
+little way into it. Cutting it too would copy nearly every chunk once more, and hold that copy,
+almost as large as the chunk, until its tile has run; it would free only the pixels of the chunk
+that no tile needs. A chunk that one tile needs has no cut at all, and a tile that lies inside one
+chunk takes a view of it, without a copy.
 
 ```{figure} /_static/img/distribution_aggregator_task.svg
 :alt: The sorted pixel values of the five instances of tile (0, 1) in one channel, side by side, with the positions of q0.25, the median and q0.75; below, the sorted deviations of each instance from its median, whose median is the MAD.
@@ -100,12 +143,15 @@ flowchart TD
     spec --> boxes["1. Find the bounding<br/>box of every instance:<br/>one pass over the mask,<br/>run right away"]
     boxes --> owners["2. Give every instance<br/>to its owner chunk:<br/>the chunk with its<br/>box's midpoint"]
     owners --> plans["3. Per chunk that owns<br/>instances: find its<br/>tile (the box around<br/>their bounding boxes)"]
-    plans --> tasks
+    plans --> cutplan["4. Per chunk that tiles<br/>reach into: the tile that<br/>receives it whole, and<br/>the pieces its cut<br/>copies for the others"]
+    cutplan --> tasks
     subgraph tasks ["Dask graph (lazy)"]
         direction LR
-        group["4. Per tile: find the<br/>pixels of each owned<br/>instance in the mask"] --> stats["5. Per tile and channel<br/>chunk: sort per instance,<br/>read the quantiles and<br/>the MAD into a block<br/>of instances × channels<br/>× statistics"]
-        stats --> rows["6. Stack the blocks<br/>of all tiles along<br/>the instances"]
-        rows --> array["6. Join the<br/>channel chunks<br/>along the channels"]
+        cut["5. Per chunk with a cut,<br/>of the mask and of the<br/>image: copy the pieces<br/>of the other tiles"] --> group["6. Per tile: find the<br/>pixels of each owned<br/>instance in the mask"]
+        group --> stats["7. Per tile and channel<br/>chunk: sort per instance,<br/>read the quantiles and<br/>the MAD into a block<br/>of instances × channels<br/>× statistics"]
+        cut --> stats
+        stats --> rows["8. Stack the blocks<br/>of all tiles along<br/>the instances"]
+        rows --> array["8. Join the<br/>channel chunks<br/>along the channels"]
     end
     tasks -- "aggregate_stats" --> compute["Compute, and sort<br/>the rows by instance id"]
     tasks -- "aggregate_stats_lazy" --> lazy(["Return the array<br/>uncomputed, to write<br/>to disk: rows in tile<br/>order, with their ids.<br/>Each task applies<br/>nan_policy"])
@@ -125,14 +171,16 @@ The numbered steps are the rows of the table in
 This section follows a mask of 4 × 8 pixels in two chunks of 4 × 4 through the functions of
 `src/harpy/aggregation/distribution/`, with the values they return.
 
-| Step                                                                                  | Function                                                     | Runs                                  | Reads     |
-| ------------------------------------------------------------------------------------- | ------------------------------------------------------------ | ------------------------------------- | --------- |
-| 1. The bounding box of every instance                                                 | `_layout.compute_instance_boxes`                             | once, one pass over the mask          | the mask  |
-| 2. The owner chunk of every instance: the chunk with the midpoint of its box (b)      | `_layout.assign_owner_chunks`                                | once                                  |           |
-| 3. Per chunk that owns instances: those instances and its tile (c)                    | `_layout.plan_tiles`                                         | once                                  |           |
-| 4. Which pixels of the tile belong to which owned instance (d)                        | `_aggregator._group_tile`                                    | a task per tile                       | the mask  |
-| 5. Gather the values of those pixels, sort them per instance, read the statistics (d) | `_aggregator._tile_statistics`                               | a task per tile and chunk of channels | the image |
-| 6. Stack the results of all tiles                                                     | the end of `_aggregator.DistributionAggregator._build_graph` | once                                  |           |
+| Step                                                                                                              | Function                                                     | Runs                                                                             | Reads               |
+| ----------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------ | -------------------------------------------------------------------------------- | ------------------- |
+| 1. The bounding box of every instance                                                                             | `_layout.compute_instance_boxes`                             | once, one pass over the mask                                                     | the mask            |
+| 2. The owner chunk of every instance: the chunk with the midpoint of its box (b)                                  | `_layout.assign_owner_chunks`                                | once                                                                             |                     |
+| 3. Per chunk that owns instances: those instances and its tile (c)                                                | `_layout.plan_tiles`                                         | once                                                                             |                     |
+| 4. Per chunk that tiles reach into: the tile that receives it whole, and the pieces its cut copies for the others | `_layout.plan_cuts`                                          | once for the mask, once for the image                                            |                     |
+| 5. Copy those pieces out of the chunk                                                                             | `_aggregator._cut`                                           | a task per chunk with a cut: of the mask, and of the image per chunk of channels | the mask, the image |
+| 6. Which pixels of the tile belong to which owned instance (d)                                                    | `_aggregator._group_tile`                                    | a task per tile                                                                  | the mask            |
+| 7. Gather the values of those pixels, sort them per instance, read the statistics (d)                             | `_aggregator._tile_statistics`                               | a task per tile and chunk of channels                                            | the image           |
+| 8. Stack the results of all tiles                                                                                 | the end of `_aggregator.DistributionAggregator._build_graph` | once                                                                             |                     |
 
 The whole mask: 4 × 8 pixels, stored as two chunks of 4 × 4, with three instances. Instance 7
 crosses the border between the chunks.
@@ -158,7 +206,7 @@ The tile of each chunk is the union of the bounding boxes of the instances it ow
 whole mask, with the pixels outside the tile left blank:
 
 ```text
-tile (0, 0): rows 0–2, columns 0–4          blank: outside the tile
+tile (0, 0): rows 0–2, columns 0–4, made of pieces a and c          blank: outside the tile
 
             chunk (0, 0)   │  chunk (0, 1)
   column    0  1  2  3     │  4  5  6  7
@@ -166,8 +214,9 @@ tile (0, 0): rows 0–2, columns 0–4          blank: outside the tile
   row 1     4  4  7  7     │  7
   row 2     0  0  7  7     │  7
   row 3                    │
+  piece     a              │  c
 
-tile (0, 1): rows 0–1, columns 4–6
+tile (0, 1): rows 0–1, columns 4–6, made of one piece, b
 
             chunk (0, 0)   │  chunk (0, 1)
   column    0  1  2  3     │  4  5  6  7
@@ -175,6 +224,7 @@ tile (0, 1): rows 0–1, columns 4–6
   row 1                    │  7  9  9
   row 2                    │
   row 3                    │
+  piece                    │  b
 ```
 
 Tile (0, 0) leaves out row 3, which none of its instances reaches, and takes column 4 from chunk
@@ -182,15 +232,53 @@ Tile (0, 0) leaves out row 3, which none of its instances reaches, and takes col
 4, which its chunk does not own. The two tiles overlap in rows 0–1 of column 4. `plan_tiles` sorts
 the instances of each tile by id, so `owned_ids` is `[4, 7]` for tile (0, 0).
 
-**Step 4: `_group_tile` for tile (0, 0).** Step 4 is the only step that reads the mask. It cuts the
-mask to the tile, from both chunks, and finds the positions of the owned pixels and the instance
-each belongs to; step 5 uses those positions on the image cut to the same tile. The tile has two
-pieces, one per chunk it overlaps: rows 0–2 and columns 0–3 of chunk (0, 0), and rows 0–2 and
-column 0 of chunk (0, 1), which becomes column 4 of the tile (the module docstring of `_layout.py`
-draws how pieces are stitched). The mask in the tile is flattened row by row. A binary search (`np.searchsorted`) gives each label a
-`candidate_index`, the index where the label would fit in `owned_ids`: 0 for labels up to 4, 1 for
-5 to 7, and 2 above 7, clipped to 1, the last index. A pixel is owned when the id at that index is
-its label:
+**Steps 4 and 5: the cut of chunk (0, 1).** The pieces of a tile are its parts on either side of
+a chunk border, named in the drawings of steps 1 to 3: a and c of tile (0, 0), b of tile (0, 1).
+
+```text
+  piece   chunk    pixels
+  a       (0, 0)   12       the only piece of chunk (0, 0)
+  b       (0, 1)    6       the largest piece of chunk (0, 1)
+  c       (0, 1)    3       a smaller piece of chunk (0, 1): copied by its cut
+```
+
+Chunk (0, 0) is needed by tile (0, 0) alone, so it goes whole to tile (0, 0) and has no cut. Chunk
+(0, 1) is needed by both tiles. Tile (0, 1) has its largest piece, b, so it receives the chunk
+whole, and the cut of chunk (0, 1) copies c out of it for tile (0, 0). In the drawing below, `═══`
+is a chunk sent whole and `───` a copy. A box is a task, with what it does; the arrow out of it is
+what it returns. Chunk (0, 1) is read once and goes to two tasks.
+
+```text
+  read                  step 5: cut                step 6: group
+
+  mask (0, 0) ═══ whole chunk ═══════════════════> ┌──────────────────────┐
+                                                   │ group of tile (0, 0) │
+                        ┌──────────────────┐       │ takes a out of the   │
+  mask (0, 1) ══╦══════>│ cut of (0, 1)    │── c ─>│ chunk, stitches a    │──> positions, index,
+                ║ whole │ copies c         │ copy  │ and c                │    counts of 4 and 7
+                ║       └──────────────────┘       └──────────────────────┘
+                ║                                  ┌──────────────────────┐
+                ╚══════════ whole chunk ═════════> │ group of tile (0, 1) │──> positions, index,
+                                                   │ takes b out of the   │    counts of 9
+                                                   │ chunk                │
+                                                   └──────────────────────┘
+```
+
+`plan_cuts` writes these as `ChunkPlan(whole=(0,), cut={})` and
+`ChunkPlan(whole=(1,), cut={0: (slice(0, 3), slice(0, 1))})`. It numbers the tiles by position, 0
+for tile (0, 0) and 1 for tile (0, 1), and gives the slices within the chunk. The image is chunked
+as the mask here, so it is cut the same way, once per chunk of channels, and its chunks and copy
+go to the statistics tasks of step 7.
+
+**Step 6: `_group_tile` for tile (0, 0).** Step 6 is the only step after step 1 that reads the
+labels: the cuts of step 5 copy pixels without reading them. It stitches the mask of the tile from
+a, taken from chunk (0, 0), which it receives whole, and the copy c, which becomes column 4 of the
+tile (the module docstring of `_layout.py` draws how pieces are stitched). It then finds the
+positions of the owned pixels and the instance each belongs to; step 7 uses those positions on the
+image stitched to the same tile. The mask in the tile is flattened row by row. A
+binary search (`np.searchsorted`) gives each label a `candidate_index`, the index where the label
+would fit in `owned_ids`: 0 for labels up to 4, 1 for 5 to 7, and 2 above 7, clipped to 1, the
+last index. A pixel is owned when the id at that index is its label:
 
 ```text
 the mask in tile (0, 0):
@@ -217,10 +305,11 @@ the mask in tile (0, 0):
   every chunk of channels, so a tile with 40 channels in 4 chunks has one `_group_tile` task and four
   `_tile_statistics` tasks.
 
-**Step 5: `_tile_statistics` for tile (0, 0), in one channel.** The image is cut to the same tile
-and flattened in the same order, so `pixel_positions` index it too. The values are sorted per
-instance with `sort_by_instance`, and `compute_instance_stats` reads the statistics from the sorted
-values, as the module docstring of `_order_statistics.py` describes:
+**Step 7: `_tile_statistics` for tile (0, 0), in one channel.** The image is stitched to the same
+tile, from a, taken from image chunk (0, 0), which it receives whole, and the copy c from the cut
+of image chunk (0, 1), and flattened in the same order, so `pixel_positions` index it too. The
+values are sorted per instance with `sort_by_instance`, and `compute_instance_stats` reads the
+statistics from the sorted values, as the module docstring of `_order_statistics.py` describes:
 
 ```text
 the image in tile (0, 0):       flattened in the same order:
@@ -236,9 +325,10 @@ the image in tile (0, 0):       flattened in the same order:
 
 The value 99, at position 4, belongs to instance 9 and is not gathered.
 
-**Steps 4 and 5 for tile (0, 1).** The same two tasks for the other tile. Its mask holds a pixel of
-instance 7, at row 1, column 4, which chunk (0, 0) owns. The search drops that pixel, so its value
-21 is used only by tile (0, 0), for the median of instance 7.
+**Steps 6 and 7 for tile (0, 1).** The same two tasks for the other tile. It receives chunk (0, 1)
+whole and lies inside it, so its one piece, b, is a view of the chunk, and nothing is copied. Its
+mask holds a pixel of instance 7, at row 1, column 4, which chunk (0, 0) owns. The search drops
+that pixel, so its value 21 is used only by tile (0, 0), for the median of instance 7.
 
 ```text
 the mask in tile (0, 1):
@@ -272,6 +362,6 @@ the image in tile (0, 1):       flattened in the same order:
   compute_instance_stats          → median 97 (instance 9)
 ```
 
-**Step 6: collecting the results.** The blocks of the two tiles are stacked along the instances:
+**Step 8: collecting the results.** The blocks of the two tiles are stacked along the instances:
 instances 4, 7 and 9 get the medians 11.5, 23 and 97, as `aggregate_stats(stats_funcs="median")`
 returns them.
