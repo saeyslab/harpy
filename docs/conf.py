@@ -75,6 +75,7 @@ napoleon_use_param = True
 napoleon_use_ivar = True
 myst_heading_anchors = 3  # create anchors for h1-h3
 myst_enable_extensions = [
+    "alert",  # GitHub's "> [!NOTE]" notes, so a page renders the same in Sphinx and on GitHub
     "amsmath",
     "colon_fence",
     "deflist",
@@ -85,6 +86,9 @@ myst_enable_extensions = [
 myst_url_schemes = ("http", "https", "mailto")
 # Render ```mermaid blocks as diagrams, as GitHub does.
 myst_fence_as_directive = ["mermaid"]
+# Draw diagrams at the width of the page, with their own height. The default, "500px", shrinks a
+# tall diagram until it fits that height.
+mermaid_height = "auto"
 nb_output_stderr = "remove"
 nb_execution_mode = "off"
 nb_merge_streams = True

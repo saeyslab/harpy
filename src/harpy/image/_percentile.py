@@ -12,6 +12,7 @@ from spatialdata import SpatialData
 from xarray import DataTree
 
 from harpy.image._image import _resolve_channels, get_dataarray
+from harpy.utils._encode import encode
 
 # Bits counted per pass. A pass keeps 2**16 counters per bucket, and an 8-bit type takes 2**8.
 _DIGIT_BITS = 16
@@ -127,7 +128,7 @@ def _percentile(
     The percentiles follow from a few order statistics, the values of given ranks, which a radix selection
     finds without sorting: it narrows down the key of each, 16 bits at a time::
 
-        array ──► keys: unsigned integers that sort like the values (_keys)
+        array ──► keys: unsigned integers that sort like the values (encode)
           │
           ├─ pass 0: count all kept keys by their top 16 bits
           │          → n, and for each rank needed, the bucket that holds it and its rank inside
@@ -138,7 +139,7 @@ def _percentile(
                      ──► interpolation between the two ranks around each q, as numpy (_lerp)
 
     For example, the median (``q=50``) of nine uint32 values, in hex, with their two 16-bit digits.
-    Unsigned integers are their own keys; floats and signed integers get theirs from ``_keys``::
+    Unsigned integers are their own keys; floats and signed integers get theirs from ``encode``::
 
         0x0004_0002  0x0001_0007  0x0004_0005  0x0001_0003  0x0004_0008
         0x0004_0001  0x0009_0000  0x0001_0005  0x0009_0003
@@ -312,30 +313,11 @@ def _lerp(a: np.generic, b: np.generic, gamma: float) -> float:
     return float(a) + diff * gamma
 
 
-def _key_dtype(dtype: np.dtype) -> np.dtype:
-    return np.dtype(f"u{np.dtype(dtype).itemsize}")
-
-
-def _keys(values: np.ndarray) -> np.ndarray:
-    """Unsigned keys of the same width that sort as the values.
-
-    Unsigned integers are their own keys. Signed integers flip the sign bit. Floats flip all bits of a
-    negative value, and only the sign bit of the others; NaN must be excluded before.
-    """
-    if values.dtype.kind == "u":
-        return values
-    key_dtype = _key_dtype(values.dtype)
-    sign = key_dtype.type(1) << key_dtype.type(8 * key_dtype.itemsize - 1)
-    bits = values.view(key_dtype)
-    if values.dtype.kind == "i":
-        return bits ^ sign
-    return np.where(bits & sign, ~bits, bits | sign)
-
-
 def _from_key(key: int, dtype: np.dtype) -> np.generic:
-    """The value of a key, as a NumPy scalar of ``dtype``."""
-    dtype = np.dtype(dtype)
-    key_dtype = _key_dtype(dtype)
+    """The value of a key, as a NumPy scalar of ``dtype``: the inverse of ``encode``."""
+    # The byte order of the machine, which the keys have, whatever that of the array.
+    dtype = np.dtype(dtype).newbyteorder("=")
+    key_dtype = np.dtype(f"u{dtype.itemsize}")
     keys = np.array([key], dtype=key_dtype)
     if dtype.kind == "u":
         return keys.astype(dtype)[0]
@@ -394,7 +376,7 @@ def _count_block(
         keep = values != 0 if keep is None else keep & (values != 0)
     if keep is not None:
         values = values[keep]
-    keys = _keys(values)
+    keys = encode(values)
     digits = ((keys >> shift) & ((1 << digit_bits) - 1)).astype(np.int64)
     if prefixes is None:
         return np.bincount(digits, minlength=1 << digit_bits)

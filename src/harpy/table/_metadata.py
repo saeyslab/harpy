@@ -29,6 +29,8 @@ _FEATURE_COLUMNS_FIELD = "feature_columns"
 _ADD_FEATURE_MATRIX_SOURCE_KIND = "harpy_add_feature_matrix"
 _SOURCE_CHANNELS_FIELD = "source_channels"
 _FEATURES_FIELD = "features"
+# What NaN pixels did to the intensity features, as requested; None without intensity features.
+_NAN_POLICY_FIELD = "nan_policy"
 # In a regions entry: the image element, None for morphology features only.
 _IMAGE_ELEMENT_FIELD = "image_element"
 

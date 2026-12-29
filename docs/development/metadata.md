@@ -144,9 +144,10 @@ adata.uns = {
         "cell_features": {
             "schema_version": 2,
             "source_kind": "harpy_add_feature_matrix",
-            "feature_columns": ["mean__DAPI", "mean__CD3", "area"],
+            "feature_columns": ["mean__DAPI", "mean__CD3", "q0.1__DAPI", "q0.1__CD3", "area"],
             "source_channels": ["DAPI", "CD3"],  # None without intensity features
-            "features": ["mean", "area"],
+            "features": ["mean", "q0.1", "area"],  # a quantile under its shortest decimal
+            "nan_policy": "propagate",  # as requested; None without intensity features
             "regions": {  # image_element is None for morphology only
                 "cells_a": {"image_element": "image_a", "coordinate_system": "sample_a"},
                 "cells_b": {"image_element": "image_b", "coordinate_system": "sample_b"},
@@ -164,7 +165,7 @@ adata.uns = {
 }
 ```
 
-[Canonical-center interoperability](../canonical_centers.md) describes the
+[Canonical-center interoperability](canonical_centers.md) describes the
 entries of `spatial_canonical`.
 
 Each `feature_matrices` record describes the `.obsm` matrix with the same
@@ -179,6 +180,16 @@ named by its `feature_matrices_key`. No feature matrix may use the `.obsm` keys
 {func}`hp.tb.aggregate_points <harpy.tb.aggregate_points>` refuse them, and
 {func}`hp.tb.validate_table <harpy.tb.validate_table>` rejects a record under
 either key.
+
+`nan_policy` records what NaN pixels did to the intensity features of a matrix
+of {func}`hp.tb.add_feature_matrix <harpy.tb.add_feature_matrix>`:
+`"propagate"`, `"omit"` or `"raise"`, as requested, also for an image that
+cannot hold NaN. An update of some regions needs the recorded policy, so that
+one matrix never mixes two, and {func}`hp.tb.concat <harpy.tb.concat>` needs the
+same one in every table. A record without the field was written by an earlier
+version of Harpy. It differs from every policy and from `None`, so such a
+matrix must be computed again before it is updated, or concatenated with one
+that has the field.
 
 `feature_columns` identifies the columns of an `.obsm` feature matrix;
 `feature_key` names a source points column. They have different roles.
@@ -199,7 +210,7 @@ Canonical centers use each source labels element's **intrinsic scale-0 pixel
 coordinates**, stored in `(z, y, x)` order, with `z = 0` for 2D. Different regions
 need not share a coordinate frame. Source dimensions distinguish 2D from 3D;
 these centers are not coordinates in a shared global system. See
-[Canonical-center interoperability](../canonical_centers.md).
+[Canonical-center interoperability](canonical_centers.md).
 
 ## The table annotation
 

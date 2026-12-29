@@ -1,13 +1,18 @@
 """Tests of `harpy.io._stratamap._ome_tiff`: the registered OME-TIFF."""
 
+import asyncio
+
 import numpy as np
 import pytest
 import tifffile
+from zarr.abc.store import OffsetByteRequest, RangeByteRequest, SuffixByteRequest
+from zarr.buffer import default_buffer_prototype
 
 from harpy._tests.test_io.test_stratamap.synthetic import write_ome_tiff
 from harpy.io._stratamap._ome_tiff import (
     _IMAGE_1UM_ID,
     _TISSUE_MASK_ID,
+    _ByteRangeStore,
     full_image_id,
     read_ome_image,
     read_ome_metadata,
@@ -66,6 +71,28 @@ def test_read_ome_image(tiff):
         np.testing.assert_array_equal(full.compute(), images["full"].transpose(2, 0, 1))
         np.testing.assert_array_equal(mask.compute(), images["mask"])
         np.testing.assert_array_equal(image_1um.compute(), images["image_1um"].transpose(2, 0, 1))
+
+
+@pytest.mark.parametrize(
+    "byte_range, expected",
+    [
+        (None, slice(None)),
+        (RangeByteRequest(3, 10), slice(3, 10)),
+        (OffsetByteRequest(5), slice(5, None)),
+        (SuffixByteRequest(4), slice(-4, None)),
+        (SuffixByteRequest(10**6), slice(None)),  # more bytes than the chunk has
+    ],
+)
+def test_byte_range_store(tiff, byte_range, expected):
+    """zarr >= 3.5 reads parts of a chunk, which the store of tifffile does not support itself."""
+    path, _ = tiff
+    prototype = default_buffer_prototype()
+    with tifffile.TiffFile(path) as tif:
+        tiff_store = tif.series[0].aszarr(level=0)
+        chunk = asyncio.run(tiff_store.get("c/0/0/0", prototype)).to_bytes()
+        part = asyncio.run(_ByteRangeStore(tiff_store).get("c/0/0/0", prototype, byte_range)).to_bytes()
+    assert len(chunk) > 10
+    assert part == chunk[expected]
 
 
 @pytest.mark.parametrize(

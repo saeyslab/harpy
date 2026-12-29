@@ -94,6 +94,18 @@ def test_percentile_equals_numpy_for_every_dtype(dtype):
     np.testing.assert_array_equal(found[0], np.percentile(_kept(values), _Q))
 
 
+@pytest.mark.parametrize("dtype", [dtype for dtype in _DTYPES if np.dtype(dtype).itemsize > 1])
+def test_percentile_does_not_depend_on_the_byte_order(dtype):
+    # An array read from a big-endian file keeps that byte order, which is not the one of the machine.
+    values = _random_values(dtype)
+    swapped = values.astype(values.dtype.newbyteorder("S"))
+    assert not swapped.dtype.isnative
+
+    found = _percentile([da.from_array(swapped, chunks=(16, 20))], _Q)
+
+    np.testing.assert_array_equal(found[0], np.percentile(_kept(values), _Q))
+
+
 @pytest.mark.parametrize("dtype", ["uint16", "float32", "float64"])
 def test_percentile_equals_numpy_on_many_values(dtype):
     # 200,000 values, negative and positive for floats, with zeros and NaN, in irregular chunks; 601 percentiles:

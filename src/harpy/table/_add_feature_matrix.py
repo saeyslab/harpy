@@ -14,7 +14,16 @@ from spatialdata import SpatialData
 from spatialdata.models import TableModel
 
 from harpy._storage._anndata import _matrix_format, _MissingAnnDataElement, _read_anndata_element
+from harpy.aggregation._nan_policy import NanPolicy, check_nan_policy
+from harpy.aggregation.distribution._aggregator import DistributionAggregator
+from harpy.aggregation.moments._aggregator import MomentAggregator
 from harpy.image._image import _get_translation, _precondition, _resolve_channels, get_dataarray
+from harpy.table._distribution_features import (
+    DISTRIBUTION_FEATURES,
+    QUANTILE_RULE,
+    canonical_distribution_feature,
+    compute_distribution_features,
+)
 from harpy.table._metadata import (
     _ADD_FEATURE_MATRIX_SOURCE_KIND,
     _COORDINATE_SYSTEM_FIELD,
@@ -23,6 +32,7 @@ from harpy.table._metadata import (
     _FEATURE_MATRIX_SCHEMA_VERSION,
     _FEATURES_FIELD,
     _IMAGE_ELEMENT_FIELD,
+    _NAN_POLICY_FIELD,
     _REGIONS_FIELD,
     _SCHEMA_VERSION_FIELD,
     _SOURCE_CHANNELS_FIELD,
@@ -36,10 +46,10 @@ from harpy.table.io._components import _check_in_memory_versus_storage_axes, _co
 from harpy.table.io._components_by_region import add_table_components_by_region
 from harpy.table.io._write_validation import _validated_observation_pairs
 from harpy.utils._keys import _CELL_INDEX, _INSTANCE_KEY, _REGION_KEY
-from harpy.utils._moments import MomentAggregator
 from harpy.utils.utils import _make_list
 
-_INTENSITY_FEATURES = ("sum", "mean", "var", "min", "max", "kurtosis", "skew")
+# Intensity features are these, and the distribution features of _distribution_features.py.
+_MOMENT_FEATURES = ("sum", "mean", "var", "min", "max", "kurtosis", "skew")
 _MORPHOLOGY_FEATURES = (
     "area",
     "eccentricity",
@@ -56,9 +66,9 @@ _MORPHOLOGY_FEATURES = (
 )
 _UNSUPPORTED_3D_MORPHOLOGY_FEATURES = ("eccentricity", "perimeter", "perim_square_over_area")
 # Features that one MomentAggregator pass over the labels (and the image) gives, with the
-# statistic behind each: the intensity features per channel, and the area as the pixel count.
+# statistic behind each: the moment features per channel, and the area as the pixel count.
 # The other morphology features come from regionprops, with the labels in memory.
-_AGGREGATED_FEATURES = {**{feature: feature for feature in _INTENSITY_FEATURES}, "area": "count"}
+_AGGREGATED_FEATURES = {**{feature: feature for feature in _MOMENT_FEATURES}, "area": "count"}
 
 
 @dataclass(frozen=True)
@@ -85,6 +95,7 @@ def add_feature_matrix(
     instance_key: str = _INSTANCE_KEY,
     feature_matrices_key: str = _FEATURE_MATRICES_KEY,
     chunks: str | int | tuple[int, ...] | None = None,
+    nan_policy: NanPolicy = "propagate",
 ) -> SpatialData:
     """
     Compute per-instance feature matrices from labels and optional image data.
@@ -94,7 +105,7 @@ def add_feature_matrix(
     `.obsm[feature_key]` of a target table. Companion metadata describing
     the matrix schema and inputs is stored in
     `.uns[feature_matrices_key][feature_key]`, including explicit
-    `source_channels` for intensity-derived features.
+    `source_channels` and `nan_policy` for intensity-derived features.
 
     Features are aligned onto table rows by `(region_key, instance_key)`, not
     by row order. This makes the resulting matrix immediately reusable in
@@ -108,13 +119,27 @@ def add_feature_matrix(
       writing or replacing `obsm[feature_key]` for the selected labels element or
       elements.
 
-    Supported intensity features are `"sum"`, `"mean"`, `"var"`, `"min"`,
-    `"max"`, `"kurtosis"`, and `"skew"`. Supported morphology features are
-    `"area"`, `"eccentricity"`, `"major_axis_length"`,
-    `"minor_axis_length"`, `"perimeter"`, `"convex_area"`,
-    `"equivalent_diameter"`, `"major_minor_axis_ratio"`,
-    `"perim_square_over_area"`, `"major_axis_equiv_diam_ratio"`,
-    `"convex_hull_resid"`, and `"centroid_dif"`.
+    Supported features:
+
+    - Intensity features, one column per channel, named
+      `"<feature>__<channel>"`, for example `"median__CD3"`:
+
+      - `"sum"`, `"mean"`, `"var"`, `"min"`, `"max"`, `"kurtosis"` and
+        `"skew"`;
+      - `"median"`, `"iqr"` (interquartile range, `q0.75 - q0.25`), `"mad"`
+        (median absolute deviation from the median, unscaled), and
+        `"q<value>"` for a quantile, for example `"q0.1"`. The value is a
+        decimal number from 0 to 1, without sign or exponent. Its shortest
+        form names the column: `"q0.10"` gives `"q0.1__CD3"`.
+
+    - Morphology features, one column each: `"area"`, `"eccentricity"`,
+      `"major_axis_length"`, `"minor_axis_length"`, `"perimeter"`,
+      `"convex_area"`, `"equivalent_diameter"`, `"major_minor_axis_ratio"`,
+      `"perim_square_over_area"`, `"major_axis_equiv_diam_ratio"`,
+      `"convex_hull_resid"` and `"centroid_dif"`.
+
+    The intensity columns come first, then the morphology columns, each in the
+    order of `features`.
 
     Parameters
     ----------
@@ -177,6 +202,22 @@ def add_feature_matrix(
         Optional chunk specification used to rechunk image and labels arrays
         during feature extraction. Rechunking on disk ahead of time is often
         more efficient.
+    nan_policy
+        What NaN pixels do to the intensity features of an instance, per channel:
+
+        - `"propagate"` (default): every intensity feature of a channel in which
+          the instance has a NaN pixel is NaN. A warning reports the instances.
+        - `"omit"`: the features over the pixels that are not NaN. `"sum"` then
+          covers only those pixels, so an instance with NaN pixels gets a smaller
+          sum than it would without them. An instance whose pixels in a channel
+          are all NaN gets NaN there. An info message reports the instances.
+        - `"raise"`: a `ValueError`. It is raised after the computation, which is
+          what finds the NaN pixels.
+
+        Label 0 is background: its NaN pixels change nothing and are not
+        reported. The morphology features come from the labels alone. An update
+        of an existing feature matrix needs the `nan_policy` it was computed
+        with, which its metadata records.
 
     Returns
     -------
@@ -184,6 +225,16 @@ def add_feature_matrix(
 
     Notes
     -----
+    The median, the quantiles, the IQR and the MAD are computed separately from
+    the other intensity features, with
+    :class:`harpy.aggregation.DistributionAggregator`, which reads the image
+    again. Its tasks read whole instances, so labels whose instances cover large
+    parts of the image, such as tissue regions, can need much memory. For images
+    of 32 bits or less with few instances (up to 341 for images of 16 and 32
+    bits), it then counts the pixel values chunk by chunk instead, which needs
+    less memory and reads images of 32 bits two to six times. When that is not
+    possible, a warning says what to do. The results are the same.
+
     New feature matrices use NaN for observations outside the selected regions.
     Existing matrices require a compatible feature schema and dense numeric
     storage; incompatible schemas are rejected rather than clearing other regions.
@@ -229,6 +280,10 @@ def add_feature_matrix(
         Add morphology features to table observations.
     harpy.table.io.add_table_components_by_region
         Update regional measurements and their metadata in an attached table.
+    harpy.aggregation.MomentAggregator
+        Sum, mean, variance and other moments per instance, from Dask arrays.
+    harpy.aggregation.DistributionAggregator
+        Median, quantiles, IQR and MAD per instance, from Dask arrays.
 
     Examples
     --------
@@ -248,7 +303,7 @@ def add_feature_matrix(
             table_name=None,
             output_table_name="table_cell_features",
             feature_key="cell_features",
-            features=["mean", "area"],
+            features=["mean", "median", "q0.9", "area"],
             overwrite_output_table=True,
         )
 
@@ -258,9 +313,11 @@ def add_feature_matrix(
         raise ValueError(
             f"Parameter 'feature_key' must not be a reserved .obsm key; reserved: {sorted(_RESERVED_OBSM_KEYS)}."
         )
+    check_nan_policy(nan_policy)
     requested_features = _normalize_requested_features(features)
-    intensity_features = [feature for feature in requested_features if feature in _INTENSITY_FEATURES]
     morphology_features = [feature for feature in requested_features if feature in _MORPHOLOGY_FEATURES]
+    intensity_features = [feature for feature in requested_features if feature not in _MORPHOLOGY_FEATURES]
+    recorded_nan_policy = nan_policy if intensity_features else None
 
     if chunks is not None:
         log.warning(
@@ -322,6 +379,9 @@ def add_feature_matrix(
             feature_key=feature_key,
             feature_matrices_key=feature_matrices_key,
         )
+        if existing_matrix is not None:
+            # before the calculation, which can take long
+            _check_existing_feature_metadata(existing_metadata, nan_policy=recorded_nan_policy)
         region_key = adata.uns[TableModel.ATTRS_KEY][TableModel.REGION_KEY_KEY]
         instance_key = adata.uns[TableModel.ATTRS_KEY][TableModel.INSTANCE_KEY]
         # Identity validation above checks the table, not the requested sources.
@@ -362,6 +422,7 @@ def add_feature_matrix(
             instance_key=instance_key,
             region_key=region_key,
             chunks=chunks,
+            nan_policy=nan_policy,
         )
         if table_name is None and pair_frame.empty:
             # A new table declares every labels element as a region, and a region needs rows.
@@ -444,6 +505,7 @@ def add_feature_matrix(
         _SOURCE_KIND_FIELD: _ADD_FEATURE_MATRIX_SOURCE_KIND,
         _SOURCE_CHANNELS_FIELD: source_channels,
         _FEATURES_FIELD: list(requested_features),
+        _NAN_POLICY_FIELD: recorded_nan_policy,
         _REGIONS_FIELD: {
             pair.labels_name: {_IMAGE_ELEMENT_FIELD: pair.image_name, _COORDINATE_SYSTEM_FIELD: pair.coordinate_system}
             for pair in pair_specs
@@ -560,25 +622,60 @@ def _existing_feature_matrix(
     return matrix, metadata
 
 
-def _merge_feature_matrix_metadata(previous: object, current: dict) -> dict:
-    """Merge the metadata of an update into the existing one, keeping the regions the update does not compute.
+_REPLACE_THE_MATRIX = (
+    "To replace the matrix, remove it and its metadata with hp.tb.io.remove_table_components, then compute it again "
+    "for every region."
+)
+_INCOMPATIBLE_FEATURE_METADATA = (
+    "Existing feature metadata must have a compatible schema, as add_feature_matrix writes it with schema version "
+    f"{_FEATURE_MATRIX_SCHEMA_VERSION}, and identical feature columns and source channels in order. "
+    f"{_REPLACE_THE_MATRIX}"
+)
 
-    The feature columns are not relabeled.
+
+def _check_existing_feature_metadata(previous: object, *, nan_policy: NanPolicy | None) -> None:
+    """Raise if an update cannot keep the metadata of the existing matrix, as far as is known before the calculation.
+
+    ``nan_policy`` is the policy the update would record, `None` without intensity features.
+    :func:`_merge_feature_matrix_metadata` compares the feature columns and the source channels,
+    which are known after it.
     """
     if (
         not isinstance(previous, Mapping)
         or previous.get(_SCHEMA_VERSION_FIELD) != _FEATURE_MATRIX_SCHEMA_VERSION
         or previous.get(_SOURCE_KIND_FIELD) != _ADD_FEATURE_MATRIX_SOURCE_KIND
         or not isinstance(previous.get(_REGIONS_FIELD), Mapping)
-        or not np.array_equal(previous.get(_FEATURE_COLUMNS_FIELD), current[_FEATURE_COLUMNS_FIELD])
-        or not np.array_equal(previous.get(_SOURCE_CHANNELS_FIELD), current[_SOURCE_CHANNELS_FIELD])
     ):
+        raise ValueError(_INCOMPATIBLE_FEATURE_METADATA)
+    if _NAN_POLICY_FIELD not in previous:
         raise ValueError(
-            "Existing feature metadata must have a compatible schema, as add_feature_matrix writes it with schema "
-            f"version {_FEATURE_MATRIX_SCHEMA_VERSION}, and identical feature columns and source channels in order. "
-            "To replace the matrix, remove it and its metadata with hp.tb.io.remove_table_components, then compute "
-            "it again for every region."
+            f"Existing feature metadata must have a compatible schema, but it has no field {_NAN_POLICY_FIELD!r}: an "
+            "earlier version of Harpy computed the matrix, without recording what NaN pixels did to it. "
+            f"{_REPLACE_THE_MATRIX}"
         )
+    stored = previous[_NAN_POLICY_FIELD]
+    if stored == nan_policy:
+        return
+    if stored is None or nan_policy is None:
+        # only one of the two has intensity features, so the feature columns differ too
+        raise ValueError(_INCOMPATIBLE_FEATURE_METADATA)
+    raise ValueError(
+        f"Existing feature metadata must have a compatible schema, but its field {_NAN_POLICY_FIELD!r} is {stored!r} "
+        f"and {nan_policy!r} is requested, which would mix two policies in one matrix. Pass nan_policy={stored!r} to "
+        f"update it. {_REPLACE_THE_MATRIX}"
+    )
+
+
+def _merge_feature_matrix_metadata(previous: Mapping, current: dict) -> dict:
+    """Merge the metadata of an update into the existing one, keeping the regions the update does not compute.
+
+    ``previous`` has passed :func:`_check_existing_feature_metadata`. The feature columns are not
+    relabeled.
+    """
+    if not np.array_equal(previous.get(_FEATURE_COLUMNS_FIELD), current[_FEATURE_COLUMNS_FIELD]) or not np.array_equal(
+        previous.get(_SOURCE_CHANNELS_FIELD), current[_SOURCE_CHANNELS_FIELD]
+    ):
+        raise ValueError(_INCOMPATIBLE_FEATURE_METADATA)
     return {
         **deepcopy(dict(previous)),
         **current,
@@ -587,24 +684,22 @@ def _merge_feature_matrix_metadata(previous: object, current: dict) -> dict:
 
 
 def _normalize_requested_features(features: tuple[str, ...] | list[str]) -> list[str]:
+    """The requested features without duplicates, in order, with quantiles under their canonical name."""
     requested = _make_list(features)
     if not requested:
         raise ValueError("Parameter 'features' must contain at least one feature name.")
 
-    supported = [*_INTENSITY_FEATURES, *_MORPHOLOGY_FEATURES]
-    unsupported = [feature for feature in requested if feature not in supported]
+    names = [
+        feature if feature in (*_MOMENT_FEATURES, *_MORPHOLOGY_FEATURES) else canonical_distribution_feature(feature)
+        for feature in requested
+    ]
+    unsupported = [feature for feature, name in zip(requested, names, strict=True) if name is None]
     if unsupported:
-        raise ValueError(f"Unsupported feature(s): {unsupported}. Please choose features from {supported}.")
-
-    normalized: list[str] = []
-    seen: set[str] = set()
-    for feature in requested:
-        if feature in seen:
-            continue
-        seen.add(feature)
-        normalized.append(feature)
-
-    return normalized
+        supported = [*_MOMENT_FEATURES, *DISTRIBUTION_FEATURES, *_MORPHOLOGY_FEATURES]
+        raise ValueError(
+            f"Unsupported feature(s): {unsupported}. Please choose features from {supported}, or {QUANTILE_RULE}."
+        )
+    return list(dict.fromkeys(names))
 
 
 def _normalize_feature_pairs(
@@ -739,6 +834,7 @@ def _compute_pair_feature_frame(
     instance_key: str,
     region_key: str,
     chunks: str | int | tuple[int, ...] | None,
+    nan_policy: NanPolicy,
 ) -> tuple[pd.DataFrame, list[str], list[str] | None]:
     labels = get_dataarray(sdata, element_name=pair.labels_name)
     _ = _get_translation(labels, to_coordinate_system=pair.coordinate_system)
@@ -763,28 +859,48 @@ def _compute_pair_feature_frame(
         channel_names, channel_indices = _resolve_channels(image, channels)
         source_channels = list(channel_names)
         image_array, labels_array = _prepare_raster_arrays(image.data, labels.data, chunks=chunks)
+        image_array = image_array[channel_indices]
         ordered_columns.extend(_ordered_intensity_columns(intensity_features, channel_names))
     else:
         labels_array = labels.data
     ordered_columns.extend(morphology_features)
 
-    # The features split by how they are computed: one MomentAggregator pass gives the intensity
-    # features and the area, regionprops the other morphology features. Every frame holds every
-    # instance of the labels, background excluded: the instance ids come from the calculation
-    # itself, not from a separate pass over the labels.
-    aggregated_features = [
-        feature for feature in (*intensity_features, *morphology_features) if feature in _AGGREGATED_FEATURES
-    ]
-    regionprops_features = [feature for feature in morphology_features if feature not in _AGGREGATED_FEATURES]
+    # The features split by how they are computed: one MomentAggregator pass gives the moment
+    # features, DistributionAggregator the median, the quantiles, the IQR and the MAD, and
+    # regionprops the morphology features. The area comes along with either aggregator, so that it
+    # needs no pass of its own next to them. Every frame holds every instance of the labels,
+    # background excluded: the instance ids come from the calculation itself, not from a separate
+    # pass over the labels.
+    aggregated_features = [feature for feature in intensity_features if feature in _MOMENT_FEATURES]
+    distribution_features = [feature for feature in intensity_features if feature not in _MOMENT_FEATURES]
+    regionprops_features = [feature for feature in morphology_features if feature != "area"]
+    with_area = "area" in morphology_features
+    area_from_distribution = with_area and bool(distribution_features) and not aggregated_features
+    if with_area and not area_from_distribution:
+        aggregated_features.append("area")
 
     if aggregated_features:
         feature_frames.append(
             _compute_aggregated_feature_frame(
                 labels_array=labels_array if labels_array.ndim == 3 else labels_array[None, ...],
-                image_array=image_array[channel_indices] if intensity_features else None,
+                image_array=image_array if aggregated_features != ["area"] else None,
                 features=aggregated_features,
                 channel_names=channel_names if intensity_features else [],
                 instance_key=instance_key,
+                nan_policy=nan_policy,
+            )
+        )
+
+    if distribution_features:
+        feature_frames.append(
+            _compute_distribution_feature_frame(
+                labels_array=labels_array,
+                image_array=image_array,
+                features=distribution_features,
+                channel_names=channel_names,
+                instance_key=instance_key,
+                nan_policy=nan_policy,
+                with_area=area_from_distribution,
             )
         )
 
@@ -880,10 +996,11 @@ def _compute_aggregated_feature_frame(
     features: Sequence[str],
     channel_names: Sequence[str],
     instance_key: str,
+    nan_policy: NanPolicy,
 ) -> pd.DataFrame:
     """Features of every instance that one pass of :class:`MomentAggregator` gives, see ``_AGGREGATED_FEATURES``.
 
-    Intensity features get a column per channel, ``area`` a single column. ``image_array`` is
+    Moment features get a column per channel, ``area`` a single column. ``image_array`` is
     `None` when only the area is requested: the pass then reads only the labels. Returns a row
     per instance, background excluded, in ascending order.
     """
@@ -895,7 +1012,8 @@ def _compute_aggregated_feature_frame(
     stats_funcs = tuple(_AGGREGATED_FEATURES[feature] for feature in features)
     # without an index: a row for every label of the mask, in ascending order
     stats_frames = [
-        _without_background(frame, instance_key) for frame in aggregator.aggregate_stats(stats_funcs=stats_funcs)
+        _without_background(frame, instance_key)
+        for frame in aggregator.aggregate_stats(stats_funcs=stats_funcs, nan_policy=nan_policy)
     ]
 
     result = stats_frames[0].loc[:, [instance_key]]
@@ -911,6 +1029,38 @@ def _compute_aggregated_feature_frame(
         f"Expected '{instance_key}' to remain unique after merging aggregated features."
     )
 
+    return result
+
+
+def _compute_distribution_feature_frame(
+    labels_array,
+    image_array,
+    features: Sequence[str],
+    channel_names: Sequence[str],
+    instance_key: str,
+    nan_policy: NanPolicy,
+    with_area: bool,
+) -> pd.DataFrame:
+    """Features of every instance that :class:`DistributionAggregator` gives, with a column per channel.
+
+    ``with_area`` adds a column ``area``: the aggregator counts the pixels of every instance to
+    place its tiles, so the area needs no further pass over the labels. Returns a row per
+    instance, background excluded, in ascending order.
+    """
+    aggregator = DistributionAggregator(
+        mask_dask_array=labels_array,
+        image_dask_array=image_array,
+        instance_key=instance_key,
+    )
+    stats_frames = compute_distribution_features(aggregator, features, nan_policy)
+    # every frame has the same rows: all instances, sorted by id
+    result = stats_frames[features[0]].loc[:, [instance_key]].astype(int)
+    for feature in features:
+        renamed = _rename_intensity_columns(stats_frames[feature], feature, channel_names, instance_key)
+        result = result.merge(renamed, how="outer", on=instance_key)
+    if with_area:
+        area = aggregator.instance_table.loc[:, [instance_key, "area"]].astype({instance_key: int})
+        result = result.merge(area, how="outer", on=instance_key)
     return result
 
 
