@@ -188,7 +188,7 @@ def _count_codes(instance_index, row_of_label, codes, c, counts):  # pragma: no 
 
 def merge_histograms(*parts: Histograms) -> Histograms:
     """
-    Add the counts of `parts`, per instance or row of a search, for `_tree_reduce`.
+    Add the counts of `parts`, per instance or row of a search, for the merge tasks of a pass.
 
     The parts have the same channels, bins and count dtype. Each holds the instances of its own part of
     the mask, and the result those of all of them. The parts are not changed, as Dask may use them again.

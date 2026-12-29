@@ -18,7 +18,9 @@ the warning, message and docstring that every deprecation in Harpy uses.
 
 See [How `DistributionAggregator` works](development/aggregation.md) for how
 the median, quantiles, IQR and MAD of every instance are computed tile by tile,
-and how the results are collected.
+and how the results are collected, and
+[How `DistributionAggregator` uses histograms](development/histograms.md) for how
+it counts the pixel values instead, for images of 32 bits or less.
 
 See [How `MomentAggregator` works](development/moments.md) for how the count,
 mean, variance and the other moments of every label are computed chunk by chunk,
@@ -36,6 +38,7 @@ development/storage
 development/metadata
 development/deprecations
 development/aggregation
+development/histograms
 development/moments
 development/canonical_centers
 ```

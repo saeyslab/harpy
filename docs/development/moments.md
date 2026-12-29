@@ -8,8 +8,9 @@ crosses chunk borders is the sum of its counts in those chunks, and its mean, va
 and kurtosis follow from the count, the mean and the centered sums of each part. The aggregator
 therefore computes every chunk on its own, from its own pixels only, and merges the partial results
 afterwards. A median or a quantile cannot be merged this way:
-{class}`~harpy.aggregation.DistributionAggregator` computes those from owner chunks and tiles, as
-[How `DistributionAggregator` works](aggregation.md) describes.
+{class}`~harpy.aggregation.DistributionAggregator` computes those, from tiles, as
+[How `DistributionAggregator` works](aggregation.md) describes, or from
+[histograms](histograms.md), which can be merged.
 
 The page uses four terms:
 
@@ -28,8 +29,9 @@ The page uses four terms:
 
 The code is in `src/harpy/aggregation/moments/_aggregator.py`. Its module docstring gives the
 formulas that merge the centered sums and the design choices behind the tasks. `_group_labels` and
-`_tree_reduce` are in `src/harpy/aggregation/_partials.py`, to be shared with the histograms of
-`DistributionAggregator`. The last section follows one small mask through these functions.
+`_tree_reduce` are in `src/harpy/aggregation/_partials.py`; the histograms of
+`DistributionAggregator` use `_group_labels` too. The last section follows one small mask through
+these functions.
 
 ## From chunks to partial results
 

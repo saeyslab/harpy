@@ -112,9 +112,8 @@ class DistributionAggregator:
           that no task needs all pixels of an instance. For images of 32 bits or less, without
           `depth`.
         - ``"auto"`` (default): the histograms for images of 8 bits or less, and for images of 16 and
-          32 bits whose largest tile needs more than 256 MiB per channel. The tiles for other images,
-          with `depth`, and when the histograms of all instances in one channel are too large for a
-          task: from 342 instances on for images of 16 and 32 bits, and 87,382 for 8 bits.
+          32 bits whose largest tile is too large for a task; the tiles otherwise. The table in the
+          Notes gives every case.
 
         An info message gives the path taken and why. A warning follows when ``"auto"`` takes the
         tiles although the largest needs more than 256 MiB per channel, with what to do about it.
@@ -141,6 +140,28 @@ class DistributionAggregator:
     four more for the MAD; every pass reads the mask and the image again. When the counts of a pass do
     not fit in one task, the pass is split into parts that run one after the other, and each part
     reads the mask and the channels it counts again.
+
+    What ``method="auto"`` takes, by the dtype of the image, `depth`, the number of instances
+    requested, and the memory that the largest tile needs for one channel:
+
+    ===============  =======  ===============  =============  ==========
+    Image            `depth`  Instances        Largest tile   Taken
+    ===============  =======  ===============  =============  ==========
+    any              set      any number       any size       tiles
+    64 bits          None     any number       any size       tiles
+    16 and 32 bits   None     any number       up to 256 MiB  tiles
+    16 and 32 bits   None     up to 341        over 256 MiB   histograms
+    16 and 32 bits   None     342 or more      over 256 MiB   tiles
+    8 bits           None     up to 87,381     any size       histograms
+    8 bits           None     87,382 or more   any size       tiles
+    bool             None     to 11,184,810    any size       histograms
+    bool             None     more than that   any size       tiles
+    ===============  =======  ===============  =============  ==========
+
+    The numbers of instances are those whose histograms of one channel fit in a task; they halve with
+    an instance of 2**32 pixels or more. The memory of a tile is estimated, without the chunks it is
+    stitched from: 21 bytes plus one value of the image per pixel of the tile, and 30 bytes per pixel
+    of the instances its chunk owns.
 
     Peak memory per task with histograms, where the counts take 256 KiB per instance and channel for
     images of 16 and 32 bits, 1 KiB for 8 bits and 8 bytes for bool, and twice that with an instance

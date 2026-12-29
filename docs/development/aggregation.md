@@ -8,6 +8,11 @@ instance at once. The aggregator therefore gives every instance to exactly one c
 and computes the instances of each chunk from a box of pixels that holds all of them: the tile of
 that chunk.
 
+This page describes the tiles. For some images the aggregator counts the pixel values of every
+instance in histograms instead, which can be merged, and gives the same results:
+[How `DistributionAggregator` uses histograms](histograms.md) describes those, and
+[Tiles or histograms](#tiles-or-histograms) says when it uses which.
+
 The page uses five terms:
 
 - **Chunk**: a block of the mask, as Dask stores and loads it. The image may be chunked
@@ -34,6 +39,41 @@ owner chunks and tiles of (b) and (c), and the pieces and cuts of (d) and (e); `
 builds the Dask graph and its tasks, and `_order_statistics.py` computes the statistics of one task
 (f); its module docstring describes the sort and how each statistic is read from it. The last
 section follows one small mask through these functions.
+
+## Tiles or histograms
+
+With `method="auto"`, the default, `_histogram_plan.choose_path` chooses between the two when
+statistics are requested, before the image is read. The choice changes the time and the memory, not
+the results:
+
+| Image          | `depth` | Instances        | Largest tile  | Taken      |
+| -------------- | ------- | ---------------- | ------------- | ---------- |
+| any            | set     | any number       | any size      | tiles      |
+| 64 bits        | `None`  | any number       | any size      | tiles      |
+| 16 and 32 bits | `None`  | any number       | up to 256 MiB | tiles      |
+| 16 and 32 bits | `None`  | up to 341        | over 256 MiB  | histograms |
+| 16 and 32 bits | `None`  | 342 or more      | over 256 MiB  | tiles      |
+| 8 bits         | `None`  | up to 87,381     | any size      | histograms |
+| 8 bits         | `None`  | 87,382 or more   | any size      | tiles      |
+| bool           | `None`  | up to 11,184,810 | any size      | histograms |
+| bool           | `None`  | more than that   | any size      | tiles      |
+
+- **Image**: histograms of 8 bits have 256 bins, and were faster than the tiles in our
+  measurements. Those of 16 and 32 bits have 65,536 bins per instance, and were slower than the
+  tiles for most masks whose tiles fit in a task. Images of 64 bits have no histograms.
+- **`depth`** bounds the tiles, and the histograms have none.
+- **Instances**: the number of instances requested. Up to the number in the table, the histograms of
+  one channel fit in one task. The numbers halve when an instance has 2³² pixels or more, as its
+  counts then need 8 bytes instead of 4.
+- **Largest tile**: an estimate of the memory that its tasks need for one channel, without the chunks
+  they receive: 21 bytes plus one value of the image per pixel of the tile, and 30 bytes per pixel of
+  the instances its chunk owns. A tile of about 2,200 × 2,200 pixels reaches 256 MiB when instances
+  cover all of it, and one of about 3,300 × 3,300 when they cover little of it.
+
+An info message gives the path and the reason. When the tiles are taken although the largest is over
+256 MiB, a warning says what to do about it. `method="tiles"` and `method="histogram"` choose the path
+yourself; `"histogram"` also takes more instances than the table, in several batches, and raises an
+error for images of 64 bits or with `depth`.
 
 ## From chunks to tasks
 
