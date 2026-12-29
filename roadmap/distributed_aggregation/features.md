@@ -1216,7 +1216,9 @@ Open:
       and one with unknown chunk sizes fails to compute. `DistributionAggregator.__init__` raises a
       `NotImplementedError` when `dask.array.array_expr_enabled()` is true, and says how to turn the
       setting off; `test_dask_arrays_as_expressions_raise_a_clear_error` checks it in a process of
-      its own (see the [Log](#log), 2026-12-28).
+      its own (see the [Log](#log), 2026-12-28). Later the same day, the bounding-box pass moved
+      from `to_delayed` to `map_blocks`, which works in both modes, so `_array_from_layer` is now
+      the one function that needs the old mode. The decision stands: `__init__` still raises.
 - [ ] The number of tasks with many channel chunks. One cut task per chunk and channel chunk: with
       40 channels in chunks of 1 channel on the dataset, about 66,000 cut tasks next to 67,000
       statistics tasks and 1,677 group tasks, twice the 69,000 tasks of today. Dask's best
@@ -1435,9 +1437,10 @@ The MAD needs the median first:
 - 32-bit images: the deviations from the median, `|value - median|` in float64 as
   `_middle_deviations` computes them, are searched the same way. Read as unsigned integers, the bits
   of a non-negative float64 are in the order of its values, so the search takes at most 4 passes of
-  16 bits. Each pass also keeps the smallest and the largest deviation per row; when the bin that
-  holds a rank holds one distinct deviation, the search for that rank ends. Instances without a
-  valid value or with a non-finite median get NaN without a pass, as on the tile path.
+  16 bits. Each pass also keeps the smallest and the largest deviation per row; when a rank is that
+  of the smallest or of the largest deviation of its row, or all of them are equal, the search for
+  that rank ends. Instances without a valid value or with a non-finite median get NaN without a
+  pass, as on the tile path.
 
 Passes over the mask and the image, after the bounding-box pass:
 
@@ -1456,9 +1459,12 @@ Decisions, taken 2026-12-23:
 - [x] The path is chosen automatically. `DistributionAggregator` gets a parameter
       `method: Literal["auto", "tiles", "histogram"] = "auto"`. Under `"auto"`, with `depth` `None`
       and when pass 1 of one channel fits in the budget below:
-  - images of 16 bits or less use the histograms: one pass, as the tiles;
-  - 32-bit images use the histograms only when the largest tile of the plan needs more than the
-    budget for one channel, as the histograms read the image 2 to 6 times and the tiles once.
+  - images of 8 bits or less use the histograms, which were up to 8 times as fast for them;
+  - images of 16 and 32 bits use the histograms only when the largest tile of the plan needs more
+    than the budget for one channel. Changed 2026-12-29 for 16 bits, which first followed the rule
+    for 8 bits, as they too take one pass: with 65,536 bins per instance instead of 256, the tiles
+    were faster for the masks they fit, and needed less memory (see the measurements in the tasks
+    below).
 
   The estimate of a tile counts what the tiles add, for one channel: 25 bytes per pixel of the
   tile (the 21 of the task that groups the mask, and the stitched tile of a 4-byte image) plus 30
@@ -1475,6 +1481,21 @@ Decisions, taken 2026-12-23:
   `"histogram"` forces it whatever the budget, and raises a `ValueError` for a 64-bit image or with
   `depth`, naming which. The `hp.tb` functions do not expose `method`, as they do not expose `depth`.
 
+- [x] Decided 2026-12-29: the path is not chosen silently. For both paths, an info message names the path
+      and the reason, with the dtype, the number of instances, the estimate of the largest tile, `depth`
+      and `method`. When `"auto"` takes the tiles although the largest is over the budget, a warning
+      says why the histograms are not used and what to do: cast a 64-bit image to 32 bits, pass
+      `depth=None`, or pass `method="histogram"` for too many instances. When no instance is over the
+      budget by itself, large chunks of the mask make the tile large, and the warning offers smaller
+      chunks first, as the tiles stay the faster path: 5,041 float32 cells in chunks of 4096² took
+      1.0 s on the tiles and 14.9 s with `method="histogram"`. A path forced by `method` gives no
+      warning. The estimate takes the item size of the image instead of 4 bytes: 21 bytes plus one
+      value per pixel of the tile.
+- [ ] Decided 2026-12-29: a table of the path per case (dtype, number of instances, size of the largest
+      tile, `depth`) goes into the class docstring and `aggregation.md`, with the docs
+      below, after the measurements, as they may change the rule.
+- [x] Decided 2026-12-29: no histograms for 64-bit images. float64 images are not expected in practice,
+      and the warning above says to cast them to float32.
 - [x] The budget is a fixed 256 MiB per task, the default `max_task_bytes` of `MomentAggregator`; not
       a parameter, as a per-task byte budget for `DistributionAggregator` is
       [out of scope](#out-of-scope). A merge task holds two partial results and their sum, so a
@@ -1485,21 +1506,27 @@ Decisions, taken 2026-12-23:
       Later passes have one row per instance and bin found: at most two per quantile in pass 2 (the
       median, q0.25 and q0.75 for the IQR, and those of `q`), and two in the passes of the MAD. A
       task takes as many channels as fit; when one channel of all rows does not fit, the rows are
-      split into batches, each with a tree of its own, and a counting task reads its block once per
-      batch.
+      split into batches. Batches that fit in a task together share their tasks, and the others get
+      tasks and reads of their own (the bundles under "As built" below).
 - [x] Counts are `uint32` when the largest instance area, known from step 1, is below 2³² pixels,
       and `uint64` otherwise, which halves the rows that fit.
 - [x] The codes have the width of the dtype: 1 bit for bool, 8 for int8 and uint8, 16 for int16,
       uint16 and float16, and 32 for int32, uint32 and float32. Signed integers flip their sign bit,
       and floats are encoded as `_to_sortable_uint32` encodes float32, at their own width. NaN
-      pixels are counted per instance and channel apart from the bins, for `nan_policy`, as on the
-      tile path; infinite values have codes of their own, at both ends.
+      pixels are counted per instance and channel, for `nan_policy`, as on the tile path; infinite
+      values have codes of their own, at both ends. Changed 2026-12-29: the last bin of pass 1
+      counts the NaN pixels, not an array of its own, as NaN is encoded as the largest code, whose
+      high 16 bits no other value has.
 - [x] With `depth` set, the tiles are always used: `depth` exists to bound the tiles, and the
       `truncated` column of `instance_table`, which comes from the tiles, stays right.
 - [x] On the histogram path, `aggregate_stats_lazy` computes every pass but the last when it is
       called, as it computes the bounding-box pass, and returns the graph of the last pass, with the
       instance ids sorted, not in tile order. Under `"raise"`, NaN pixels found by a pass computed
-      then raise when it is called. Its docstring says so.
+      then raise when it is called. Its docstring says so. Changed 2026-12-29, for the MAD of a 32-bit
+      image: every pass is computed when it is called, and it returns a Dask array of the computed
+      values. The number of passes the MAD takes, one to four, is only known once they have run: a pass
+      is the last when it has found every deviation, which its counts tell. So which pass to leave as a
+      graph is not known before that pass has run.
 - [x] `_group_labels` (with `_use_lookup_table` and `_lookup_group_kernel`) and `_tree_reduce` move
       from `moments/_aggregator.py` to a new module, `harpy/aggregation/_partials.py`, which both
       aggregators import. Only their imports change, in a commit of its own. This decides part of
@@ -1516,11 +1543,11 @@ How it runs:
    needs the mask and the image of the same pixels.
 3. Per pass, spatial chunk and batch, one task counts the codes of the requested instances present
    in the chunk: a partial result with their ids, their counts of shape `(rows, channels, bins)`,
-   their NaN counts in pass 1, and the smallest and largest deviation per row in the passes of the
-   MAD. Background, instances outside `index`, and in later passes the codes outside the bins
-   found, are skipped.
-4. Per pass and batch, `_tree_reduce` merges the partial results: the counts add up, and the
-   smallest and largest deviations take their minimum and maximum.
+   the last bin of pass 1 holding their NaN pixels, and the smallest and largest deviation per row
+   in the passes of the MAD. Background, instances outside `index`, and in later passes the codes
+   outside the bins found, are skipped.
+4. Per pass and batch, a tree of tasks merges the partial results, two at a time: the counts add up,
+   and the smallest and largest deviations take their minimum and maximum.
 5. After each pass, numba kernels walk the merged counts, without storing their cumulative sums,
    and find for every rank the bin that holds it and the rank within it, for the next pass. After
    the last, they read the values at the ranks and interpolate them with `_lerp`, as
@@ -1528,28 +1555,62 @@ How it runs:
    the layout of the tile path, `(instances, channels, statistics + 1)`, the last entry holding the
    NaN counts, so `aggregate_stats` applies `nan_policy` as today.
 
+As built, 2026-12-29, where the text above left it open or the code differs:
+
+- `distribution/_histogram_plan.py` (new) holds the choice of the path, the count dtype, the estimate
+  of a tile and the batches, without Dask; `_aggregator.py` writes their tasks and runs the passes.
+- The tasks of a pass are written into one graph layer, as those of the tiles, not with `_tree_reduce`,
+  whose `dask.delayed` adds a layer per task. `_tree_reduce` is used by `MomentAggregator` only.
+- A batch stays within one channel chunk of the image, so a counting task receives one image chunk. So
+  "as many channels as fit" means as many of its channel chunk.
+- A batch leaves out the spatial chunks that no bounding box of its instances overlaps. Without this,
+  `index` with a few instances would read the whole image, where the tiles read a part of it.
+- Batches run in bundles: consecutive batches, of one or several channel chunks, whose counts fit in a
+  merge task together, and whose image chunks fit in the budget. One task per spatial chunk counts a
+  bundle and groups the mask itself, one tree merges it, and one task per batch reads it. When a pass
+  has several bundles, each gets its own copies of the tasks that read the mask and the image, so Dask
+  finishes one before the next. With shared reads it held the counts of every batch of a channel chunk,
+  or, with a chunk per channel, the grouped mask of the whole image. The cost is reading the mask, and
+  the image chunks that several bundles need, once per bundle.
+- The copies come from `_copy_tasks`, not from `dask.graph_manipulation.clone`, which in Dask 2026.11
+  does not rename what a `Task` depends on, so that a copy of a rechunked mask fails.
+
 Not now:
 
 - Bins only over the range of values present, which would shrink the histograms of images that use
   part of their dtype, such as 12-bit data stored as uint16.
 - Rows of later passes as lists of the codes in their bin, whose number pass 1 gives, instead of
   65,536 bins each: fewer batches when many quantiles are requested.
-- 64-bit images: 4 passes for the quantiles and up to 4 for the MAD.
+
+Not at all, decided 2026-12-29: 64-bit images, which would take 4 passes for the quantiles and up to 4
+for the MAD.
 
 Tasks:
 
 - [x] Move `_group_labels`, `_use_lookup_table`, `_lookup_group_kernel` and `_tree_reduce` to
       `harpy/aggregation/_partials.py`; the imports of `moments/_aggregator.py` and `test_moments.py`.
-- [ ] `distribution/_histogram.py`: the codes of every dtype of 32 bits or less and their inverses,
+- [x] `distribution/_histogram.py`: the codes of every dtype of 32 bits or less and their inverses,
       the counting kernels, the merge, the kernels that find the bin and the rank within it and read
       the values, and the MAD: the walk over the histogram of images of 16 bits or less, and the
       search over the deviations of 32-bit images. A module docstring with the drawings above.
-- [ ] `DistributionAggregator`: `method`, the choice and its estimate of the largest tile task, the
+- [x] `DistributionAggregator`: `method`, the choice and its estimate of the largest tile task, the
       passes next to `_build_graph`, the info message, the class Notes and the docstring of
       `aggregate_stats_lazy`.
-- [ ] Peak memory of the counting, merge and reading tasks, measured with the numba allocations
-      counted, in the class Notes.
-- [ ] Timings and peak memory of both paths, logged here, with several channels: cells (10,000
+- [x] Peak memory of the counting, merge and reading tasks, in the class Notes. The NumPy allocations
+      measured with `tracemalloc`; the counting and merge kernels allocate nothing themselves, and the
+      grouping is as measured for `MomentAggregator`. Counting takes, besides the counts and the grouped
+      mask, 0 to 2 bytes per pixel of one channel for bool and integers of 16 bits or less, 7 for
+      float16, 6 for uint32, 10 for int32 and 13 for float32; a merge takes its result, and reading
+      almost nothing. The budget bounds a task, not all partial results held at once.
+      Measured 2026-12-29 for 20 instances spread over 64 chunks, uint16, 8 threads, with room for one
+      channel per batch: 18 batches of counts held at once with 1 channel, and with 8 channels in
+      chunks of 1; but 33 with 4 channels in one chunk, and 61 with 8. The batches of a channel chunk
+      count the same image chunk, so Dask advances their trees together, and each holds its partial
+      results. At the full 85 MB per batch, 61 are 5 GB. Decided 2026-12-29: the bundles above, each
+      with its own reads. Bytes held at once, for 8 channels of 72 MiB of counts each and room for one
+      channel per task: 390 MiB before and 85 after with chunks of one channel (0.8 s both), 387 to 411
+      and 77 with one chunk of 8 channels (0.6 s before, 1.2 s after).
+- [x] Timings and peak memory of both paths, logged here, with several channels: cells (10,000
       instances, uint8) and a float32 cell mask, which stays on the tiles, and for the 32-bit rule,
       in float32, with the estimate `"auto"` computes and the path it takes:
 
@@ -1565,30 +1626,61 @@ Tasks:
       threshold changes, and the rule and the measurements are logged here. If the histograms are
       slower for the uint8 cells, `"auto"` gets a rule for it.
 
-- [ ] Docs: a section on the histogram path on `docs/development/aggregation.md`, with the drawings.
-      In [Limitations](#limitations), the bullets that concern only the tiles say so; the notes of
-      section 3 on labels whose instances cover large parts of the image name the exception.
+      Measured 2026-12-29 on images of 8192² in compressed Zarr, 4 channels in chunks of one, 8
+      threads (clusters: 2 channels, 4 threads); median and MAD, unless noted; time, and peak memory
+      above that at the start. The results of both paths are equal in every run. The last column is
+      the path of `"auto"` after the change of the 16-bit rule:
+
+      | Case                                  | Image   | Tiles            | Histograms       | `"auto"`   |
+      | ------------------------------------- | ------- | ---------------- | ---------------- | ---------- |
+      | 20 pixel clusters                     | float32 | 2.2 s, 7.25 GiB  | 2.5 s, 0.12 GiB  | histograms |
+      | 20 pixel clusters, median and IQR     | float32 | 2.3 s, 7.25 GiB  | 1.0 s, 0.29 GiB  | histograms |
+      | 4 regions of 4,000²                   | float32 | 1.2 s, 4.43 GiB  | 2.1 s, 0.03 GiB  | histograms |
+      | 49 nuclei across a corner, 4096²      | float32 | 0.2 s, 0.96 GiB  | 1.7 s, 2.63 GiB  | tiles      |
+      | 300 instances of 300², chunks 256²    | float32 | 2.5 s, 0.04 GiB  | 19.6 s, 0.52 GiB | tiles      |
+      | 10,000 cells, chunks 2048²            | float32 | 0.8 s, 0.27 GiB  | 19.9 s, 0.59 GiB | tiles      |
+      | 20 pixel clusters                     | uint16  | 1.7 s, 5.00 GiB  | 0.3 s, 0.05 GiB  | histograms |
+      | 300 pixel clusters                    | uint16  | 1.8 s, 5.23 GiB  | 1.3 s, 1.19 GiB  | histograms |
+      | 4 regions of 4,000²                   | uint16  | 0.8 s, 3.6 GiB   | 0.3 s, 0.08 GiB  | histograms |
+      | 300 instances of 300², chunks 256²    | uint16  | 1.0 s, 0.08 GiB  | 1.5 s, 0.29 GiB  | tiles      |
+      | 300 instances of 300², chunks 256²    | float16 | 1.2 s, 0.11 GiB  | 1.6 s, 0.32 GiB  | tiles      |
+      | 250 cells                             | uint16  | 0.2 s, 0.04 GiB  | 0.3 s, 0.28 GiB  | tiles      |
+      | 10,000 cells                          | uint8   | 0.5 s, 0.12 GiB  | 0.2 s, 0.12 GiB  | histograms |
+      | 300 instances of 300², chunks 256²    | uint8   | 0.8 s            | 0.4 s            | histograms |
+
+      In memory, 6144² pixels, 4 channels, cells and 300 pixel wide squares: bool 0.36 to 0.37 s on
+      the tiles and 0.06 to 0.07 s with histograms, uint8 and int8 0.31 to 0.38 s and 0.04 to 0.08 s.
+      So only the rule for 16 bits changed.
+
+- [ ] Docs, after the measurements. Changed 2026-12-29: the histograms get a small page of their own in
+      `docs/development/`, with the drawings, not a section of `aggregation.md`, which stays the page
+      of the tiles; each links to the other. `aggregation.md` and the class docstring get the table of
+      the path per case. In [Limitations](#limitations), the bullets that concern only the tiles say
+      so; the notes of section 3 on labels whose instances cover large parts of the image name the
+      exception.
 
 Tests:
 
-- [ ] Both paths give equal results, with `assert_array_equal`, for bool, int8, uint8, int16, uint16,
+- [x] Both paths give equal results, with `assert_array_equal`, for bool, int8, uint8, int16, uint16,
       float16, int32, uint32 and float32, in 2D and 3D, with several spatial and channel chunks,
       instances that cross chunk borders, negative and repeated values, `index`, and each
       `nan_policy`; float16 and float32 also with NaN and infinite pixels.
-- [ ] The search over several passes: values that share their high 16 bits, ranks in the same and
+- [x] The search over several passes: values that share their high 16 bits, ranks in the same and
       in different bins, and an instance whose values are all equal, whose MAD search ends after one
       pass.
-- [ ] A mask like a pixel clustering: a few labels spread over every chunk.
-- [ ] `test_reference.py` runs its `DistributionAggregator` cases on both paths.
-- [ ] The choice: `"auto"` takes the histograms for a 16-bit image with few instances, and for a
-      float32 image with a few instances spread over the image; the tiles for a float32 image with
-      small instances, for too many instances, for a float64 image, and with `depth`.
+- [x] A mask like a pixel clustering: a few labels spread over every chunk.
+- [x] `test_reference.py` runs its `DistributionAggregator` cases on both paths.
+- [x] The choice: `"auto"` takes the histograms for a bool image, and for a float16 and a float32 image
+      with an instance spread over the image; the tiles for a float16 and a float32 image with small
+      instances, for too many instances, for a float64 image, and with `depth`.
       `"histogram"` raises for a float64 image and with `depth`. The count dtype, the batches and
       the estimate of the largest tile task, tested on the functions that compute them, as 2³²
       pixels cannot be tested by size.
-- [ ] The number of passes per dtype and statistics, as in the table above.
-- [ ] `aggregate_stats_lazy` on the histogram path, for a 16-bit and a float32 image: ids sorted,
-      values equal to `aggregate_stats`.
+- [x] The bundles: which batches go together, and that no read feeds two of them.
+- [x] The number of passes per dtype and statistics, as in the table above.
+- [x] `aggregate_stats_lazy` on the histogram path, for a 16-bit and a float32 image: ids sorted,
+      values equal to `aggregate_stats`. For the MAD of a 32-bit image, every pass runs when it is
+      called and none when the array is computed; otherwise only the last runs then.
 - [x] `test_moments.py` after the move of the shared functions: with `test_reference.py`, 141 pass.
 
 ## 3. `hp.tb.add_feature_matrix`
@@ -2748,3 +2840,34 @@ In this order, running the focused tests of each step:
   Pre-commit passes on every changed file; the class Notes parse as reStructuredText without
   warnings. The docs were not built with Sphinx, so the mermaid flowchart is not checked
   rendered. No code changed, so no tests ran.
+
+- 2026-12-28: an independent review of `DistributionAggregator` and its developer docs, by two
+  reviewers, one for the code and one for the docs. The code of
+  [Tiles as one graph layer, with pieces](#tiles-as-one-graph-layer-with-pieces) held up: 13
+  configurations equal a brute-force NumPy reference, among them the guard, an image chunked
+  differently from the mask, irregular and empty chunks, `depth`, `index` and the lazy path, and
+  worker processes give the results of threads. The defects were in older code that feeds the
+  tiles, and are fixed:
+  - uint64 ids of 2⁶³ or more wrapped to negative values in the int64 table of the bounding-box
+    pass, so the ids were not sorted and `index` rejected valid ids. The ids now go back to the
+    dtype of the mask before they are sorted.
+  - `index` in another dtype than uint64 ids was compared as float64, which cannot tell ids above
+    2⁵³ apart, so valid ids were rejected. The search now runs in the dtype of the ids.
+    `MomentAggregator` had the same defect and gave count 0 and mean NaN without an error; since
+    2026-12-29 both use `find_ids` of the new `harpy/aggregation/_index.py`.
+  - The time of the bounding-box pass grew with the square of the number of mask chunks, as it
+    computed one `dask.delayed` per chunk. It is now one `map_blocks`: 2.0 s instead of 8.4 s for
+    10,000 chunks of 4 × 4 pixels, and 8.0 s instead of 127 s for 40,000.
+  - Clear errors for unknown chunk sizes and for an image without channels; an empty mask with
+    `index` gives the error for ids not in the mask; `depth` takes a 0-d array.
+
+  In the docs, step 8 was drawn as a task that stacks the results, which no task does; a tile
+  inside one chunk was said to be used without a copy, but flattening it copies it; and a task was
+  said to receive its own copies of a cut, where it receives all of them. These are corrected, and
+  the page now says how a task receives its pieces.
+
+  Left as they are: an image whose chunks have another dtype than it declares, where a tile inside
+  one chunk keeps the dtype of the chunk and a stitched tile takes the declared one; and an
+  instance without a pixel in its tile under `depth`, which gets NaN without a message, only the
+  `truncated` flag. Not tested: the values of instances that `depth` truncates, and int64 and
+  uint64 images; the reviewer found both correct.
