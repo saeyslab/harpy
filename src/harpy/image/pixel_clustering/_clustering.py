@@ -228,13 +228,13 @@ def flowsom(
         fsom_model_future = fsom_model
 
     assert len(image_name) == len(_arr_list)
+    if to_squeeze and isinstance(chunks, Iterable) and not isinstance(chunks, str):
+        # fix chunks to account for fact that we added trivial z-dimension
+        chunks = (chunks[0], 1, chunks[1], chunks[2])
+
     # 2) apply fsom on all data
     for i, _array in enumerate(_arr_list):
         if chunks is not None:
-            if to_squeeze:
-                # fix chunks to account for fact that we added trivial z-dimension
-                if isinstance(chunks, Iterable) and not isinstance(chunks, str):
-                    chunks = (chunks[0], 1, chunks[1], chunks[2])
             _array = _array.rechunk(chunks)
         output_chunks = ((2,), _array.chunks[1], _array.chunks[2], _array.chunks[3])
 
