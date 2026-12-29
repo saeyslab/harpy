@@ -6,12 +6,17 @@ sort of `_order_statistics.py`, whose values `test_reference.py` compares with s
 give the same results, to the bit.
 """
 
+from collections import defaultdict
+from contextlib import contextmanager
+
 import dask
 import dask.array as da
 import numpy as np
 import pytest
 from dask.callbacks import Callback
+from dask.task_spec import DataNode
 from dask.utils import key_split
+from loguru import logger
 
 from harpy.aggregation import DistributionAggregator
 from harpy.aggregation._partials import _group_labels
@@ -33,13 +38,14 @@ from harpy.aggregation.distribution._histogram import (
 )
 from harpy.aggregation.distribution._histogram_plan import (
     FirstPassBatch,
+    bundle_batches,
+    choose_path,
     chunks_of_boxes,
     count_dtype,
     describe_passes,
     first_pass_batches,
     rows_that_fit,
     tile_task_bytes,
-    use_histograms,
 )
 from harpy.aggregation.distribution._order_statistics import (
     build_stat_spec,
@@ -582,7 +588,7 @@ def test_count_dtype_and_the_rows_that_fit():
 @pytest.mark.parametrize(
     ("n_instances", "n_channels", "expected"),
     [
-        (100, 7, [((0, 100), (0, 3)), ((0, 100), (3, 6)), ((0, 100), (6, 9))]),  # 341 rows: three channels fit
+        (100, 7, [((0, 100), (0, 3)), ((0, 100), (3, 6)), ((0, 100), (6, 7))]),  # 341 rows: three channels fit
         (341, 2, [((0, 341), (0, 1)), ((0, 341), (1, 2))]),
         (342, 1, [((0, 341), (0, 1)), ((341, 682), (0, 1))]),  # one channel does not fit
     ],
@@ -604,27 +610,154 @@ def test_first_pass_batch_raises_when_an_instance_disappeared():
         batch.read(counts)
 
 
+MIB = 2**20
+UINT32 = np.dtype(np.uint32)
+
+
+def test_tile_task_bytes():
+    """21 bytes per pixel for the mask, one image value per pixel, and 30 bytes per owned pixel."""
+    for dtype, per_pixel in ((np.uint8, 22), (np.float32, 25), (np.float64, 29)):
+        estimate = tile_task_bytes(np.array([1000, 10]), np.array([100, 10]), np.dtype(dtype))
+        np.testing.assert_array_equal(estimate, [1000 * per_pixel + 3000, 10 * per_pixel + 300])
+
+
 @pytest.mark.parametrize(
-    ("dtype", "n_instances", "depth", "tile_pixels", "expected"),
+    ("dtype", "n_instances", "depth", "tile_mib", "histograms", "reason"),
     [
-        (np.uint16, 341, None, 100, True),
-        (np.uint16, 342, None, 100, False),  # too many instances for one task
-        (np.uint8, 10_000, None, 100, True),
-        (np.uint16, 20, (10, 10), 100, False),
-        (np.float32, 20, None, 100, False),  # small tiles
-        (np.float32, 20, None, 20_000**2, True),  # instances spread over the image
-        (np.float32, 342, None, 20_000**2, False),
-        (np.float64, 20, None, 20_000**2, False),
-        (np.int64, 20, None, 20_000**2, False),
+        (np.uint8, 87_381, None, 1, True, "they are usually faster for images of 8 bits or less"),
+        (np.uint8, 87_382, None, 1, False, "the histograms of one channel fit in a task for 87,381 instances at most"),
+        (np.bool_, 100_000, None, 1, True, "they are usually faster for images of 8 bits or less"),
+        (np.uint8, 20, (10, 10), 1, False, "'depth' is set, which bounds the tiles"),
+        (np.uint16, 20, None, 256, False, "the largest tile is within the budget of 256.00 MiB"),
+        (np.uint16, 341, None, 257, True, "the largest tile is over the budget of 256.00 MiB"),
+        (np.uint16, 342, None, 257, False, "the histograms of one channel fit in a task for 341 instances at most"),
+        (np.float16, 20, None, 1, False, "the largest tile is within the budget of 256.00 MiB"),
+        (np.float32, 20, None, 256, False, "the largest tile is within the budget of 256.00 MiB"),
+        (np.float32, 342, None, 1, False, "the largest tile is within the budget of 256.00 MiB"),
+        (np.float32, 20, None, 257, True, "the largest tile is over the budget of 256.00 MiB"),
+        (np.float32, 342, None, 257, False, "the histograms of one channel fit in a task for 341 instances at most"),
+        (np.float64, 20, None, 1, False, "the histograms do not support float64, only images of 32 bits or less"),
+        (np.int64, 20, None, 257, False, "the histograms do not support int64, only images of 32 bits or less"),
     ],
 )
-def test_choice_of_auto(dtype, n_instances, depth, tile_pixels, expected):
-    tile_bytes = tile_task_bytes(tile_pixels, tile_pixels)
-    assert tile_bytes == 55 * tile_pixels
-    counts = np.dtype(np.uint32)
-    assert use_histograms("auto", np.dtype(dtype), depth, n_instances, counts, tile_bytes) is expected
-    assert use_histograms("histogram", np.dtype(dtype), None, n_instances, counts, tile_bytes)
-    assert not use_histograms("tiles", np.dtype(dtype), None, n_instances, counts, tile_bytes)
+def test_choice_of_auto_and_its_reason(dtype, n_instances, depth, tile_mib, histograms, reason):
+    choice = choose_path("auto", np.dtype(dtype), depth, n_instances, UINT32, tile_mib * MIB, MIB)
+    assert choice.histograms is histograms
+    path = "histograms" if histograms else "tiles"
+    assert choice.info.startswith(f"Statistics from {path}: {reason}")
+    assert choice.info.endswith(
+        f"Image {np.dtype(dtype)}, {n_instances:,} instances, largest tile about {tile_mib}.00 MiB per channel, "
+        f"depth={depth}, method='auto'."
+    )
+    # a warning only for tiles over the budget
+    assert (choice.warning is not None) is (not histograms and tile_mib > 256)
+
+
+@pytest.mark.parametrize("method", ["tiles", "histogram"])
+def test_choice_forced_by_method(method):
+    """No warning, also with a tile over the budget: `method` says what to use."""
+    choice = choose_path(method, np.dtype(np.float32), None, 400, UINT32, 1024 * MIB, 1024 * MIB)
+    assert choice.histograms is (method == "histogram")
+    path = "histograms" if choice.histograms else "tiles"
+    assert choice.info.startswith(f"Statistics from {path}: method='{method}' asks for them.")
+    assert choice.warning is None
+
+
+@pytest.mark.parametrize(
+    ("dtype", "n_instances", "depth", "advice"),
+    [
+        (
+            np.float64,
+            20,
+            None,
+            "cast the image to float32 with 'image.astype(np.float32)', which rounds its values",
+        ),
+        (np.int64, 20, None, "cast the image to int32 with 'image.astype(np.int32)', if its values fit"),
+        (np.uint64, 20, None, "cast the image to uint32 with 'image.astype(np.uint32)', if its values fit"),
+        (np.float32, 400, None, "pass method='histogram', which counts the instances in batches and takes longer"),
+        (np.uint16, 20, (10, 10), "pass depth=None"),
+        (
+            np.float64,
+            400,
+            (10, 10),
+            "cast the image to float32 with 'image.astype(np.float32)', which rounds its values, and pass depth=None, "
+            "and pass method='histogram', which counts the instances in batches and takes longer",
+        ),
+    ],
+)
+def test_warning_of_auto_for_tiles_over_the_budget(dtype, n_instances, depth, advice):
+    for largest_instance_mib in (1024, 1):
+        choice = choose_path(
+            "auto", np.dtype(dtype), depth, n_instances, UINT32, 1024 * MIB, largest_instance_mib * MIB
+        )
+        assert not choice.histograms
+        reason = choice.info.removeprefix("Statistics from tiles: ").split(". Image ")[0]
+        smaller_chunks = ""
+        if largest_instance_mib == 1:  # it is the chunks of the mask that make the tile large, not an instance
+            smaller_chunks = (
+                "rechunk the mask to smaller chunks, which gives smaller tiles, as no instance is too large for the "
+                "budget by itself; or "
+            )
+        assert choice.warning == (
+            "The largest tile needs about 1.00 GiB per channel, more than the budget of 256.00 MiB per task, so the "
+            "computation may run out of memory. The histograms, which need no tiles, are not used because "
+            f"{reason}. To need less memory, {smaller_chunks}{advice}."
+        )
+
+
+@contextmanager
+def _path_logs():
+    """The level and the message of what the aggregator logs."""
+    records = []
+    sink_id = logger.add(
+        lambda message: records.append((message.record["level"].name, message.record["message"])),
+        filter="harpy.aggregation.distribution",
+        level="INFO",
+    )
+    try:
+        yield records
+    finally:
+        logger.remove(sink_id)
+
+
+@pytest.mark.parametrize("lazy", [False, True], ids=["eager", "lazy"])
+def test_the_path_is_logged(lazy, monkeypatch):
+    mask, image = _mask_and_image(np.uint8)
+    float64 = image.astype(np.float64)
+
+    def logs_of(aggregator, **kwargs):
+        with _path_logs() as records:
+            if lazy:
+                aggregator.aggregate_stats_lazy("median", **kwargs)
+            else:
+                aggregator.aggregate_stats("median", **kwargs)
+        info = [message for level, message in records if level == "INFO" and message.startswith("Statistics from ")]
+        assert len(info) == 1
+        return info[0], [message for level, message in records if level == "WARNING"]
+
+    info, warnings = logs_of(_aggregator(mask, image, "auto"))
+    assert info.startswith("Statistics from histograms: they are usually faster for images of 8 bits or less")
+    assert warnings == []
+    info, warnings = logs_of(_aggregator(mask, image, "tiles"))
+    assert info.startswith("Statistics from tiles: method='tiles' asks for them. Image uint8, 39 instances,")
+    assert warnings == []
+    info, warnings = logs_of(_aggregator(mask, float64, "auto"))
+    assert info.startswith("Statistics from tiles: the histograms do not support float64")
+    assert warnings == []
+
+    # label 100 is spread over the image: its bounding box is over the budget, whatever the chunks
+    monkeypatch.setattr(_histogram_plan, "MAX_TASK_BYTES", 25 * 40 * 48)
+    info, warnings = logs_of(_aggregator(mask, float64, "auto"), index=[100])
+    assert "1 instance, largest tile" in info
+    assert len(warnings) == 1
+    assert "cast the image to float32" in warnings[0]
+    assert "smaller chunks" not in warnings[0]
+    # every cell is small, and one chunk owns them all
+    cells = np.where(mask < 100, mask, 0)
+    aggregator = DistributionAggregator(da.from_array(cells, chunks=-1), da.from_array(float64), method="auto")
+    _, warnings = logs_of(aggregator)
+    assert len(warnings) == 1
+    assert "rechunk the mask to smaller chunks" in warnings[0]
 
 
 def test_auto_and_the_errors_of_histogram(monkeypatch):
@@ -638,13 +771,16 @@ def test_auto_and_the_errors_of_histogram(monkeypatch):
     with np.errstate(invalid="ignore"):
         assert computed_from(_aggregator(mask, image, "auto")) == "tiles"
         assert computed_from(_aggregator(mask, image, "auto", depth=30)) == "tiles"
-        assert computed_from(_aggregator(mask, image.astype(np.float16), "auto")) == "histogram"
-        assert computed_from(_aggregator(mask, image.astype(np.float16), "auto", depth=30)) == "tiles"
+        assert computed_from(_aggregator(mask, image.astype(np.float16), "auto")) == "tiles"
+        assert computed_from(_aggregator(mask, image > 0, "auto")) == "histogram"
+        assert computed_from(_aggregator(mask, image > 0, "auto", depth=30)) == "tiles"
         assert computed_from(_aggregator(mask, image.astype(np.float64), "auto")) == "tiles"
-        # label 100 is spread over the image, 40 x 50 pixels, and its tile needs more than 25 bytes for each
-        monkeypatch.setattr(_histogram_plan, "MAX_TASK_BYTES", 25 * 40 * 48)
-        assert computed_from(_aggregator(mask, image, "auto"), index=[100]) == "histogram"
-        assert computed_from(_aggregator(mask, image, "auto"), index=[9]) == "tiles"
+        # label 100 is spread over the image, 40 x 50 pixels, and its tile needs more than 23 bytes for each
+        monkeypatch.setattr(_histogram_plan, "MAX_TASK_BYTES", 23 * 40 * 48)
+        for dtype in (np.float16, np.float32):
+            aggregator = _aggregator(mask, image.astype(dtype), "auto")
+            assert computed_from(aggregator, index=[100]) == "histogram"
+            assert computed_from(aggregator, index=[9]) == "tiles"
 
     with pytest.raises(ValueError, match=r"does not support the dtype of 'image_dask_array', 'float64'"):
         _aggregator(mask, image.astype(np.float64))
@@ -688,3 +824,62 @@ def test_mask_and_image_in_another_byte_order(dtype, method):
         expected = _aggregator(mask, image, method).aggregate_stats(**ALL_STATS)
         for arrays in ((swapped_mask, image), (mask, swapped_image)):
             _assert_same_frames(_aggregator(*arrays, method).aggregate_stats(**ALL_STATS), expected)
+
+
+def test_bundle_batches(monkeypatch):
+    """A bundle takes the batches in order, as long as their counts and their image chunks fit in a task."""
+    ids = np.arange(1, 11)
+    spec = build_stat_spec("median")
+    row = 65_536 * 4  # the counts of one instance in one channel
+
+    def bundles_of(channel_chunks, image_chunk_bytes, room):
+        monkeypatch.setattr(_histogram_plan, "MAX_TASK_BYTES", 3 * room * row)
+        batches = [first_pass_batches(ids, n, np.dtype(np.uint16), UINT32, spec) for n in channel_chunks]
+        return bundle_batches(batches, image_chunk_bytes)
+
+    # room for two channels of 10 instances: chunks of one channel go together in pairs
+    assert bundles_of((1, 1, 1), [0] * 3, room=20) == [[(0, 0), (1, 0)], [(2, 0)]]
+    # a chunk of 3 channels takes two batches, the second with room for the channel of the next chunk
+    assert bundles_of((3, 1), [0] * 2, room=20) == [[(0, 0)], [(0, 1), (1, 0)]]
+    # fewer rows than instances: each batch fills a bundle
+    assert bundles_of((1,), [0], room=4) == [
+        [(0, 0)],
+        [
+            (0, 1),
+        ],
+        [(0, 2)],
+    ]
+    # the image chunks do not fit together, and one alone may be larger than the limit
+    assert bundles_of((1, 1, 1), [40 * row, 40 * row, 90 * row], room=30) == [[(0, 0), (1, 0)], [(2, 0)]]
+
+
+@pytest.mark.parametrize("channels_per_chunk", [1, 4])
+def test_bundles_share_no_reads(channels_per_chunk, monkeypatch):
+    """
+    With several bundles, no task that reads the mask or the image feeds more than one of them.
+
+    A shared read makes Dask hold the counts of every bundle, or the mask of the whole image, at the same
+    time (see `_pass_tasks`). The mask is rechunked to the chunks of the image, so its reads have several steps.
+    """
+    mask = np.random.default_rng(0).integers(0, 4, size=(24, 24), dtype=np.int32)
+    image = da.from_array(
+        np.random.default_rng(1).integers(0, 99, (4, 24, 24)).astype(np.uint16), (channels_per_chunk, 8, 8)
+    )
+    monkeypatch.setattr(_histogram_plan, "MAX_TASK_BYTES", 3 * 3 * 65_536 * 4)  # one channel of the 3 instances
+    aggregator = DistributionAggregator(da.from_array(mask, chunks=(10, 12)), image + 1, method="histogram")
+    _, stats, _ = aggregator.aggregate_stats_lazy("median")
+    graph = dict(stats.__dask_graph__())
+
+    bundles_of_key = defaultdict(set)
+    counting = [key for key in graph if key_split(key) == "count"]
+    assert {key[1] for key in counting} == {0, 1, 2, 3}
+    for count_key in counting:
+        to_visit = [count_key]
+        while to_visit:
+            key = to_visit.pop()
+            bundles_of_key[key].add(count_key[1])
+            to_visit.extend(graph[key].dependencies)
+    shared = [key for key, bundles in bundles_of_key.items() if len(bundles) > 1]
+    assert all(isinstance(graph[key], DataNode) for key in shared), shared  # the arrays in memory
+    expected = [[np.median(channel[mask == i]) + 1 for channel in image.compute()] for i in (1, 2, 3)]
+    np.testing.assert_array_equal(stats.compute()[:, :, 0], expected)

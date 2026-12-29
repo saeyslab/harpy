@@ -5,7 +5,11 @@ These are the only tests that compare the values of the statistics with another 
 `test_moments.py` and `test_distribution.py` compare each aggregator with itself, and test its
 messages, errors and components. Each aggregator has one test here, whose parameters are the grid:
 2D and 3D masks; images of every dtype, under ``"propagate"`` and, for float images, ``"omit"``; and
-the two engines of `MomentAggregator`, or the eager and lazy methods of `DistributionAggregator`.
+the two engines of `MomentAggregator`, or the eager and lazy methods of `DistributionAggregator`, from
+tiles, from histograms, and from histograms whose counts are split over several tasks.
+
+The quantiles of an instance with infinite values are compared with NumPy instead, whose interpolation
+Harpy follows there (`_numpy_distribution_stats`).
 """
 
 import warnings
@@ -17,6 +21,8 @@ import pytest
 from scipy import ndimage, stats
 
 from harpy.aggregation import DistributionAggregator, MomentAggregator
+from harpy.aggregation.distribution import _histogram_plan
+from harpy.aggregation.distribution._histogram import n_bins
 
 QUANTILES = {"q0": 0.0, "q0.1": 0.1, "q0.25": 0.25, "q0.9": 0.9, "q1": 1.0}
 
@@ -57,7 +63,10 @@ SHAPE = (96, 120)
 CHUNKS = (32, 40)  # (y, x) chunks of the mask
 MASK_CHUNKS = {2: (1, *CHUNKS), 3: (2, *CHUNKS)}  # (z, y, x)
 
-IMAGES = ("uint8", "uint16", "int16", "int32", "float16", "float32", "float32_offset", "float64")
+IMAGES = (
+    *("bool", "int8", "uint8", "int16", "uint16", "int32", "uint32"),
+    *("float16", "float32", "float32_offset", "float64"),
+)
 # images that cannot hold NaN give the same values under every policy, which test_moments.py checks
 CASES = [
     pytest.param(name, policy, id=f"{name}-{policy}")
@@ -97,8 +106,11 @@ def _image(ndim: int, name: str) -> np.ndarray:
     rng = np.random.default_rng(1)
     dtype = np.dtype(name.removesuffix("_offset"))
     if dtype.kind != "f":
-        info = np.iinfo(dtype)
-        image = rng.integers(max(info.min, -3000), min(info.max, 3000), size=shape, endpoint=True).astype(dtype)
+        if dtype.kind == "b":
+            image = rng.random(shape) < 0.4
+        else:
+            info = np.iinfo(dtype)
+            image = rng.integers(max(info.min, -3000), min(info.max, 3000), size=shape, endpoint=True).astype(dtype)
         image.setflags(write=False)
         return image
     values = rng.normal(100, 30, size=shape)
@@ -110,7 +122,9 @@ def _image(ndim: int, name: str) -> np.ndarray:
     image[0][mask == special["constant"]] = 5.0
     image[0][tuple(np.argwhere(mask == special["constant"])[0])] = np.nan  # variance 0 only under "omit"
     image[1][(mask == BAR) & (np.arange(SHAPE[1]) < CHUNKS[1])] = np.nan  # the bar's first chunk column only
-    image[2][tuple(np.argwhere(mask == special["inf"])[0])] = np.inf
+    with_inf = np.argwhere(mask == special["inf"])
+    image[2][tuple(with_inf[0])] = np.inf  # its largest value only
+    image[1][tuple(with_inf[: with_inf.shape[0] * 6 // 10].T)] = -np.inf  # its median too, but not q0.9
     image[1][tuple(np.argwhere(mask == 0)[:5].T)] = np.nan  # background
     image.setflags(write=False)
     return image
@@ -123,10 +137,24 @@ def _harpy_conventions(expected: dict[str, np.ndarray]) -> None:
     expected["kurtosis"][zero_variance] = 0.0
 
 
+def _numpy_distribution_stats(values: np.ndarray) -> dict[str, np.ndarray]:
+    """
+    The statistics of `DistributionAggregator` from `np.quantile`, for `values` of shape ``(c, n)`` without NaN.
+
+    For the instance with infinite values. At or next to one, the interpolation of `np.quantile` can give NaN
+    where scipy's gives an infinite value, and Harpy follows NumPy.
+    """
+    with np.errstate(invalid="ignore"):  # for inf - inf
+        out = {name: np.quantile(values, q, axis=1) for name, q in {"median": 0.5, **QUANTILES}.items()}
+        out["iqr"] = np.quantile(values, 0.75, axis=1) - out["q0.25"]
+        out["mad"] = np.quantile(np.abs(values - out["median"][:, None]), 0.5, axis=1)
+    return out
+
+
 @cache
 def _expected(ndim: int, image_name: str, nan_policy: str) -> dict[str, np.ndarray]:
     """Every statistic of both aggregators, for every label of the mask, background included."""
-    mask, _ = _mask(ndim)
+    mask, special = _mask(ndim)
     image = _image(ndim, image_name)
     ids = np.unique(mask)
     out = {
@@ -141,6 +169,9 @@ def _expected(ndim: int, image_name: str, nan_policy: str) -> dict[str, np.ndarr
             as_float = values.astype(np.float64)
             for name, statistic in SCIPY.items():
                 out[name][i] = statistic(values if name in ("min", "max") else as_float, nan_policy)
+            if image.dtype.kind == "f" and label == special["inf"]:
+                for name, value in _numpy_distribution_stats(as_float).items():
+                    out[name][i] = value
     _harpy_conventions(out)
     ones = np.ones(mask.shape)
     out["count"] = ndimage.sum_labels(ones, mask, ids)[:, None]
@@ -178,19 +209,31 @@ def test_moment_aggregator_matches_scipy(ndim, image_name, nan_policy, engine):
         _assert_matches(df.drop(columns="cell_ID").to_numpy(), expected[name], name)
 
 
+@pytest.mark.parametrize(
+    ("method", "rows_per_task"),
+    [("tiles", None), ("histogram", None), ("histogram", 30)],  # 30: fewer than the instances of the mask
+    ids=["tiles", "histogram", "histogram-split"],
+)
 @pytest.mark.parametrize("lazy", [False, True], ids=["eager", "lazy"])
 @pytest.mark.parametrize(("image_name", "nan_policy"), CASES)
 @pytest.mark.parametrize("ndim", [2, 3], ids=["2d", "3d"])
-def test_distribution_aggregator_matches_scipy(ndim, image_name, nan_policy, lazy):
-    mask, special = _mask(ndim)
+# where a quantile falls on an infinite value, NumPy warns, but Harpy must not; see `_lerp`
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+def test_distribution_aggregator_matches_scipy(ndim, image_name, nan_policy, lazy, method, rows_per_task, monkeypatch):
+    if method == "histogram" and image_name == "float64":
+        pytest.skip("the histograms are for images of 32 bits or less")
+    mask, _ = _mask(ndim)
     image = _image(ndim, image_name)
+    if rows_per_task is not None:  # room for the uint32 counts of this many instances in one channel
+        budget = 3 * rows_per_task * n_bins(image.dtype) * 4
+        monkeypatch.setattr(_histogram_plan, "MAX_TASK_BYTES", budget)
     if ndim == 2:  # a mask of shape (y, x)
         mask_da = da.from_array(mask[0], chunks=CHUNKS)
         image_da = da.from_array(image[:, 0], chunks=(2, *CHUNKS))
     else:  # image chunks other than those of the mask
         mask_da = da.from_array(mask, chunks=MASK_CHUNKS[3])
         image_da = da.from_array(image, chunks=(1, 3, 24, 70))
-    aggregator = DistributionAggregator(mask_dask_array=mask_da, image_dask_array=image_da)
+    aggregator = DistributionAggregator(mask_dask_array=mask_da, image_dask_array=image_da, method=method)
     kwargs = {"stats_funcs": ("median", "quantiles", "iqr", "mad"), "q": tuple(QUANTILES.values())}
     if lazy:
         ids, values, names = aggregator.aggregate_stats_lazy(**kwargs, nan_policy=nan_policy)
@@ -206,8 +249,5 @@ def test_distribution_aggregator_matches_scipy(ndim, image_name, nan_policy, laz
     expected = _expected(ndim, image_name, nan_policy)
     all_ids = np.unique(mask)
     np.testing.assert_array_equal(ids, all_ids[1:])  # no background
-    # Quantiles at or next to an infinite value are NumPy's, which can be NaN where scipy's are infinite;
-    # test_distribution.py compares them with np.quantile.
-    compared = ids != special["inf"] if image.dtype.kind == "f" else np.ones(ids.size, dtype=bool)
     for name in DISTRIBUTION_STATS:
-        _assert_matches(actual[name][compared], expected[name][1:][compared], name)
+        _assert_matches(actual[name], expected[name][1:], name)

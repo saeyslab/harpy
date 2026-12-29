@@ -73,6 +73,12 @@ from harpy.aggregation.distribution._order_statistics import StatSpec, _lerp, de
 _DIGIT_BITS = 16  # bits of the codes read per pass
 _DIGIT_BINS = 1 << _DIGIT_BITS
 
+PIXELS_CHANGED = (
+    "The mask or the image gave other pixels in a later pass than in the first. The histograms read both "
+    "several times, so they must give the same values each time: check that their source does not change, "
+    "or call 'persist()' on both first."
+)
+
 
 def n_bins(dtype: np.dtype) -> int:
     """The number of bins of the first pass: 2 for bool, 256 for 8 bits, and 65,536 for 16 and 32 bits."""
@@ -90,12 +96,15 @@ def encode(values: NDArray) -> NDArray[np.unsignedinteger]:
         int8      -128 -> 0        -1 -> 127       0 -> 128      127 -> 255
         float16   -inf -> 0x03FF   -0.0 -> 0x7FFF  0.0 -> 0x8000  inf -> 0xFC00   NaN -> 0xFFFF
     """
-    if values.dtype.kind in "bu":
-        return values.astype(np.uint8) if values.dtype.kind == "b" else values
+    if values.dtype.kind == "b":
+        return values.astype(np.uint8)
+    # the byte order of the machine, which the view below and numba rely on
+    values = values.astype(values.dtype.newbyteorder("="), copy=False)
+    if values.dtype.kind == "u":
+        return values
     unsigned = np.dtype(f"u{values.dtype.itemsize}")
     sign_bit = unsigned.type(1 << (8 * unsigned.itemsize - 1))
-    # astype gives the byte order of the machine, which the view relies on
-    bits = values.astype(values.dtype.newbyteorder("="), copy=False).view(unsigned)
+    bits = values.view(unsigned)
     if values.dtype.kind == "i":
         return bits ^ sign_bit
     codes = np.where((bits & sign_bit) != 0, ~bits, bits | sign_bit)
@@ -607,11 +616,7 @@ def next_search(search: RankSearch, merged: Histograms) -> RankSearch:
     counts = merged.counts[:, 0]
     n_in_row = _count_values(counts, counts.shape[1])
     if merged.ids.size != row_prefix.size or (n_in_row[row] <= rank).any():
-        raise RuntimeError(
-            "The mask or the image gave other pixels in a later pass than in the first. The histograms read both "
-            "several times, so they must give the same values each time: check that their source does not change, "
-            "or call 'persist()' on both first."
-        )
+        raise RuntimeError(PIXELS_CHANGED)
     bins, within = _bins_at_ranks(counts, row, rank[:, None])
     prefix = (search.prefix[searched] << np.uint64(_DIGIT_BITS)) | bins[:, 0].astype(np.uint64)
     found = np.full(rank.size, search.shift == 0)

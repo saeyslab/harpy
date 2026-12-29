@@ -431,3 +431,25 @@ def test_mask_only():
 
     with pytest.raises(ValueError, match=r"\['mean', 'max'\] in 'stats_funcs' need an image"):
         aggregator.aggregate_stats(("count", "mean", "max"))
+
+
+@pytest.mark.parametrize("engine", ["numba", "numpy"])
+@pytest.mark.parametrize("dtype", [np.uint16, np.int32, np.float16, np.float32, np.float64])
+def test_mask_and_image_in_another_byte_order(dtype, engine):
+    """numba only takes arrays in the byte order of the machine, so the aggregator converts the mask and the image."""
+    mask = _mask()
+    image = np.random.default_rng(4).integers(0, 1000, size=(2, *mask.shape)).astype(dtype)
+    swapped_mask, swapped_image = (array.astype(array.dtype.newbyteorder("S")) for array in (mask, image))
+
+    def frames(mask: np.ndarray, image: np.ndarray | None, stats_funcs: tuple[str, ...]) -> list[pd.DataFrame]:
+        chunks = (1, 40, 50)
+        image = None if image is None else da.from_array(image, chunks=(1, *chunks))
+        return MomentAggregator(da.from_array(mask, chunks=chunks), image, engine=engine).aggregate_stats(stats_funcs)
+
+    for arrays, native, stats_funcs in (
+        ((swapped_mask, image), (mask, image), ALL_STATS),
+        ((mask, swapped_image), (mask, image), ALL_STATS),
+        ((swapped_mask, None), (mask, None), ("count", "center_of_mass")),
+    ):
+        for actual, expected in zip(frames(*arrays, stats_funcs), frames(*native, stats_funcs), strict=True):
+            pd.testing.assert_frame_equal(actual, expected)

@@ -202,7 +202,10 @@ class MomentAggregator:
             raise ValueError(f"Expected a mask of shape ('z', 'y', 'x'), got shape {mask_dask_array.shape}.")
         if image_dask_array is not None:
             _check_image(image_dask_array, mask_dask_array)
-        self._mask = mask_dask_array
+        # numba only takes arrays in the byte order of the machine; those already in it stay the same Dask array
+        self._mask = mask_dask_array.astype(mask_dask_array.dtype.newbyteorder("="))
+        if image_dask_array is not None:
+            image_dask_array = image_dask_array.astype(image_dask_array.dtype.newbyteorder("="))
         self._image = image_dask_array
         self._instance_key = instance_key
         self._split_every = split_every
@@ -420,6 +423,8 @@ def _dtype_extremes(dtype: np.dtype) -> tuple[float | int, float | int]:
     if np.issubdtype(dtype, np.integer):
         info = np.iinfo(dtype)
         return info.min, info.max
+    if dtype == np.bool_:  # -np.inf cast to bool is True, which no maximum can exceed
+        return False, True
     return -np.inf, np.inf
 
 

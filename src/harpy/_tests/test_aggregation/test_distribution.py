@@ -539,7 +539,7 @@ def test_cuts_in_the_graph_of_aggregate_stats_lazy():
     """
     mask = da.from_array(_synthetic_mask(), chunks=(1, 40, 50))
     image = da.from_array(_image(mask.shape, n_channels=2, dtype=np.uint16), chunks=(1, 1, 32, 64))
-    _, stats, _ = DistributionAggregator(mask, image).aggregate_stats_lazy(stats_funcs=("median",))
+    _, stats, _ = DistributionAggregator(mask, image, method="tiles").aggregate_stats_lazy(stats_funcs=("median",))
     graph = dict(stats.__dask_graph__())
     dependents = defaultdict(set)
     for key in graph:
@@ -578,7 +578,7 @@ def test_aggregate_stats_lazy_adds_one_graph_layer():
     """The graph of `aggregate_stats_lazy` has one layer besides those of the mask and the image, not one per tile."""
     mask = da.from_array(_synthetic_mask(), chunks=(1, 48, 48))
     image = da.from_array(_image(mask.shape, n_channels=2, dtype=np.uint16), chunks=(1, 1, 48, 48))
-    _, stats, _ = DistributionAggregator(mask, image).aggregate_stats_lazy(stats_funcs=("median",))
+    _, stats, _ = DistributionAggregator(mask, image, method="tiles").aggregate_stats_lazy(stats_funcs=("median",))
     assert stats.numblocks[0] > 1  # several tiles
     new_layers = stats.dask.layers.keys() - mask.dask.layers.keys() - image.dask.layers.keys()
     assert new_layers == {stats.name}
@@ -640,7 +640,7 @@ def test_aggregate_stats_without_final_task():
         return dask.get(dsk, keys, **kwargs)
 
     with dask.config.set(scheduler=recording_get):
-        DistributionAggregator(mask, image).aggregate_stats(stats_funcs=("median",))
+        DistributionAggregator(mask, image, method="tiles").aggregate_stats(stats_funcs=("median",))
 
     def statistics_tasks(graph):
         return {key for key in graph if key_split(key) == "stats" and get_dependencies(graph, key)}
@@ -685,7 +685,7 @@ def test_quantiles_of_infinite_values_follow_numpy():
 
     NumPy's interpolation gives NaN there, where the quantile is infinite: ``q0`` and ``q0.1`` of the
     first instance, ``q0.9`` and ``q1`` of the last. scipy gives the infinite values, except for ``q1``,
-    so `test_reference.py` leaves out the instance with an infinite value.
+    so `test_reference.py` compares the instance with infinite values with NumPy too.
     """
     instances = ([-np.inf, 1.0, 8.0, 9.0], [0.0, 1.0, 8.0, 9.0], [0.0, 1.0, 8.0, np.inf])
     q = (0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0)
@@ -707,8 +707,7 @@ def test_mad_of_infinite_values_follows_numpy():
     `instance_mad` walks the deviations from the median without sorting them; the infinite ones are
     at the ends of the walk. The MAD is finite while the middle rank stays clear of them (instances 1
     to 3, the third with a NaN pixel left out), NaN when it reaches one (instances 4 and 5), and NaN
-    when the median itself is NaN (instance 6). `test_reference.py` leaves out the instance with an
-    infinite value.
+    when the median itself is NaN (instance 6).
     """
     inf, nan = np.inf, np.nan
     instances = (

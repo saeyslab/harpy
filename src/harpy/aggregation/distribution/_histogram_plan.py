@@ -11,9 +11,11 @@ one chunk of channels, so that a task receives one chunk of the image::
     later passes     one row per instance, channel and prefix that is still searched. A batch takes as
                      many rows as fit.
 
-Per batch, one task per spatial chunk counts (`count`), a tree of tasks merges the counts of two tasks at
-a time, and one task reads the merged counts (`read`). `DistributionAggregator` writes these tasks; this
-module holds what they compute and what they need, without Dask.
+Batches that fit together in a task form a bundle (`bundle_batches`), so that an image with a chunk per
+channel does not need a task per channel. Per bundle, one task per spatial chunk counts its batches
+(`count`), a tree of tasks merges the counts of two tasks at a time, and one task per batch reads its
+merged counts (`read`). `DistributionAggregator` writes these tasks; this module holds what they compute
+and what they need, not the Dask graph.
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ from dataclasses import dataclass, replace
 from typing import Literal
 
 import numpy as np
+from dask.utils import format_bytes
 from numpy.typing import NDArray
 
 from harpy.aggregation.distribution._histogram import (
@@ -46,7 +49,7 @@ METHODS = ("auto", "tiles", "histogram")
 
 MAX_TASK_BYTES = 256 << 20  # 256 MiB of counts per task, or of a tile before the histograms replace it
 _COPIES_PER_MERGE = 3  # a merge task holds two partial results and their sum
-_TILE_BYTES_PER_PIXEL = 25  # 21 of the task that groups the mask, 4 of the stitched image
+_GROUP_BYTES_PER_PIXEL = 21  # of the task that groups the mask of a tile; the stitched image adds its own
 _TILE_BYTES_PER_OWNED_PIXEL = 30  # the most the statistics task needs
 
 Group = tuple[NDArray, NDArray[np.intp], NDArray[np.intp]]  # what `_group_labels` returns
@@ -67,37 +70,108 @@ def rows_that_fit(bins: int, dtype: np.dtype) -> int:
     return max(1, MAX_TASK_BYTES // (_COPIES_PER_MERGE * bins * dtype.itemsize))
 
 
-def tile_task_bytes(tile_pixels: int, owned_pixels: int) -> int:
+def tile_task_bytes(tile_pixels: NDArray[np.int64], owned_pixels: NDArray[np.int64], dtype: np.dtype) -> NDArray:
     """
-    An estimate of what the tasks of a tile need for one channel, of an image of 32 bits.
+    An estimate, per tile, of what its tasks need for one channel of an image of `dtype`.
 
     It leaves out the chunks a task receives. The histograms receive the chunks as well, so counting them
     would choose by the size of the chunks, not of the tile.
     """
-    return _TILE_BYTES_PER_PIXEL * tile_pixels + _TILE_BYTES_PER_OWNED_PIXEL * owned_pixels
+    return (_GROUP_BYTES_PER_PIXEL + dtype.itemsize) * tile_pixels + _TILE_BYTES_PER_OWNED_PIXEL * owned_pixels
 
 
-def use_histograms(
+@dataclass(frozen=True)
+class PathChoice:
+    """Whether the statistics come from histograms or from tiles, and what to log about it."""
+
+    histograms: bool
+    info: str
+    warning: str | None = None
+
+
+def choose_path(
     method: Method,
     dtype: np.dtype,
     depth: tuple[int, ...] | None,
     n_instances: int,
     counts: np.dtype,
     largest_tile_bytes: int,
-) -> bool:
+    largest_instance_bytes: int,
+) -> PathChoice:
     """
-    Whether to compute the statistics from histograms rather than from tiles.
+    Choose between the histograms and the tiles, and say why.
 
     Under ``"auto"``, the histograms need an image they support, no `depth`, and a first pass whose
-    instances fit in one batch per channel. Then images of 16 bits or less use them, as they read the image
-    once, like the tiles; 32-bit images, which they read two to six times, only when `largest_tile_bytes`,
-    the largest `tile_task_bytes`, is more than a task may hold.
+    instances fit in one batch per channel. Then images of 8 bits or less use them, as they were faster than
+    the tiles in our measurements. Images of 16 and 32 bits, whose 65,536 bins per instance and pass made
+    them slower for most masks, use them only when `largest_tile_bytes`, the largest `tile_task_bytes`, is
+    more than a task may hold.
+
+    When ``"auto"`` takes the tiles although the largest is over that budget, the choice has a warning, with
+    what to do about it. `largest_instance_bytes` is the `tile_task_bytes` of the largest instance if it had
+    a tile of its own: within the budget, smaller chunks of the mask give tiles within it. The warning names
+    that first, as the tiles stay the faster of the two.
     """
+    fits = rows_that_fit(n_bins(dtype), counts)
+    over_budget = largest_tile_bytes > MAX_TASK_BYTES
+    budget = format_bytes(MAX_TASK_BYTES)
+    histograms = False
     if method != "auto":
-        return method == "histogram"
-    if depth is not None or not has_histograms(dtype) or n_instances > rows_that_fit(n_bins(dtype), counts):
-        return False
-    return dtype.itemsize <= 2 or largest_tile_bytes > MAX_TASK_BYTES
+        histograms = method == "histogram"
+        reason = f"method='{method}' asks for them"
+    elif depth is not None:
+        reason = "'depth' is set, which bounds the tiles, and the histograms have none"
+    elif not has_histograms(dtype):
+        reason = f"the histograms do not support {dtype}, only images of 32 bits or less"
+    elif dtype.itemsize >= 2 and not over_budget:
+        reason = (
+            f"the largest tile is within the budget of {budget}, and the tiles are usually faster for images of 16 "
+            "and 32 bits"
+        )
+    elif n_instances > fits:
+        reason = f"the histograms of one channel fit in a task for {fits:,} instances at most"
+    else:
+        histograms = True
+        if dtype.itemsize >= 2:
+            reason = f"the largest tile is over the budget of {budget}, and the histograms need no tiles"
+        else:
+            reason = "they are usually faster for images of 8 bits or less, and need no tiles"
+    info = (
+        f"Statistics from {'histograms' if histograms else 'tiles'}: {reason}. Image {dtype}, "
+        f"{n_instances:,} instance{'' if n_instances == 1 else 's'}, largest tile about "
+        f"{format_bytes(largest_tile_bytes)} per channel, depth={depth}, method='{method}'."
+    )
+    if method != "auto" or histograms or not over_budget:
+        return PathChoice(histograms, info)
+
+    advice = _how_to_use_histograms(dtype, depth, n_instances > fits)
+    if largest_instance_bytes <= MAX_TASK_BYTES:
+        advice = (
+            "rechunk the mask to smaller chunks, which gives smaller tiles, as no instance is too large for the "
+            f"budget by itself; or {advice}"
+        )
+    warning = (
+        f"The largest tile needs about {format_bytes(largest_tile_bytes)} per channel, more than the budget of "
+        f"{budget} per task, so the computation may run out of memory. The histograms, which need no tiles, are not "
+        f"used because {reason}. To need less memory, {advice}."
+    )
+    return PathChoice(histograms, info, warning)
+
+
+def _how_to_use_histograms(dtype: np.dtype, depth: tuple[int, ...] | None, too_many_instances: bool) -> str:
+    """What to change so that the histograms can be used: each thing that keeps ``"auto"`` from them."""
+    steps = []
+    if not has_histograms(dtype):
+        if dtype.kind in "iu":
+            target = "int32" if dtype.kind == "i" else "uint32"
+            steps.append(f"cast the image to {target} with 'image.astype(np.{target})', if its values fit")
+        else:
+            steps.append("cast the image to float32 with 'image.astype(np.float32)', which rounds its values")
+    if depth is not None:
+        steps.append("pass depth=None")
+    if too_many_instances:
+        steps.append("pass method='histogram', which counts the instances in batches and takes longer")
+    return ", and ".join(steps)
 
 
 def chunks_of_boxes(
@@ -133,6 +207,12 @@ class FirstPassBatch:
     count_dtype: np.dtype
     spec: StatSpec
 
+    @property
+    def n_bytes(self) -> int:
+        """The size of the counts of every instance of the batch."""
+        n_channels = self.channels.stop - self.channels.start
+        return self.ids.size * n_channels * n_bins(self.dtype) * self.count_dtype.itemsize
+
     def count(self, group: Group, image_chunk: NDArray) -> Histograms:
         """The counts of the batch in one spatial chunk, of which `image_chunk` holds one chunk of channels."""
         return count_chunk(group, image_chunk[self.channels], self.ids, self.count_dtype)
@@ -159,7 +239,12 @@ def first_pass_batches(
     n_batch_channels = max(1, n_rows // ids.size)
     return [
         FirstPassBatch(
-            ids[i : i + n_instances], slice(i, i + n_instances), slice(c, c + n_batch_channels), dtype, counts, spec
+            ids[i : i + n_instances],
+            slice(i, i + n_instances),
+            slice(c, min(c + n_batch_channels, n_channels)),
+            dtype,
+            counts,
+            spec,
         )
         for c in range(0, n_channels, n_batch_channels)
         for i in range(0, ids.size, n_instances)
@@ -179,6 +264,12 @@ class SearchBatch:
     def instances(self) -> NDArray[np.intp]:
         """The positions among the requested instances of those the batch searches."""
         return np.unique(self.search.group % self.search.n_instances)
+
+    @property
+    def n_bytes(self) -> int:
+        """The size of the counts of every row of the batch."""
+        _, prefix, _ = self.search.rows()
+        return prefix.size * _DIGIT_BINS * self.count_dtype.itemsize
 
     def count(self, group: Group, image_chunk: NDArray) -> Histograms:
         """The counts of the batch in one spatial chunk, of which `image_chunk` holds one chunk of channels."""
@@ -206,6 +297,35 @@ def search_batches(ids: NDArray, search: RankSearch, counts: np.dtype) -> list[S
         )
         batches.append(SearchBatch(ids, ranks, part, counts))
     return batches
+
+
+def bundle_batches(
+    batches: Sequence[Sequence[FirstPassBatch | SearchBatch]], image_chunk_bytes: Sequence[int]
+) -> list[list[tuple[int, int]]]:
+    """
+    Group the batches of a pass into bundles, each counted by one task per spatial chunk.
+
+    `batches` holds the batches per chunk of channels, and a bundle the positions ``(j, b)`` of its own. They
+    are taken in order, as many as fit in a merge task. A counting task receives the image chunk of every
+    chunk of channels in its bundle, of ``image_chunk_bytes[j]`` at most, and those stay within
+    `MAX_TASK_BYTES` too, unless one alone is larger.
+    """
+    bundles: list[list[tuple[int, int]]] = []
+    count_bytes = image_bytes = 0
+    for j, chunk_batches in enumerate(batches):
+        for b, batch in enumerate(chunk_batches):
+            new_image_bytes = 0 if bundles and bundles[-1][-1][0] == j else image_chunk_bytes[j]
+            if (
+                not bundles
+                or _COPIES_PER_MERGE * (count_bytes + batch.n_bytes) > MAX_TASK_BYTES
+                or image_bytes + new_image_bytes > MAX_TASK_BYTES
+            ):
+                bundles.append([])
+                count_bytes, image_bytes, new_image_bytes = 0, 0, image_chunk_bytes[j]
+            bundles[-1].append((j, b))
+            count_bytes += batch.n_bytes
+            image_bytes += new_image_bytes
+    return bundles
 
 
 def join_stats(
