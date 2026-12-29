@@ -231,11 +231,13 @@ def _mean_intensity_model(batch: np.ndarray, embedding_dimension: int = 1) -> np
         ([("lbl0", 1), ("lbl1", 1)], ["lbl1", "lbl0"], ["img1", "img0"]),
         # regions interleaved in adata.obs
         ([("lbl0", 1), ("lbl1", 1), ("lbl0", 2)], ["lbl0", "lbl1"], ["img0", "img1"]),
+        # regions interleaved, and instances within each region not in ascending order
+        ([("lbl1", 2), ("lbl0", 2), ("lbl1", 1), ("lbl0", 1)], ["lbl0", "lbl1"], ["img0", "img1"]),
     ],
 )
 def test_featurize_multi_region_aligns_embeddings_by_region_and_instance(obs_rows, labels_order, image_order):
-    img0 = np.full((1, 16, 16), 10.0, dtype=np.float32)
-    img1 = np.full((1, 16, 16), 99.0, dtype=np.float32)
+    # Every instance has its own intensity, so that a swap within a region is detected as well.
+    intensities = {("lbl0", 1): 10.0, ("lbl0", 2): 20.0, ("lbl1", 1): 99.0, ("lbl1", 2): 50.0}
 
     lbl0 = np.zeros((16, 16), dtype=np.uint16)
     lbl0[2:5, 2:5] = 1
@@ -243,6 +245,13 @@ def test_featurize_multi_region_aligns_embeddings_by_region_and_instance(obs_row
 
     lbl1 = np.zeros((16, 16), dtype=np.uint16)
     lbl1[4:7, 4:7] = 1
+    lbl1[10:13, 4:7] = 2
+
+    img0 = np.zeros((1, 16, 16), dtype=np.float32)
+    img1 = np.zeros((1, 16, 16), dtype=np.float32)
+    for (region, instance), intensity in intensities.items():
+        img, lbl = (img0, lbl0) if region == "lbl0" else (img1, lbl1)
+        img[0, lbl == instance] = intensity
 
     obs = pd.DataFrame(
         {
@@ -283,5 +292,28 @@ def test_featurize_multi_region_aligns_embeddings_by_region_and_instance(obs_row
 
     out_table = sdata.tables["tbl_out"]
     emb = out_table.obsm["emb"][:, 0]
-    expected = np.array([10.0 * (9 / 25) if r == "lbl0" else 99.0 * (9 / 25) for r in out_table.obs[_REGION_KEY]])
+    # Each instance covers 9 of the 25 pixels of its window; the other pixels are 0.
+    expected = np.array(
+        [
+            intensities[region, instance] * (9 / 25)
+            for region, instance in zip(out_table.obs[_REGION_KEY], out_table.obs[_INSTANCE_KEY], strict=True)
+        ]
+    )
     np.testing.assert_allclose(emb, expected, rtol=1e-5)
+
+
+@pytest.mark.parametrize("table_name", [None, "tbl"])
+def test_featurize_duplicate_labels_name_raises(table_name):
+    # The names are checked before any element is read, so an empty SpatialData object suffices.
+    with pytest.raises(ValueError, match=r"duplicate labels elements: \['lbl0'\]"):
+        featurize(
+            SpatialData(),
+            image_name=["img0", "img1", "img2"],
+            labels_name=["lbl0", "lbl1", "lbl0"],
+            table_name=table_name,
+            output_table_name="tbl_out",
+            diameter=5,
+            embedding_dimension=1,
+            model=_mean_intensity_model,
+            to_coordinate_system=["global", "global", "global"],
+        )

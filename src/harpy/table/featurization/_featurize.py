@@ -422,6 +422,15 @@ def featurize(
     labels_name = _make_list(labels_name)
     to_coordinate_system = _make_list(to_coordinate_system)
 
+    # Each row of the table holds one embedding, so a labels element can only be featurized once per call.
+    duplicates = sorted({name for name in labels_name if labels_name.count(name) > 1})
+    if duplicates:
+        raise ValueError(
+            f"'labels_name' contains duplicate labels elements: {duplicates}. Pass each labels element once. To "
+            "featurize the same labels element on several images, call 'featurize' once per image, each time with a "
+            "different 'embedding_obsm_key'."
+        )
+
     instances_ids_list = []
     features_list = []
 
