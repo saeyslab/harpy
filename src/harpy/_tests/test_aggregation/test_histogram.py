@@ -26,7 +26,6 @@ from harpy.aggregation.distribution._histogram import (
     _decode,
     count_chunk,
     count_search,
-    encode,
     finish_mad,
     finish_quantiles,
     histogram_stats,
@@ -53,6 +52,7 @@ from harpy.aggregation.distribution._order_statistics import (
     derive_stats,
     sort_by_instance,
 )
+from harpy.utils._encode import encode
 
 pytestmark = pytest.mark.filterwarnings("error::RuntimeWarning")
 
@@ -674,14 +674,21 @@ def test_choice_forced_by_method(method):
         ),
         (np.int64, 20, None, "cast the image to int32 with 'image.astype(np.int32)', if its values fit"),
         (np.uint64, 20, None, "cast the image to uint32 with 'image.astype(np.uint32)', if its values fit"),
-        (np.float32, 400, None, "pass method='histogram', which counts the instances in batches and takes longer"),
+        (
+            np.float32,
+            400,
+            None,
+            "pass method='histogram' to harpy.aggregation.DistributionAggregator, which counts the instances in "
+            "batches and takes longer",
+        ),
         (np.uint16, 20, (10, 10), "pass depth=None"),
         (
             np.float64,
             400,
             (10, 10),
             "cast the image to float32 with 'image.astype(np.float32)', which rounds its values, and pass depth=None, "
-            "and pass method='histogram', which counts the instances in batches and takes longer",
+            "and pass method='histogram' to harpy.aggregation.DistributionAggregator, which counts the instances in "
+            "batches and takes longer",
         ),
     ],
 )
@@ -696,7 +703,8 @@ def test_warning_of_auto_for_tiles_over_the_budget(dtype, n_instances, depth, ad
         if largest_instance_mib == 1:  # it is the chunks of the mask that make the tile large, not an instance
             smaller_chunks = (
                 "rechunk the mask to smaller chunks, which gives smaller tiles, as no instance is too large for the "
-                "budget by itself; or "
+                "budget by itself (with a harpy.tb function, pass smaller 'chunks' to it, as it rechunks the labels "
+                "to the chunks of the image); or "
             )
         assert choice.warning == (
             "The largest tile needs about 1.00 GiB per channel, more than the budget of 256.00 MiB per task, so the "

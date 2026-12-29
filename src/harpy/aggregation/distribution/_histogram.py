@@ -69,6 +69,7 @@ from numpy.typing import NDArray
 
 from harpy.aggregation._index import find_ids
 from harpy.aggregation.distribution._order_statistics import StatSpec, _lerp, derive_stats, ranks_around
+from harpy.utils._encode import encode
 
 _DIGIT_BITS = 16  # bits of the codes read per pass
 _DIGIT_BINS = 1 << _DIGIT_BITS
@@ -83,33 +84,6 @@ PIXELS_CHANGED = (
 def n_bins(dtype: np.dtype) -> int:
     """The number of bins of the first pass: 2 for bool, 256 for 8 bits, and 65,536 for 16 and 32 bits."""
     return 2 if dtype.kind == "b" else 1 << min(8 * dtype.itemsize, _DIGIT_BITS)
-
-
-def encode(values: NDArray) -> NDArray[np.unsignedinteger]:
-    """
-    Encode `values` as unsigned integers of the same width, in the order of the values; NaN gets the largest.
-
-    A signed integer gets its sign bit flipped. A float has its sign bit set when it is positive, and
-    all its bits flipped when it is negative, whose bits alone ascend away from 0. The same encoding as
-    `_to_sortable_uint32`, which the sort uses, at the width of the dtype instead of at 32 bits::
-
-        int8      -128 -> 0        -1 -> 127       0 -> 128      127 -> 255
-        float16   -inf -> 0x03FF   -0.0 -> 0x7FFF  0.0 -> 0x8000  inf -> 0xFC00   NaN -> 0xFFFF
-    """
-    if values.dtype.kind == "b":
-        return values.astype(np.uint8)
-    # the byte order of the machine, which the view below and numba rely on
-    values = values.astype(values.dtype.newbyteorder("="), copy=False)
-    if values.dtype.kind == "u":
-        return values
-    unsigned = np.dtype(f"u{values.dtype.itemsize}")
-    sign_bit = unsigned.type(1 << (8 * unsigned.itemsize - 1))
-    bits = values.view(unsigned)
-    if values.dtype.kind == "i":
-        return bits ^ sign_bit
-    codes = np.where((bits & sign_bit) != 0, ~bits, bits | sign_bit)
-    codes[np.isnan(values)] = np.iinfo(unsigned).max
-    return codes
 
 
 def _decode(codes: NDArray[np.unsignedinteger], dtype: np.dtype) -> NDArray[np.float64]:

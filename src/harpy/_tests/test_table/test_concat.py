@@ -367,9 +367,30 @@ def _feature_metadata_of_version_1(table_a, table_b):
     return [table_a, table_b], {}
 
 
+def _feature_matrices_of_different_nan_policy(table_a, table_b):
+    for table, nan_policy in ((table_a, "propagate"), (table_b, "omit")):
+        table.uns["feature_matrices"]["morphology"]["nan_policy"] = nan_policy
+    return [table_a, table_b], {}
+
+
+def _feature_metadata_without_nan_policy(table_a, table_b):
+    # As an earlier Harpy wrote it. The other table records None, for morphology features: that differs too.
+    assert table_a.uns["feature_matrices"]["morphology"]["nan_policy"] is None
+    del table_b.uns["feature_matrices"]["morphology"]["nan_policy"]
+    return [table_a, table_b], {}
+
+
 @pytest.mark.parametrize(
     ("change", "match"),
     [
+        (
+            _feature_matrices_of_different_nan_policy,
+            r"'morphology' has metadata that differs in \['nan_policy'\] between tables\[0\] and tables\[1\]",
+        ),
+        (
+            _feature_metadata_without_nan_policy,
+            r"'morphology' has metadata that differs in \['nan_policy'\] between tables\[0\] and tables\[1\]",
+        ),
         (_zarr_array_without_encoding, r"obsm\['plain'\] of tables\[0\] is a Zarr array without AnnData encoding"),
         (_shared_region, r"Each region must be in one table only.*'labels_a' in tables\[0\], tables\[1\]"),
         (_other_var_names, r"var_names differ: tables\[0\] has \['GeneZero'\] that tables\[1\] lacks"),

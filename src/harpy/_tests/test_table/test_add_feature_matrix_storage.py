@@ -10,7 +10,7 @@ from anndata.io import write_elem
 from dask.callbacks import Callback
 from scipy import sparse
 from spatialdata import SpatialData
-from spatialdata.models import Labels2DModel, TableModel
+from spatialdata.models import Image2DModel, Labels2DModel, TableModel
 from zarr.storage import LocalStore
 
 import harpy.table._add_feature_matrix as feature_writer
@@ -60,6 +60,7 @@ def feature_sdata(tmp_path):
                     "source_kind": "harpy_add_feature_matrix",
                     "source_channels": None,
                     "features": ["area"],
+                    "nan_policy": None,
                     "regions": {
                         "A": {"image_element": None, "coordinate_system": "old_A"},
                         "B": {"image_element": None, "coordinate_system": "old_B"},
@@ -337,6 +338,96 @@ def test_rejected_feature_updates_leave_matrix_and_metadata_unchanged(feature_sd
         )
     assert table.obsm["features"] is previous_matrix
     assert table.uns["feature_matrices"] is previous_metadata
+    if backed:
+        assert _store_bytes(sdata.path) == before
+
+
+def _with_images(sdata):
+    """Add a float32 image of two channels per region, with a NaN pixel in instance 1 of A in channel ``c1``."""
+    for region in ("A", "B"):
+        values = np.arange(12, dtype=np.float32).reshape(2, 2, 3)
+        if region == "A":
+            values[1, 0, 0] = np.nan
+        sdata.images[f"image_{region}"] = Image2DModel.parse(values, dims=("c", "y", "x"), c_coords=["c0", "c1"])
+    return sdata
+
+
+def _update_intensity_features(sdata, region, *, features=("median", "q0.9"), **kwargs):
+    image_name = None if features == ("area",) else f"image_{region}"
+    options = {"table_name": "counts", "feature_key": "features", "overwrite_feature_key": True}
+    return add_feature_matrix(sdata, region, image_name, features=features, **options, **kwargs)
+
+
+@pytest.mark.parametrize("backed", [False, True])
+def test_update_of_distribution_features(feature_sdata, backed):
+    """Regions computed one after the other, with the same quantiles and nan_policy, in one matrix."""
+    sdata = _with_images(feature_sdata(backed=backed, existing=False))
+    for region in ("A", "B"):
+        _update_intensity_features(sdata, region, nan_policy="omit")
+
+    # Rows B1, A2, B2, A1, B3, A3; columns median c0, c1 and q0.9 c0, c1. Values of c0 in A: 0, 1, 2 for
+    # instance 1, 3, 4 for 2, and 5 for 3; in B: 0 for 1, 1 to 3 for 2, and 4, 5 for 3. c1 adds 6, and in A
+    # the first pixel of instance 1 is NaN there, so its values are 7 and 8.
+    expected = [
+        [0, 6, 0, 6],
+        [3.5, 9.5, 3.9, 9.9],
+        [2, 8, 2.8, 8.8],
+        [1, 7.5, 1.8, 7.9],
+        [4.5, 10.5, 4.9, 10.9],
+        [5, 11, 5, 11],
+    ]
+    table = read_table(sdata.path, table_name="counts", mode="eager") if backed else sdata.tables["counts"]
+    np.testing.assert_allclose(np.asarray(table.obsm["features"]), expected, rtol=1e-6)
+    metadata = table.uns["feature_matrices"]["features"]
+    assert list(metadata["feature_columns"]) == ["median__c0", "median__c1", "q0.9__c0", "q0.9__c1"]
+    assert list(metadata["features"]) == ["median", "q0.9"]
+    assert metadata["nan_policy"] == "omit"
+    assert set(metadata["regions"]) == {"A", "B"}
+
+
+@pytest.mark.parametrize("backed", [False, True])
+@pytest.mark.parametrize(
+    ("reason", "message"),
+    [
+        ("other_policy", r"compatible schema.*'nan_policy' is 'omit' and 'propagate' is requested.*nan_policy='omit'"),
+        ("missing_policy", r"compatible schema.*no field 'nan_policy'.*earlier version.*remove_table_components"),
+        ("missing_policy_of_morphology", r"compatible schema.*no field 'nan_policy'.*earlier version"),
+        ("no_intensity_features", r"compatible schema.*identical feature columns"),
+        ("other_quantiles", r"compatible schema.*identical feature columns"),
+    ],
+)
+def test_updates_with_another_nan_policy_or_quantiles_are_rejected(feature_sdata, monkeypatch, backed, reason, message):
+    """The matrix and its metadata stay as they were; the policy is compared before any calculation."""
+    morphology = reason == "missing_policy_of_morphology"
+    sdata = _with_images(feature_sdata(backed=backed, existing=morphology))
+    features = ("area",) if morphology else ("median", "q0.9")
+    if not morphology:
+        _update_intensity_features(sdata, "A", features=features, nan_policy="omit")
+    table = sdata.tables["counts"]
+    if reason.startswith("missing_policy"):
+        del table.uns["feature_matrices"]["features"]["nan_policy"]
+        if backed:
+            root = zarr.open_group(str(sdata.path), mode="r+", use_consolidated=False)
+            write_elem(root["tables/counts/uns"], "feature_matrices", table.uns["feature_matrices"])
+    if reason == "other_quantiles":
+        features = ("median", "q0.95")
+    elif reason == "no_intensity_features":
+        features = ("area",)
+    if reason != "other_quantiles":  # the columns are compared after the calculation, as they need the channels
+
+        def unexpected_calculation(*args, **kwargs):
+            pytest.fail("The policy must be compared before the calculation.")
+
+        monkeypatch.setattr(feature_writer, "_compute_pair_feature_frame", unexpected_calculation)
+
+    previous_matrix, previous_metadata = table.obsm["features"], deepcopy(table.uns["feature_matrices"])
+    before = _store_bytes(sdata.path) if backed else None
+    with pytest.raises(ValueError, match=message):
+        _update_intensity_features(
+            sdata, "B", features=features, nan_policy="omit" if reason == "other_quantiles" else "propagate"
+        )
+    assert table.obsm["features"] is previous_matrix
+    _assert_value(table.uns["feature_matrices"], previous_metadata)
     if backed:
         assert _store_bytes(sdata.path) == before
 

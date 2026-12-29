@@ -110,7 +110,8 @@ def choose_path(
     When ``"auto"`` takes the tiles although the largest is over that budget, the choice has a warning, with
     what to do about it. `largest_instance_bytes` is the `tile_task_bytes` of the largest instance if it had
     a tile of its own: within the budget, smaller chunks of the mask give tiles within it. The warning names
-    that first, as the tiles stay the faster of the two.
+    that first, as the tiles stay the faster of the two. Its advice also serves callers of the `hp.tb`
+    functions, which have a parameter `chunks`, but neither `method` nor `depth`.
     """
     fits = rows_that_fit(n_bins(dtype), counts)
     over_budget = largest_tile_bytes > MAX_TASK_BYTES
@@ -148,7 +149,8 @@ def choose_path(
     if largest_instance_bytes <= MAX_TASK_BYTES:
         advice = (
             "rechunk the mask to smaller chunks, which gives smaller tiles, as no instance is too large for the "
-            f"budget by itself; or {advice}"
+            "budget by itself (with a harpy.tb function, pass smaller 'chunks' to it, as it rechunks the labels to "
+            f"the chunks of the image); or {advice}"
         )
     warning = (
         f"The largest tile needs about {format_bytes(largest_tile_bytes)} per channel, more than the budget of "
@@ -170,7 +172,10 @@ def _how_to_use_histograms(dtype: np.dtype, depth: tuple[int, ...] | None, too_m
     if depth is not None:
         steps.append("pass depth=None")
     if too_many_instances:
-        steps.append("pass method='histogram', which counts the instances in batches and takes longer")
+        steps.append(
+            "pass method='histogram' to harpy.aggregation.DistributionAggregator, which counts the instances in "
+            "batches and takes longer"
+        )
     return ", and ".join(steps)
 
 
