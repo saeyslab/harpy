@@ -232,8 +232,8 @@ def aggregate_image(
     See Also
     --------
     harpy.tb.add_feature_matrix : per-instance intensity and morphology features in `.obsm`.
-    harpy.aggregation.MomentAggregator, harpy.aggregation.DistributionAggregator : the per-instance
-        statistics used here, from Dask arrays.
+    harpy.aggregation.MomentAggregator : sum, mean, variance and other moments per instance, from Dask arrays.
+    harpy.aggregation.DistributionAggregator : median, quantiles, IQR and MAD per instance, from Dask arrays.
     """
     if mode not in _MODES:
         raise ValueError(f"'mode' is {mode!r}; choose from {list(_MODES)}.")
