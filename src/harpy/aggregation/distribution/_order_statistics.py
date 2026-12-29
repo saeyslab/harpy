@@ -47,7 +47,7 @@ bits do not fit in the key and are sorted with :func:`numpy.lexsort`.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import numba
@@ -209,6 +209,21 @@ def sort_by_instance(instance_index: NDArray[np.integer], values: NDArray) -> ND
     return values[np.lexsort((values, instance_index))]
 
 
+def ranks_around(
+    n_valid: NDArray[np.integer], q: float | NDArray[np.float64]
+) -> tuple[NDArray[np.intp], NDArray[np.intp], NDArray[np.float64]]:
+    """
+    The ranks a quantile is read at: `below`, `above`, and the weight of `above` in `_lerp`.
+
+    The quantile `q` of ``n_valid > 0`` values lies at position ``(n_valid - 1) * q`` of the sorted
+    values, between the ranks `below` and `above`. `n_valid` and `q` broadcast. Shared by the sort and
+    by the histograms of `_histogram.py`, so that both read the same ranks.
+    """
+    position = (n_valid - 1) * q
+    below = np.floor(position).astype(np.intp)
+    return below, np.minimum(below + 1, n_valid - 1), position - below
+
+
 def _lerp(a: NDArray, b: NDArray, t: NDArray) -> NDArray:
     # The formula of NumPy's quantile interpolation, so that the results equal np.quantile(method="linear"),
     # also next to an infinite value, where `inf - inf` or `inf * 0` makes the quantile NaN, as the class
@@ -250,14 +265,11 @@ def instance_quantiles(
     has_values = n_valid > 0
     if not has_values.any():
         return out
-    n = n_valid[has_values][:, None]
-    position = (n - 1) * q[None, :]
-    below = np.floor(position).astype(np.intp)
-    above = np.minimum(below + 1, n - 1)
+    below, above, weight = ranks_around(n_valid[has_values][:, None], q[None, :])
     base = offsets[has_values][:, None]
     a = sorted_values[base + below].astype(np.float64)
     b = sorted_values[base + above].astype(np.float64)
-    out[has_values] = _lerp(a, b, position - below)
+    out[has_values] = _lerp(a, b, weight)
     return out
 
 
@@ -342,13 +354,11 @@ def instance_mad(
     if not has_values.any():
         return out
     n = n_valid[has_values]
-    position = (n - 1) * 0.5
-    below = np.floor(position).astype(np.intp)
-    above = np.minimum(below + 1, n - 1)
+    below, above, weight = ranks_around(n, 0.5)
     # numba has no float16; float32 holds every float16 value exactly
     values = sorted_values.astype(np.float32) if sorted_values.dtype == np.float16 else sorted_values
     a, b = _middle_deviations(values, offsets[has_values], n, median[has_values], below, above)
-    out[has_values] = _lerp(a, b, position - below)
+    out[has_values] = _lerp(a, b, weight)
     return out
 
 
@@ -423,6 +433,26 @@ def build_stat_spec(stats_funcs: str | Sequence[str], q: float | Sequence[float]
     return StatSpec(names=tuple(names), quantiles=tuple(quantiles), sources=tuple(sources))
 
 
+def derive_stats(
+    spec: StatSpec, table: NDArray[np.float64], mad: Callable[[NDArray[np.float64]], NDArray[np.float64]]
+) -> NDArray[np.float64]:
+    """
+    The statistics of `spec` from `table`, the quantiles ``spec.quantiles`` of every instance.
+
+    `mad` gives the MAD of every instance from its median, and is called only when `spec` asks for it.
+    Shared by the sort and by the histograms of `_histogram.py`. Returns shape ``(K, len(spec.names))``.
+    """
+    out = np.empty((table.shape[0], len(spec.names)), dtype=np.float64)
+    for j, (kind, idx) in enumerate(spec.sources):
+        if kind == "quantile":
+            out[:, j] = table[:, idx[0]]
+        elif kind == "iqr":
+            out[:, j] = table[:, idx[1]] - table[:, idx[0]]
+        elif kind == "mad":
+            out[:, j] = mad(table[:, idx[0]])
+    return out
+
+
 def compute_instance_stats(
     sorted_values: NDArray,
     offsets: NDArray[np.intp],
@@ -434,16 +464,9 @@ def compute_instance_stats(
     Evaluate `spec` on every instance in `sorted_values`: step 3 of the module docstring.
 
     The function the statistics task calls after :func:`sort_by_instance`. It reads every quantile
-    of `spec` in one call to :func:`instance_quantiles`, takes the IQR as the difference of two of
-    them, and computes the MAD with :func:`instance_mad`. Returns shape ``(K, len(spec.names))``.
+    of `spec` in one call to :func:`instance_quantiles`; :func:`derive_stats` takes the IQR as the
+    difference of two of them, and the MAD from :func:`instance_mad`. Returns shape
+    ``(K, len(spec.names))``.
     """
     table = instance_quantiles(sorted_values, offsets, n_valid, spec.quantiles)
-    out = np.empty((counts.size, len(spec.names)), dtype=np.float64)
-    for j, (kind, idx) in enumerate(spec.sources):
-        if kind == "quantile":
-            out[:, j] = table[:, idx[0]]
-        elif kind == "iqr":
-            out[:, j] = table[:, idx[1]] - table[:, idx[0]]
-        elif kind == "mad":
-            out[:, j] = instance_mad(sorted_values, offsets, n_valid, table[:, idx[0]])
-    return out
+    return derive_stats(spec, table, lambda median: instance_mad(sorted_values, offsets, n_valid, median))
