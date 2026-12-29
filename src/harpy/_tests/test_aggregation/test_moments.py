@@ -218,6 +218,25 @@ def test_index_subset_order_and_missing_labels():
         np.testing.assert_array_equal(values.iloc[2].to_numpy(np.float64), fills[name], name)
 
 
+def test_int64_index_finds_uint64_labels_above_2_53():
+    """np.searchsorted compares uint64 with int64 as float64, which cannot tell labels above 2**53 apart."""
+    mask = np.zeros((1, 8, 8), dtype=np.uint64)
+    mask[0, :2, :2] = 2**60  # values 0, 1, 8, 9
+    mask[0, 6:, :2] = 2**60 + 1  # values 48, 49, 56, 57
+    mask[0, :2, 6:] = 2**64 - 1  # what -1 becomes in uint64
+    image = np.arange(64, dtype=np.float32).reshape(1, 1, 8, 8)
+    aggregator = MomentAggregator(da.from_array(mask, chunks=(1, 4, 4)), da.from_array(image, chunks=(1, 1, 4, 4)))
+    # 2**60 + 2 is 2**60 in float64, and -1 is no uint64 label
+    index = np.array([2**60 + 1, 2**60, 2**60 + 2, -1], dtype=np.int64)
+    count, mean = aggregator.aggregate_stats(("count", "mean"), index=index)
+
+    np.testing.assert_array_equal(count[0], [4, 4, 0, 0])
+    np.testing.assert_array_equal(mean[0], [52.5, 4.5, np.nan, np.nan])
+    # the ids keep the dtype of `index`
+    assert mean["cell_ID"].dtype == np.int64
+    np.testing.assert_array_equal(mean["cell_ID"], index)
+
+
 @pytest.mark.parametrize("engine", ["numba", "numpy"])
 @pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.uint32, np.int32, np.int64, np.uint64])
 def test_group_labels_matches_unique(dtype, engine):

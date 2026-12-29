@@ -41,7 +41,8 @@ every statistic reads only those, without a Python loop over instances. Applying
 the caller's job.
 
 `sort_by_instance` packs instance and value into one integer key and sorts the keys with a radix
-sort in numba, 3 to 6 times faster than :func:`numpy.sort`; its Notes draw the key.
+sort in numba, 3 to 6 times faster than :func:`numpy.sort`; its Notes draw the key. Values of 64
+bits do not fit in the key and are sorted with :func:`numpy.lexsort`.
 """
 
 from __future__ import annotations

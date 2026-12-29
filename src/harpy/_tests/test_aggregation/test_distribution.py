@@ -162,6 +162,10 @@ def test_depth_cap_truncates_only_large_instances():
     assert 1000 in truncated  # the bar spans far more than its owner chunk plus 10 px
     assert truncated <= {1000, 2000}
 
+    # a 0-d array is one depth for every axis, as an int
+    zero_d = DistributionAggregator(mask_dask_array=mask_da, image_dask_array=image_da, depth=np.array(10))
+    pd.testing.assert_frame_equal(zero_d.instance_table, table)
+
     exact = DistributionAggregator(mask_dask_array=mask_da, image_dask_array=image_da)
     assert not exact.instance_table["truncated"].any()
     actual = capped.aggregate_stats(stats_funcs=("median",))["median"]
@@ -187,6 +191,40 @@ def test_index_subset_and_lazy_output():
     np.testing.assert_array_equal(computed[:, :, 0], everything.loc[instance_ids].to_numpy())
 
 
+def _three_instances(ids: list[int], dtype) -> DistributionAggregator:
+    """Three square instances with `ids` in an 8 × 8 mask of chunks of 4 × 4, and the image 0 to 63."""
+    mask = np.zeros((8, 8), dtype=dtype)
+    for label, (y, x) in zip(ids, ((0, 0), (6, 0), (4, 4)), strict=True):
+        mask[y : y + 2, x : x + 2] = label
+    image = np.arange(64, dtype=np.float32).reshape(1, 8, 8)
+    return DistributionAggregator(da.from_array(mask, chunks=4), da.from_array(image, chunks=(1, 4, 4)))
+
+
+def test_uint64_ids_of_2_63_and_more():
+    """Ids that do not fit int64 sort by their value, and `index` finds every id."""
+    big = 2**63 + 5
+    aggregator = _three_instances([5, 7, big], np.uint64)
+    assert aggregator.instance_table["cell_ID"].tolist() == [5, 7, big]
+    medians = aggregator.aggregate_stats(stats_funcs=("median",))["median"]
+    assert medians["cell_ID"].tolist() == [5, 7, big]
+    np.testing.assert_array_equal(medians[0], [4.5, 52.5, 40.5])
+    for index in ([5], [big], [5, 7, big]):
+        subset = aggregator.aggregate_stats(stats_funcs=("median",), index=np.array(index, dtype=np.uint64))
+        expected = medians[medians["cell_ID"].isin(index)].reset_index(drop=True)
+        pd.testing.assert_frame_equal(subset["median"], expected)
+
+
+def test_index_of_another_dtype_than_the_ids():
+    """int64 values find uint64 ids above 2**53, which float64 cannot tell apart, and -1 is no uint64 id."""
+    aggregator = _three_instances([2**60, 2**60 + 1, 2**64 - 1], np.uint64)
+    medians = aggregator.aggregate_stats(stats_funcs=("median",), index=np.array([2**60 + 1], dtype=np.int64))
+    assert medians["median"]["cell_ID"].tolist() == [2**60 + 1]
+    np.testing.assert_array_equal(medians["median"][0], [52.5])
+    # cast to uint64, -1 is 2**64 - 1, an id of the mask
+    with pytest.raises(ValueError, match=re.escape("not in the mask, e.g. [-1]")):
+        aggregator.aggregate_stats(stats_funcs=("median",), index=np.array([-1]))
+
+
 def test_invalid_arguments():
     mask = da.from_array(_synthetic_mask(), chunks=(1, 48, 48))
     image = da.from_array(_image(mask.shape, n_channels=1, dtype=np.uint8), chunks=(1, 1, 48, 48))
@@ -194,6 +232,13 @@ def test_invalid_arguments():
         DistributionAggregator(mask.astype(np.float32), image)
     with pytest.raises(ValueError, match="expected"):
         DistributionAggregator(mask, image[0])
+    # boolean indexing with a dask array leaves the chunk sizes along that axis unknown
+    with pytest.raises(ValueError, match=r"'mask_dask_array' has unknown chunk sizes.*compute_chunk_sizes\(\)"):
+        DistributionAggregator(mask[mask[:, 0, 0] >= 0], image)
+    with pytest.raises(ValueError, match=r"'image_dask_array' has unknown chunk sizes.*compute_chunk_sizes\(\)"):
+        DistributionAggregator(mask, image[image[:, 0, 0, 0] >= 0])
+    with pytest.raises(ValueError, match="no channels"):
+        DistributionAggregator(mask, image[:0])
     aggregator = DistributionAggregator(mask, image)
     with pytest.raises(ValueError, match="Unsupported statistic"):
         aggregator.aggregate_stats(stats_funcs=("mean",))
@@ -235,8 +280,35 @@ def test_dask_arrays_as_expressions_raise_a_clear_error():
 def test_empty_mask():
     mask = da.zeros((1, 32, 32), dtype=np.int32, chunks=16)
     image = da.ones((2, 1, 32, 32), dtype=np.uint16, chunks=16)
-    dfs = DistributionAggregator(mask, image).aggregate_stats(stats_funcs=("median",))
+    aggregator = DistributionAggregator(mask, image)
+    dfs = aggregator.aggregate_stats(stats_funcs=("median",))
     assert dfs["median"].shape == (0, 3)
+    with pytest.raises(ValueError, match=re.escape("not in the mask, e.g. [3]")):
+        aggregator.aggregate_stats(index=np.array([3]))
+
+
+@pytest.mark.parametrize(
+    ("shape", "chunks", "dtype"),
+    [
+        ((11, 13), ((3, 0, 5, 3), (4, 4, 5)), np.int32),
+        ((5, 7, 9), ((2, 3), (0, 7), (4, 0, 5)), np.uint16),
+        ((8, 8), ((4, 4), (3, 5)), np.uint64),
+    ],
+    ids=["2D", "3D", "uint64 above 2**63"],
+)
+def test_compute_instance_boxes_matches_numpy(shape, chunks, dtype):
+    """Area and bounding box of every id, sorted by id, on irregular chunks, some of size 0."""
+    labels = np.array([0, 3, 5, 2**63 + 5 if dtype is np.uint64 else 7, 9], dtype=dtype)
+    mask = np.random.default_rng(0).choice(labels, size=shape)
+    boxes = compute_instance_boxes(da.from_array(mask, chunks=chunks))
+    expected_ids = np.unique(mask[mask != 0])
+    assert boxes.ids.dtype == mask.dtype
+    np.testing.assert_array_equal(boxes.ids, expected_ids)
+    for k, label in enumerate(expected_ids):
+        where = np.argwhere(mask == label)
+        assert boxes.area[k] == len(where)
+        np.testing.assert_array_equal(boxes.bbox_min[k], where.min(axis=0))
+        np.testing.assert_array_equal(boxes.bbox_max[k], where.max(axis=0))
 
 
 @pytest.mark.parametrize(

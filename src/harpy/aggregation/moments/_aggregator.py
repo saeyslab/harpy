@@ -44,6 +44,7 @@ from dask.utils import parse_bytes
 from loguru import logger as log
 from numpy.typing import NDArray
 
+from harpy.aggregation._index import find_ids
 from harpy.aggregation._nan_policy import NanPolicy, check_nan_policy, report_nan_pixels
 from harpy.aggregation._partials import _group_labels, _tree_reduce
 from harpy.utils._keys import _INSTANCE_KEY
@@ -311,9 +312,9 @@ class MomentAggregator:
         if index is None:
             index = result.labels
         index = np.asarray(index)
-        # every pixel carries a label (background included), so `labels` is never empty
-        position = np.minimum(np.searchsorted(result.labels, index), result.labels.size - 1)
-        found = result.labels[position] == index
+        # A value of `index` that is not found gets the statistics of a label absent from the mask, and row 0,
+        # which exists: every pixel carries a label (background included), so `labels` is never empty.
+        position, found = find_ids(result.labels, index)
         n = np.where(found, result.counts[position], 0).astype(np.float64)[:, None]
 
         def take(values: NDArray, fill: float | int) -> NDArray:
