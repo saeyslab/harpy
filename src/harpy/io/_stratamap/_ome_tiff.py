@@ -18,6 +18,9 @@ import xml.etree.ElementTree as ET
 import dask.array as da
 import tifffile
 import zarr
+from zarr.abc.buffer import Buffer, BufferPrototype
+from zarr.abc.store import ByteRequest, OffsetByteRequest, RangeByteRequest, SuffixByteRequest
+from zarr.storage import WrapperStore
 
 _OME_NS = {"ome": "http://www.openmicroscopy.org/Schemas/OME/2016-06"}
 _UM_PER_UNIT = {"nm": 1e-3, "µm": 1.0, "um": 1.0}  # OME's default unit is µm
@@ -25,6 +28,28 @@ _UM_PER_UNIT = {"nm": 1e-3, "µm": 1.0, "um": 1.0}  # OME's default unit is µm
 _FULL_IMAGE_ID_PREFIX = "Image:RegImage_"  # e.g. "Image:RegImage_20x_pyramid"
 _IMAGE_1UM_ID = "Image:RegImage_1um"
 _TISSUE_MASK_ID = "Image:TissueMask_1um"
+
+
+class _ByteRangeStore(WrapperStore):
+    """
+    Add reads of a byte range to the zarr store of tifffile, which only returns whole chunks.
+
+    zarr >= 3.5 requests a byte range when it needs part of an uncompressed chunk, and tifffile raises
+    a NotImplementedError for it. Its chunks are decoded TIFF tiles, so the range is cut from the tile.
+    """
+
+    async def get(self, key: str, prototype: BufferPrototype, byte_range: ByteRequest | None = None) -> Buffer | None:
+        chunk = await self._store.get(key, prototype)
+        if chunk is None or byte_range is None:
+            return chunk
+        match byte_range:
+            case RangeByteRequest(start=start, end=end):
+                return chunk[start:end]
+            case OffsetByteRequest(offset=offset):
+                return chunk[offset:]
+            case SuffixByteRequest(suffix=suffix):
+                return chunk[max(0, len(chunk) - suffix) :]
+        raise ValueError(f"Unexpected byte_range {byte_range!r}")
 
 
 def read_ome_metadata(tif: tifffile.TiffFile) -> tuple[dict[str, dict], dict[str, dict]]:
@@ -74,5 +99,5 @@ def read_ome_image(tif: tifffile.TiffFile, ome_image: dict) -> da.Array:
         raise ValueError(
             f"Series {ome_image['series']} has shape {series.shape}, while the OME-XML says {ome_image['shape']}"
         )
-    arr = da.from_zarr(zarr.open(series.aszarr(level=0), mode="r"))
+    arr = da.from_zarr(zarr.open(_ByteRangeStore(series.aszarr(level=0)), mode="r"))
     return arr.transpose(2, 0, 1) if arr.ndim == 3 else arr
