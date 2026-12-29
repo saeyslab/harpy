@@ -111,6 +111,8 @@ def test_flowsom_multi_c(sdata_multi_c_no_backed):
 )
 @pytest.mark.parametrize("n_images", [1, 3])
 def test_flowsom_chunks(shape, chunks, expected_chunksize, n_images):
+    import flowsom as fs
+
     from harpy.image.pixel_clustering._clustering import flowsom
 
     model, dims = (Image2DModel, "cyx") if len(shape) == 3 else (Image3DModel, "czyx")
@@ -129,6 +131,9 @@ def test_flowsom_chunks(shape, chunks, expected_chunksize, n_images):
         fraction=0.5,
         n_clusters=3,
         chunks=chunks,
+        # the default model calls a parallel numba function in predict, which aborts Python when Dask runs it
+        # from several threads and numba only has its workqueue threading layer (e.g. on macOS)
+        model=fs.models.BatchFlowSOMEstimator,
         xdim=3,
         ydim=3,
     )
