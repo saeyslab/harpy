@@ -175,6 +175,57 @@ def test_depth_cap_truncates_only_large_instances():
     pd.testing.assert_frame_equal(actual[complete], expected[complete])
 
 
+@pytest.mark.parametrize("lazy", [False, True])
+@pytest.mark.parametrize(
+    ("shape", "chunks", "depth"),
+    [((160, 200), (48, 48), (10, 3)), ((6, 160, 200), (2, 48, 48), (1, 3, 0))],
+    ids=["2D", "3D"],
+)
+def test_depth_limits_the_pixels_of_an_instance(shape, chunks, depth, lazy):
+    """Every instance gets the statistics of its pixels in its owner chunk grown by `depth`, against NumPy."""
+    mask = _synthetic_mask((1, *shape)[-3:]).reshape(shape)
+    # a frame along the border of the mask: its owner chunk, in the middle, holds none of its pixels
+    frame = np.ones(shape[-2:], dtype=bool)
+    frame[1:-1, 1:-1] = False
+    mask[..., frame] = 3000
+    image = np.random.default_rng(2).normal(100, 30, size=(2, *shape)).astype(np.float32)
+    image[0, ..., 100, 189] = np.nan  # the end of the bar, outside its tile: it changes nothing
+    aggregator = DistributionAggregator(
+        da.from_array(mask, chunks=chunks), da.from_array(image, chunks=(1, *chunks)), depth=depth
+    )
+    table = aggregator.instance_table.set_index("cell_ID")
+
+    # the default policy: a NaN pixel inside the tile would make the statistics NaN
+    ids, actual = _computed(aggregator, lazy, stats_funcs=STATS, q=Q)
+
+    np.testing.assert_array_equal(ids, table.index)
+    truncated = []
+    for row, instance in enumerate(ids):
+        owner = table.loc[instance, [f"chunk_{axis}" for axis in "zyx"[-len(shape) :]]]
+        grown = tuple(
+            slice(max(i * size - d, 0), (i + 1) * size + d) for i, size, d in zip(owner, chunks, depth, strict=True)
+        )
+        values = image[(slice(None), *grown)][:, mask[grown] == instance].astype(np.float64)
+        if values.shape[1] < np.count_nonzero(mask == instance):
+            truncated.append(instance)
+        if values.shape[1] == 0:
+            assert instance == 3000
+            assert all(np.isnan(actual[name][row]).all() for name in actual)
+            continue
+        median = np.median(values, axis=1)
+        expected = {f"q{q}": np.quantile(values, q, axis=1) for q in Q} | {
+            "median": median,
+            "iqr": np.quantile(values, 0.75, axis=1) - np.quantile(values, 0.25, axis=1),
+            "mad": np.median(np.abs(values - median[:, None]), axis=1),
+        }
+        assert expected.keys() == actual.keys()
+        for name in expected:
+            np.testing.assert_allclose(actual[name][row], expected[name], rtol=1e-6, err_msg=f"{name} of {instance}")
+    assert {1000, 2000, 3000} <= set(truncated)
+    assert len(truncated) < ids.size
+    np.testing.assert_array_equal(table.index[table["truncated"]], truncated)
+
+
 def test_index_subset_and_lazy_output():
     mask = _synthetic_mask()
     image = _image(mask.shape, n_channels=2, dtype=np.uint16)

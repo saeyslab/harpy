@@ -1852,7 +1852,7 @@ In this order, running the focused tests of each step:
        tests, which compare with `DistributionAggregator`, run on both.
 8. [x] Section 3: `add_feature_matrix`.
 9. [x] Section 4: `aggregate_image`.
-10. [ ] A broader run of `src/harpy/_tests/test_table/`, `src/harpy/_tests/test_utils/` and
+10. [x] A broader run of `src/harpy/_tests/test_table/`, `src/harpy/_tests/test_utils/` and
         `src/harpy/_tests/test_aggregation/` at the end, as section 2 changes results of every caller
         of `MomentAggregator`; ask before running it.
 
@@ -2948,3 +2948,12 @@ In this order, running the focused tests of each step:
     instead of 4.5, as the background pixels are grouped too.
   - New tests: `test_chunk_instance_boxes_matches_find_objects`, against `scipy.ndimage`, and
     `test_chunk_instance_boxes_without_instances`.
+
+- 2026-12-29: step 10 of the [Implementation order](#implementation-order), the broader run, with the
+  changes of steps 8 and 9 and the new bounding-box pass: `test_table` 1401 passed and 2 skipped,
+  `test_utils` 47 passed, `test_aggregation` 467 passed and 18 skipped, all 18 for histograms of
+  64-bit images, which do not exist.
+- 2026-12-29: `test_depth_limits_the_pixels_of_an_instance` checks the values of instances that `depth`
+  cuts off, in 2D and 3D and with a different depth per axis, against NumPy on the pixels in the owner
+  chunk grown by `depth`. Before, only the values of the complete instances were compared. An instance
+  without any pixel there gets NaN.
