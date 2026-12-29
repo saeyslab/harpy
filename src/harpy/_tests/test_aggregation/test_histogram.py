@@ -1,14 +1,21 @@
 """
-Component tests of the histograms of `DistributionAggregator`, for images of 32 bits or less.
+Tests of the histograms of `DistributionAggregator`, for images of 32 bits or less.
 
-The reference is the sort of `_order_statistics.py`, whose values `test_reference.py` compares with scipy:
-the histograms must give the same results, to the bit.
+The components first, then the aggregator with ``method="histogram"`` and ``"auto"``. The reference is the
+sort of `_order_statistics.py`, whose values `test_reference.py` compares with scipy: the histograms must
+give the same results, to the bit.
 """
 
+import dask
+import dask.array as da
 import numpy as np
 import pytest
+from dask.callbacks import Callback
+from dask.utils import key_split
 
+from harpy.aggregation import DistributionAggregator
 from harpy.aggregation._partials import _group_labels
+from harpy.aggregation.distribution import _histogram_plan
 from harpy.aggregation.distribution._histogram import (
     Histograms,
     _decode,
@@ -23,6 +30,16 @@ from harpy.aggregation.distribution._histogram import (
     next_search,
     start_mad_search,
     start_quantile_search,
+)
+from harpy.aggregation.distribution._histogram_plan import (
+    FirstPassBatch,
+    chunks_of_boxes,
+    count_dtype,
+    describe_passes,
+    first_pass_batches,
+    rows_that_fit,
+    tile_task_bytes,
+    use_histograms,
 )
 from harpy.aggregation.distribution._order_statistics import (
     build_stat_spec,
@@ -325,3 +342,349 @@ def test_next_search_raises_when_the_pixels_changed():
     search, _, _ = start_quantile_search(first.counts, image.dtype, build_stat_spec("median"))
     with pytest.raises(RuntimeError, match=r"gave other pixels in a later pass.*'persist\(\)'"):
         next_search(search, count_search(group, np.zeros_like(image), 0, ids, search, np.uint32))
+
+
+ALL_STATS = {"stats_funcs": ("median", "quantiles", "iqr", "mad"), "q": (0.9, 0.0, 0.37, 1.0, 0.1)}
+
+
+def _mask_and_image(dtype, ndim: int = 2) -> tuple[np.ndarray, np.ndarray]:
+    """
+    A mask with cells of 7 x 9 pixels, which cross chunk borders, and three labels spread over it as pixel clusters.
+
+    The image has three channels: values over the whole range of the dtype, a few that repeat, and 32-bit
+    values close together, which share their high 16 bits. Float images also hold NaN and infinite values.
+    """
+    rng = np.random.default_rng(3)
+    shape = (3, 40, 50)[-ndim:]
+    cells = np.kron(np.arange(1, 37, dtype=np.int32).reshape(6, 6), np.ones((7, 9), dtype=np.int32))[: shape[-2], :50]
+    mask = np.broadcast_to(cells, shape).copy()
+    clusters = rng.random(shape)
+    mask[clusters < 0.3] = 0
+    for i, label in enumerate((100, 101, 102)):
+        mask[(clusters > 0.4 + 0.1 * i) & (clusters < 0.5 + 0.1 * i)] = label
+    dtype = np.dtype(dtype)
+    if dtype.kind == "f":
+        image = rng.normal(0, 1000, size=(3, *shape)).astype(dtype)
+        image[2] = 1000 + rng.random(shape)
+        image[0][mask == 2] = np.nan
+        image[0][(mask == 100) & (rng.random(shape) < 0.2)] = np.nan
+        image[1][(mask == 101) & (rng.random(shape) < 0.1)] = np.inf
+        image[1][(mask == 102) & (rng.random(shape) < 0.7)] = -np.inf
+    elif dtype.kind == "b":
+        image = rng.random((3, *shape)) < 0.4
+    else:
+        info = np.iinfo(dtype)
+        image = rng.integers(info.min, info.max, size=(3, *shape), endpoint=True, dtype=dtype)
+        image[2] = rng.integers(0, 100, size=shape)
+    image[1][mask == 5] = image[1].flat[0]  # all values equal
+    image[1] = np.where(rng.random(shape) < 0.5, image[1], image[1].flat[1])  # values that repeat
+    return mask, image
+
+
+def _aggregator(mask: np.ndarray, image: np.ndarray, method: str = "histogram", **kwargs) -> DistributionAggregator:
+    """With other spatial chunks for the image than for the mask, and channel chunks of two channels and of one."""
+    mask_chunks, image_chunks = ((3, 16, 20), (2, 13, 24)) if mask.ndim == 3 else ((16, 20), (13, 24))
+    return DistributionAggregator(
+        da.from_array(mask, chunks=mask_chunks),
+        da.from_array(image, chunks=(2, *image_chunks)),
+        method=method,
+        **kwargs,
+    )
+
+
+def _assert_same_frames(actual: dict, expected: dict) -> None:
+    assert list(actual) == list(expected)
+    for name in expected:
+        np.testing.assert_array_equal(actual[name].to_numpy(), expected[name].to_numpy(), err_msg=name)
+
+
+@pytest.mark.parametrize("ndim", [2, 3], ids=["2d", "3d"])
+@pytest.mark.parametrize("dtype", DTYPES + DTYPES_32)
+def test_histograms_and_tiles_give_equal_results(dtype, ndim):
+    mask, image = _mask_and_image(dtype, ndim)
+    histograms, tiles = _aggregator(mask, image), _aggregator(mask, image, "tiles")
+    with np.errstate(invalid="ignore"):
+        for nan_policy in ("propagate", "omit"):
+            kwargs = {**ALL_STATS, "nan_policy": nan_policy}
+            _assert_same_frames(histograms.aggregate_stats(**kwargs), tiles.aggregate_stats(**kwargs))
+        # without the MAD, the last pass of a 32-bit image is that of the quantiles
+        kwargs = {"stats_funcs": ("iqr", "median"), "index": np.array([101, 2, 9])}
+        _assert_same_frames(histograms.aggregate_stats(**kwargs), tiles.aggregate_stats(**kwargs))
+
+
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.float32])
+def test_histograms_in_batches_give_equal_results(dtype, monkeypatch):
+    """With room for a few rows per task, the instances and the channels are split, in every pass."""
+    mask, image = _mask_and_image(dtype)
+    kwargs = {**ALL_STATS, "nan_policy": "omit"}
+    with np.errstate(invalid="ignore"):
+        expected = _aggregator(mask, image, "tiles").aggregate_stats(**kwargs)
+        for n_rows in (7, 60):  # fewer than the instances; more than those, but not for two channels
+            monkeypatch.setattr(_histogram_plan, "MAX_TASK_BYTES", 3 * n_rows * n_bins(np.dtype(dtype)) * 4)
+            _assert_same_frames(_aggregator(mask, image).aggregate_stats(**kwargs), expected)
+
+
+def test_histograms_of_an_empty_index_and_of_an_empty_mask():
+    mask, image = _mask_and_image(np.float32)
+    for aggregator, index in ((_aggregator(mask, image), []), (_aggregator(np.zeros_like(mask), image), None)):
+        ids, stats, names = aggregator.aggregate_stats_lazy(("median", "mad"), index=index)
+        assert ids.shape == (0,)
+        assert stats.compute().shape == (0, 3, 2)
+        assert names == ("median", "mad")
+
+
+class _CountRuns(Callback):
+    """The computations that Dask runs while this is active, and the image chunks each reads."""
+
+    def __init__(self, image: da.Array):
+        super().__init__(start=self._record)
+        self._image_name = image.name
+        self.image_chunks = []
+
+    def _record(self, dsk):
+        self.image_chunks.append(sum(isinstance(key, tuple) and key[0] == self._image_name for key in dsk))
+
+    @property
+    def passes(self) -> int:
+        """The computations that read the image."""
+        return sum(n > 0 for n in self.image_chunks)
+
+
+def _constant_deviations(dtype) -> tuple[np.ndarray, np.ndarray]:
+    """One instance over two chunks, whose deviations from the median are all equal: the first MAD pass finds them."""
+    image = np.where(np.arange(16) % 2, 5, 7).astype(dtype).reshape(1, 1, 16)
+    return np.ones((1, 16), dtype=np.int32), image
+
+
+def _general_values(dtype) -> tuple[np.ndarray, np.ndarray]:
+    values = np.random.default_rng(0).permutation(100_000)[:4000].reshape(1, 40, 100)
+    return np.ones((40, 100), dtype=np.int32), (values % 251 if np.dtype(dtype).itemsize == 1 else values).astype(dtype)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "make", "stats_funcs", "at_call", "at_compute"),
+    [
+        (np.uint8, _general_values, ("median", "mad"), 0, 1),
+        (np.uint16, _general_values, ("median", "mad"), 0, 1),
+        (np.float16, _constant_deviations, ("median", "mad"), 0, 1),
+        (np.float32, _general_values, ("median", "iqr"), 1, 1),
+        (np.int32, _general_values, ("median",), 1, 1),
+        # how many passes the MAD takes depends on the values
+        (np.float32, _constant_deviations, ("mad",), 2 + 1, 0),
+        # 32 of the 64 bits tell these deviations apart, so in the third pass every row holds one
+        (np.int32, _general_values, ("mad",), 2 + 3, 0),
+    ],
+)
+def test_aggregate_stats_lazy_runs_the_passes_that_others_need(dtype, make, stats_funcs, at_call, at_compute):
+    """
+    `aggregate_stats_lazy` runs every pass but the last, and all of them for the MAD of a 32-bit image.
+
+    The number of passes the MAD takes is known only once they have run, so none can be left for later: the
+    array then holds the computed values.
+    """
+    mask, image = make(dtype)
+    image = da.from_array(image, chunks=(1, *(max(1, n // 2) for n in mask.shape)))
+    aggregator = DistributionAggregator(da.from_array(mask, chunks=image.chunks[1:]), image, method="histogram")
+    aggregator.instance_table  # the bounding boxes  # noqa: B018
+    with _CountRuns(image) as call:
+        _, stats, _ = aggregator.aggregate_stats_lazy(stats_funcs)
+    assert call.passes == at_call
+    assert isinstance(stats, da.Array)
+    with _CountRuns(image) as compute:
+        stats.compute()
+    assert compute.passes == at_compute
+    with _CountRuns(image) as eager:
+        aggregator.aggregate_stats(stats_funcs)
+    assert eager.passes == at_call + at_compute
+
+
+@pytest.mark.parametrize(
+    ("dtype", "stats_funcs"),
+    [(np.int16, ("median", "mad")), (np.float32, ("median", "iqr")), (np.float32, ("median", "mad"))],
+    ids=["16 bits", "32 bits", "32 bits with the MAD"],
+)
+def test_aggregate_stats_lazy_equals_aggregate_stats(dtype, stats_funcs):
+    mask, image = _mask_and_image(dtype)
+    aggregator = _aggregator(mask, image)
+    with np.errstate(invalid="ignore"):
+        dfs = aggregator.aggregate_stats(stats_funcs)
+        ids, stats, names = aggregator.aggregate_stats_lazy(stats_funcs)
+        values = stats.compute()
+    assert stats.dtype == values.dtype == np.float32
+    assert stats.chunks == ((ids.size,), (2, 1), (2,))
+    np.testing.assert_array_equal(ids, np.unique(mask)[1:])  # sorted
+    assert names == stats_funcs
+    for s, name in enumerate(names):
+        np.testing.assert_array_equal(dfs[name]["cell_ID"].to_numpy(), ids)
+        np.testing.assert_array_equal(values[:, :, s], dfs[name].drop(columns="cell_ID").to_numpy())
+
+
+def test_nan_policy_raise_of_the_histograms():
+    """A 32-bit image raises when `aggregate_stats_lazy` is called, as the pass it runs finds the NaN pixels."""
+    message = r"2 instances have NaN pixels \(instances per channel, by position along 'c': 2: 2\), e.g. ids \[4, 100\]"
+    mask, _ = _mask_and_image(np.float32)
+    for dtype in (np.float16, np.float32):
+        image = np.ones((3, *mask.shape), dtype=dtype)
+        image[2][(mask == 4) | (mask == 100)] = np.nan  # in the second chunk of channels
+        aggregator = _aggregator(mask, image)
+        with pytest.raises(ValueError, match=message):
+            aggregator.aggregate_stats(nan_policy="raise")
+        if dtype is np.float16:
+            _, stats, _ = aggregator.aggregate_stats_lazy(nan_policy="raise")
+            with pytest.raises(ValueError, match=message):
+                stats.compute()
+        else:
+            with pytest.raises(ValueError, match=message):
+                aggregator.aggregate_stats_lazy(nan_policy="raise")
+
+
+def test_histograms_read_only_the_chunks_of_the_instances():
+    """`index` leaves out the chunks without a pixel of its instances."""
+    mask = np.zeros((40, 40), dtype=np.int32)
+    mask[2:5, 8:12] = 1  # across two chunks
+    mask[30:, 30:] = 2
+    image = da.from_array(np.ones((1, 40, 40), dtype=np.uint8), chunks=(1, 10, 10))
+    aggregator = DistributionAggregator(da.from_array(mask, chunks=10), image, method="histogram")
+    with _CountRuns(image) as runs:
+        aggregator.aggregate_stats(index=[1])
+    assert max(runs.image_chunks) == 2
+
+
+def test_chunks_of_boxes_matches_the_chunks_each_box_overlaps():
+    rng = np.random.default_rng(0)
+    for shape, chunks in (
+        ((30,), ((7, 1, 12, 10),)),
+        ((20, 30), ((5, 5, 10), (30,))),
+        ((6, 9, 8), ((2,) * 3, (4, 5), (3, 5))),
+    ):
+        for n_boxes in (0, 1, 4):
+            corners = rng.integers(0, shape, size=(2, n_boxes, len(shape)))
+            low, high = corners.min(axis=0), corners.max(axis=0)
+            covered = np.zeros(shape, dtype=bool)
+            for a, b in zip(low, high, strict=True):
+                covered[tuple(slice(x, y + 1) for x, y in zip(a, b, strict=True))] = True
+            blocks = da.from_array(covered, chunks=chunks).blocks
+            expected = [chunk for chunk in np.ndindex(*map(len, chunks)) if blocks[chunk].compute().any()]
+            assert chunks_of_boxes(chunks, low, high) == expected
+
+
+def test_count_dtype_and_the_rows_that_fit():
+    """2**32 pixels cannot be tested by size, so the functions are tested instead."""
+    assert count_dtype(2**32 - 1) == np.uint32
+    assert count_dtype(2**32) == np.uint64
+    uint32, uint64 = np.dtype(np.uint32), np.dtype(np.uint64)
+    assert rows_that_fit(65_536, uint32) == 341
+    assert rows_that_fit(65_536, uint64) == 170
+    assert rows_that_fit(256, uint32) == 87_381
+    assert rows_that_fit(2, uint32) == 11_184_810
+
+
+@pytest.mark.parametrize(
+    ("n_instances", "n_channels", "expected"),
+    [
+        (100, 7, [((0, 100), (0, 3)), ((0, 100), (3, 6)), ((0, 100), (6, 9))]),  # 341 rows: three channels fit
+        (341, 2, [((0, 341), (0, 1)), ((0, 341), (1, 2))]),
+        (342, 1, [((0, 341), (0, 1)), ((341, 682), (0, 1))]),  # one channel does not fit
+    ],
+)
+def test_first_pass_batches(n_instances, n_channels, expected):
+    ids = np.arange(1, n_instances + 1)
+    batches = first_pass_batches(ids, n_channels, np.dtype(np.uint16), np.dtype(np.uint32), SPEC)
+    assert [((b.instances.start, b.instances.stop), (b.channels.start, b.channels.stop)) for b in batches] == expected
+    for batch in batches:
+        np.testing.assert_array_equal(batch.ids, ids[batch.instances])
+
+
+def test_first_pass_batch_raises_when_an_instance_disappeared():
+    ids = np.array([1, 2], dtype=np.int32)
+    spec = build_stat_spec("median")
+    batch = FirstPassBatch(ids, slice(0, 2), slice(0, 1), np.dtype(np.uint8), np.dtype(np.uint32), spec)
+    counts = batch.count(_group_labels(np.ones((1, 4), dtype=np.int32)), np.ones((1, 1, 4), dtype=np.uint8))
+    with pytest.raises(RuntimeError, match=r"gave other pixels .*'persist\(\)'"):
+        batch.read(counts)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "n_instances", "depth", "tile_pixels", "expected"),
+    [
+        (np.uint16, 341, None, 100, True),
+        (np.uint16, 342, None, 100, False),  # too many instances for one task
+        (np.uint8, 10_000, None, 100, True),
+        (np.uint16, 20, (10, 10), 100, False),
+        (np.float32, 20, None, 100, False),  # small tiles
+        (np.float32, 20, None, 20_000**2, True),  # instances spread over the image
+        (np.float32, 342, None, 20_000**2, False),
+        (np.float64, 20, None, 20_000**2, False),
+        (np.int64, 20, None, 20_000**2, False),
+    ],
+)
+def test_choice_of_auto(dtype, n_instances, depth, tile_pixels, expected):
+    tile_bytes = tile_task_bytes(tile_pixels, tile_pixels)
+    assert tile_bytes == 55 * tile_pixels
+    counts = np.dtype(np.uint32)
+    assert use_histograms("auto", np.dtype(dtype), depth, n_instances, counts, tile_bytes) is expected
+    assert use_histograms("histogram", np.dtype(dtype), None, n_instances, counts, tile_bytes)
+    assert not use_histograms("tiles", np.dtype(dtype), None, n_instances, counts, tile_bytes)
+
+
+def test_auto_and_the_errors_of_histogram(monkeypatch):
+    mask, image = _mask_and_image(np.float32)
+
+    def computed_from(aggregator, index=None):
+        _, stats, _ = aggregator.aggregate_stats_lazy("median", index=index)
+        kinds = {key_split(key) for key in stats.__dask_graph__()}
+        return "histogram" if "count" in kinds else "tiles"
+
+    with np.errstate(invalid="ignore"):
+        assert computed_from(_aggregator(mask, image, "auto")) == "tiles"
+        assert computed_from(_aggregator(mask, image, "auto", depth=30)) == "tiles"
+        assert computed_from(_aggregator(mask, image.astype(np.float16), "auto")) == "histogram"
+        assert computed_from(_aggregator(mask, image.astype(np.float16), "auto", depth=30)) == "tiles"
+        assert computed_from(_aggregator(mask, image.astype(np.float64), "auto")) == "tiles"
+        # label 100 is spread over the image, 40 x 50 pixels, and its tile needs more than 25 bytes for each
+        monkeypatch.setattr(_histogram_plan, "MAX_TASK_BYTES", 25 * 40 * 48)
+        assert computed_from(_aggregator(mask, image, "auto"), index=[100]) == "histogram"
+        assert computed_from(_aggregator(mask, image, "auto"), index=[9]) == "tiles"
+
+    with pytest.raises(ValueError, match=r"does not support the dtype of 'image_dask_array', 'float64'"):
+        _aggregator(mask, image.astype(np.float64))
+    with pytest.raises(ValueError, match=r"does not support 'depth', which is \(30, 30\)"):
+        _aggregator(mask, image, depth=30)
+    with pytest.raises(ValueError, match=r"'method' is 'sort'; choose 'auto'"):
+        _aggregator(mask, image, "sort")
+
+
+def test_describe_passes():
+    uint32 = np.dtype(np.uint32)
+    median, mad = build_stat_spec("median"), build_stat_spec("mad")
+    assert describe_passes(20, np.dtype(np.float32), uint32, median) == (
+        "Histograms: 20 instances, float32, 2 passes, 65,536 bins × 4 bytes = 5 MiB per channel in the first pass."
+    )
+    assert "2 passes and 1 to 4 more for the MAD" in describe_passes(20, np.dtype(np.float32), uint32, mad)
+    assert "uint8, 1 pass, 256 bins" in describe_passes(20, np.dtype(np.uint8), uint32, mad)
+
+
+def test_two_histogram_arrays_computed_together_keep_their_own_values():
+    mask, image = _mask_and_image(np.float32)
+    aggregator = _aggregator(mask, image)
+    with np.errstate(invalid="ignore"):
+        arrays = [aggregator.aggregate_stats_lazy("median", index=index)[1] for index in ([1, 100], [9, 101])]
+        together = dask.compute(*arrays)
+        alone = [array.compute() for array in arrays]
+    assert not np.array_equal(alone[0], alone[1], equal_nan=True)
+    for computed_together, computed_alone in zip(together, alone, strict=True):
+        np.testing.assert_array_equal(computed_together, computed_alone)
+
+
+@pytest.mark.parametrize("method", ["tiles", "histogram"])
+@pytest.mark.parametrize("dtype", [np.uint16, np.int16, np.float16, np.uint32, np.float32, np.int64, np.float64])
+def test_mask_and_image_in_another_byte_order(dtype, method):
+    """numba only takes arrays in the byte order of the machine, so the aggregator converts the mask and the image."""
+    if method == "histogram" and np.dtype(dtype).itemsize == 8:
+        pytest.skip("the histograms are for images of 32 bits or less")
+    mask, image = _mask_and_image(dtype)
+    swapped_mask, swapped_image = (array.astype(array.dtype.newbyteorder("S")) for array in (mask, image))
+    with np.errstate(invalid="ignore"):
+        expected = _aggregator(mask, image, method).aggregate_stats(**ALL_STATS)
+        for arrays in ((swapped_mask, image), (mask, swapped_image)):
+            _assert_same_frames(_aggregator(*arrays, method).aggregate_stats(**ALL_STATS), expected)
