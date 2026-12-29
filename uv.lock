@@ -1904,7 +1904,7 @@ wheels = [
 
 [[package]]
 name = "harpy-analysis"
-version = "0.6.0"
+version = "0.6.1"
 source = { editable = "." }
 dependencies = [
     { name = "anndata", version = "0.13.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13'" },
