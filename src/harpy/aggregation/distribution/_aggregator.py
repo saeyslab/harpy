@@ -11,6 +11,7 @@ from dask.task_spec import Task, TaskRef
 from loguru import logger as log
 from numpy.typing import NDArray
 
+from harpy.aggregation._index import find_ids
 from harpy.aggregation._nan_policy import NanPolicy, check_nan_policy, report_nan_pixels
 from harpy.aggregation.distribution._layout import (
     ChunkPlan,
@@ -88,14 +89,14 @@ class DistributionAggregator:
 
     Peak memory per task, whichever statistics are requested:
 
-    - Per tile and chunk of channels, the task that computes the statistics: the image chunks and
-      copies of pieces of chunks it receives, a copy of the tile stitched from them when the tile
-      crosses a chunk border, the grouped mask of the tile at 8 bytes per owned pixel, and 21 to 30
-      bytes per owned pixel, depending on the dtype of the image.
+    - Per tile and chunk of channels, the task that computes the statistics: the image chunks it
+      receives whole, the cuts it receives, each with the copies for every tile it serves, of which
+      the task takes its own, a copy of the tile, stitched from them or flattened from a chunk, the
+      grouped mask of the tile at 8 bytes per owned pixel, and 21 to 30 bytes per owned pixel,
+      depending on the dtype of the image.
     - Per tile, the task that groups the mask, once for all its chunks of channels: the mask chunks
-      and copies it receives, a copy of the tile stitched from them when the tile crosses a chunk
-      border, and 21 bytes per pixel of the tile. Its result, 8 bytes per owned pixel, is held until
-      the last chunk of channels of the tile has run.
+      and cuts it receives, as above, a copy of the tile, and 21 bytes per pixel of the tile. Its
+      result, 8 bytes per owned pixel, is held until the last chunk of channels of the tile has run.
     - Per chunk that other tiles reach into, the task that copies their pieces out of it: the chunk
       and the copies, a small part of the chunk when the instances are small for the chunks.
 
@@ -125,8 +126,8 @@ class DistributionAggregator:
         depth: int | Sequence[int] | None = None,
         instance_key: str = _INSTANCE_KEY,
     ):
-        # compute_instance_boxes uses to_delayed and _array_from_layer builds a da.Array from a HighLevelGraph:
-        # neither works when dask arrays are expressions
+        # _array_from_layer builds a da.Array from a HighLevelGraph, which does not work when dask arrays are
+        # expressions
         if da.array_expr_enabled():
             raise NotImplementedError(
                 "Dask's setting 'array.query-planning' is on, so dask arrays are expressions, which "
@@ -145,11 +146,22 @@ class DistributionAggregator:
                 f"'mask_dask_array' has {mask_dask_array.ndim} dimensions {mask_dask_array.shape}; "
                 "expected ('z', 'y', 'x') or ('y', 'x')."
             )
+        for name, array in (("mask_dask_array", mask_dask_array), ("image_dask_array", image_dask_array)):
+            if np.isnan(array.shape).any():
+                raise ValueError(
+                    f"'{name}' has unknown chunk sizes, shape {array.shape}, as after boolean indexing, but the "
+                    f"tiles are planned from the chunk sizes. Call '{name}.compute_chunk_sizes()' first."
+                )
         if image_dask_array.ndim != mask_dask_array.ndim + 1 or image_dask_array.shape[1:] != mask_dask_array.shape:
             raise ValueError(
                 f"'image_dask_array' has shape {image_dask_array.shape}, but the mask has shape "
                 f"{mask_dask_array.shape}; expected ('c', *{mask_dask_array.shape}). "
                 "Add a channel axis, or a 'z' axis to both, so the spatial shapes match."
+            )
+        if image_dask_array.shape[0] == 0:
+            raise ValueError(
+                f"'image_dask_array' has shape {image_dask_array.shape}: no channels along its first axis, 'c'. "
+                "Pass an image with at least one channel."
             )
         self._mask = mask_dask_array
         self._image = image_dask_array
@@ -278,7 +290,7 @@ class DistributionAggregator:
             As in :meth:`aggregate_stats`.
         nan_policy
             As in :meth:`aggregate_stats`, but applied by each task, when the array is
-            computed. Nothing is logged, as nothing is computed when this method returns.
+            computed. No NaN report is logged, now or when the array is computed.
             ``"raise"`` raises from the task of a tile whose instances have NaN pixels, naming
             those instances; when the array is written with :func:`dask.array.to_zarr`, the
             chunks written before the error stay behind.
@@ -329,10 +341,13 @@ class DistributionAggregator:
             tile 1          P | Q Q Q Q | R
             tile 2            |         |   x  x  x
 
-        Tile 1 receives chunk (0, 1) whole and the copies of P and R from the cuts of chunks (0, 0)
-        and (0, 2). In the drawing, ``===`` is a chunk sent whole and ``---`` a copy; a box is a task,
-        with what it does, and the arrow out of it is what it returns. Chunks (0, 0) and (0, 2) also go
-        whole to tiles 0 and 2, not drawn. In channel chunk c, the tasks of tile 1 and their cuts are::
+        Tiles are numbered by their position in the plans of `plan_tiles`, as in `ChunkPlan`, and the
+        keys of their tasks carry that number: ``group (1,)`` is the group task of tile 1, and
+        ``stats (1, c, 0)`` its statistics task in channel chunk c. Tile 1 receives chunk (0, 1) whole
+        and the copies of P and R from the cuts of chunks (0, 0) and (0, 2). In the drawing, ``===`` is
+        a chunk sent whole and ``---`` a copy; a box is a task, with what it does, and the arrow out of
+        it is what it returns. Chunks (0, 0) and (0, 2) also go whole to tiles 0 and 2, not drawn. In
+        channel chunk c, the tasks of tile 1 and their cuts are::
 
             read               cut                             tasks of tile 1
 
@@ -424,8 +439,8 @@ class DistributionAggregator:
                 owned_ids,
                 *_piece_inputs(t, mask_pieces, mask_plans, mask_keys, (cut_mask_name,)),
             )
-            # the image is cut to the same tile as the mask, so that the flat pixel positions of the group task
-            # index it too
+            # the image is stitched to the same tile as the mask, so that the flat pixel positions of the group
+            # task index it too
             image_pieces = tile_pieces(self._image.chunks[1:], plan.tile)
             for c, channel_chunk in enumerate(channel_chunks):
                 stats_key = (stats_name, t, c, 0)
@@ -464,8 +479,7 @@ class DistributionAggregator:
         index = np.unique(np.asarray(index))
         if np.any(index == 0):
             raise ValueError("'index' contains 0, which is background, not an instance. Remove 0 from 'index'.")
-        rows = np.searchsorted(boxes.ids, index)
-        found = (rows < boxes.ids.size) & (boxes.ids[np.minimum(rows, boxes.ids.size - 1)] == index)
+        rows, found = find_ids(boxes.ids, index)
         if not found.all():
             missing = index[~found]
             raise ValueError(
@@ -501,7 +515,7 @@ class DistributionAggregator:
 def _normalize_depth(depth: int | Sequence[int] | None, ndim: int) -> tuple[int, ...] | None:
     if depth is None:
         return None
-    depth = (int(depth),) * ndim if np.isscalar(depth) else tuple(int(d) for d in depth)
+    depth = (int(depth),) * ndim if np.ndim(depth) == 0 else tuple(int(d) for d in depth)
     if len(depth) != ndim or any(d < 0 for d in depth):
         raise ValueError(
             f"'depth' is {depth}, but it needs one non-negative value per spatial axis of the mask ({ndim}), "
@@ -562,8 +576,8 @@ def _array_from_layer(
     The only place where the aggregator builds a dask array from tasks it wrote itself. Today `da.Array`
     takes a `HighLevelGraph`. Dask plans to turn dask arrays into expressions (the setting
     ``array.query-planning``, off by default for now), and then `da.Array` takes an expression instead:
-    this function has to change then, as does `compute_instance_boxes`, which uses `to_delayed`. Until
-    both change, `DistributionAggregator.__init__` raises an error when the setting is on.
+    this function has to change then. Until it does, `DistributionAggregator.__init__` raises an error
+    when the setting is on.
     """
     graph = HighLevelGraph.from_collections(name, layer, dependencies=dependencies)
     return da.Array(graph, name, chunks=chunks, dtype=np.float32)
@@ -703,8 +717,8 @@ def _tile_statistics(
         offsets = np.zeros(counts.size, dtype=np.intp)
         np.cumsum(counts[:-1], out=offsets[1:])
         for c in range(n_channels):
-            # `pixel_positions` are flat positions within the tile (see `_group_tile`). The image, cut to the
-            # same tile, is flattened in the same C order as the mask, so this gathers the values of the
+            # `pixel_positions` are flat positions within the tile (see `_group_tile`). The image, stitched to
+            # the same tile, is flattened in the same C order as the mask, so this gathers the values of the
             # owned pixels: value i belongs to instance `instance_index[i]`.
             values = image[c][pixel_positions]
             n_valid = counts

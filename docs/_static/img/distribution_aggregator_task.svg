@@ -1359,7 +1359,7 @@ L 563.112 245.016
     </g>
    </g>
    <g id="text_25">
-    <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #666666" x="48.348" y="153.602166" transform="rotate(-0 48.348 153.602166)">deviations from the median, sorted again</text>
+    <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #666666" x="48.348" y="153.602166" transform="rotate(-0 48.348 153.602166)">deviations from the median, drawn in ascending order</text>
    </g>
    <g id="legend_2">
     <g id="line2d_38">
