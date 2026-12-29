@@ -1491,7 +1491,7 @@ Decisions, taken 2026-12-23:
       1.0 s on the tiles and 14.9 s with `method="histogram"`. A path forced by `method` gives no
       warning. The estimate takes the item size of the image instead of 4 bytes: 21 bytes plus one
       value per pixel of the tile.
-- [ ] Decided 2026-12-29: a table of the path per case (dtype, number of instances, size of the largest
+- [x] Decided 2026-12-29: a table of the path per case (dtype, number of instances, size of the largest
       tile, `depth`) goes into the class docstring and `aggregation.md`, with the docs
       below, after the measurements, as they may change the rule.
 - [x] Decided 2026-12-29: no histograms for 64-bit images. float64 images are not expected in practice,
@@ -1652,12 +1652,14 @@ Tasks:
       the tiles and 0.06 to 0.07 s with histograms, uint8 and int8 0.31 to 0.38 s and 0.04 to 0.08 s.
       So only the rule for 16 bits changed.
 
-- [ ] Docs, after the measurements. Changed 2026-12-29: the histograms get a small page of their own in
+- [x] Docs, after the measurements. Changed 2026-12-29: the histograms get a small page of their own in
       `docs/development/`, with the drawings, not a section of `aggregation.md`, which stays the page
       of the tiles; each links to the other. `aggregation.md` and the class docstring get the table of
       the path per case. In [Limitations](#limitations), the bullets that concern only the tiles say
       so; the notes of section 3 on labels whose instances cover large parts of the image name the
-      exception.
+      exception. Done 2026-12-29: the page, `docs/development/histograms.md`, on the small mask of
+      `aggregation.md`, and the links; the table, in the class Notes and in the section "Tiles or
+      histograms" of `aggregation.md`; Limitations and the notes of section 3.
 
 Tests:
 
@@ -1743,9 +1745,13 @@ Docstring:
 
 - [ ] The supported features, the `"q<value>"` rule, the column names, and `nan_policy`.
 - [ ] Notes: what each policy gives, that label 0 is background, and that under `"omit"` `sum` covers
-      only the valid pixels. Distribution features read the image a second time. A task reads the
-      bounding boxes of the instances it owns, so labels whose instances cover large parts of the
-      image, such as tissue regions, make one task read those parts whole.
+      only the valid pixels. Distribution features read the image a second time, or, for images of 32
+      bits that take the histograms, two to six times more. On the tiles, a task reads the bounding boxes of
+      the instances it owns, so labels whose instances cover large parts of the image, such as tissue
+      regions, make one task read those parts whole. The exception: images of 32 bits or less take
+      the histograms for such labels, chunk by chunk, up to 341 instances for images of 16 and 32
+      bits. So the note holds for images of 64 bits, such as float64, and for more instances than
+      that.
 
 Tests, in [`test_add_feature_matrix.py`](../../src/harpy/_tests/test_table/test_add_feature_matrix.py)
 and [`test_add_feature_matrix_storage.py`](../../src/harpy/_tests/test_table/test_add_feature_matrix_storage.py):
@@ -1827,7 +1833,7 @@ In this order, running the focused tests of each step:
        decisions are confirmed, before section 3: cells, the main use of sections 3 and 4, run on
        the tiles. Two of its Open items stay open: the number of tasks with many channel chunks,
        and where the traffic between workers goes.
-7. [ ] [Histograms instead of tiles](#histograms-instead-of-tiles-for-images-of-32-bits-or-less),
+7. [x] [Histograms instead of tiles](#histograms-instead-of-tiles-for-images-of-32-bits-or-less),
        before section 3, so that the notes of sections 3 and 4 describe both paths once, and their
        tests, which compare with `DistributionAggregator`, run on both.
 8. [ ] Section 3: `add_feature_matrix`.
@@ -1838,24 +1844,34 @@ In this order, running the focused tests of each step:
 
 ## Limitations
 
-- Distribution statistics read the image a second time, and the labels twice more: quantiles
-  cannot be merged from per-chunk partial results.
-- `DistributionAggregator` has no per-task byte budget, unlike `max_task_bytes` of
-  `MomentAggregator`. A task holds its tile for every channel of one image chunk, so the
-  channel chunking of the image sets its memory.
-- A task receives whole the chunks of which its tile has the largest piece, usually its own chunk
-  only, and of the other chunks its tile overlaps the cut: the copies of the pieces of every tile
-  that uses that cut, not only its own. Its peak memory is those, and a copy of the tile stitched
-  from them, not the tile alone. When the instances are large for the chunks, the guard gives
+- Distribution statistics read the image a second time, and the labels twice more, for the bounding
+  boxes and for the statistics, as they do not come from the pass of `MomentAggregator`. With
+  histograms, images of 32 bits are read once per pass, two to six times, and so are the labels. A
+  pass split into several bundles reads the labels, and the image chunks that several bundles need,
+  once per bundle.
+- Tiles only: a task has no byte budget, unlike the tasks of `MomentAggregator`, which has
+  `max_task_bytes`. A task holds its tile for every channel of one image chunk, so the channel
+  chunking of the image sets its memory. With histograms, the counts of a task stay within 256 MiB,
+  but the chunks it receives come on top.
+- Tiles only: a task receives whole the chunks of which its tile has the largest piece, usually its
+  own chunk only, and of the other chunks its tile overlaps the cut: the copies of the pieces of
+  every tile that uses that cut, not only its own. Its peak memory is those, and a copy of the tile
+  stitched from them, not the tile alone. When the instances are large for the chunks, the guard gives
   every tile that needs a chunk the chunk whole, as before the cuts. The class Notes count them
   since 2026-12-28; from 2026-12-23 they gave every chunk the tile overlaps, whole, and before
   that the tile alone.
-- With `depth` not exposed, an instance with a large bounding box is read whole by one task. For
-  labels whose instances are scattered over the image, such as pixel-cluster labels, that is the
-  whole image. This applies only when distribution statistics are requested; pixel clustering uses
-  `mode="sum"`.
-- `nan_policy="raise"` raises only after the pass over the image. `aggregate_stats_lazy` raises from
-  a task, naming the instances of one tile only, and logs nothing.
+- Tiles only: with `depth` not exposed, an instance with a large bounding box is read whole by one
+  task. For labels whose instances are scattered over the image, such as pixel-cluster labels, that
+  is the whole image. Since the histograms, this is left for images of 64 bits, and for more
+  instances than fit in a task, 341 for images of 16 and 32 bits. It applies only when distribution
+  statistics are requested; pixel clustering uses `mode="sum"`.
+- Images of 16 and 32 bits with more than 341 instances and a tile over the budget take the tiles
+  under `"auto"`, with a warning. The `hp.tb` functions expose neither `method` nor
+  `depth`, so their users can only follow its advice on the chunks of the labels.
+- `nan_policy="raise"` raises only after the pass over the image, or, for images of 32 bits with
+  histograms, after the first pass. `aggregate_stats_lazy` logs nothing. It raises from a task, which
+  names the instances of one tile only, or with histograms those of one chunk of channels; for images
+  of 32 bits with histograms it raises when it is called.
 - An `hp.tb` call that runs both aggregators on an image with NaN pixels logs one message per
   aggregator.
 - `hp.tb.aggregate_image` records no `nan_policy`, so `append=True` can join rows computed under
@@ -2871,3 +2887,22 @@ In this order, running the focused tests of each step:
   instance without a pixel in its tile under `depth`, which gets NaN without a message, only the
   `truncated` flag. Not tested: the values of instances that `depth` truncates, and int64 and
   uint64 images; the reviewer found both correct.
+
+- 2026-12-29: [Histograms instead of tiles](#histograms-instead-of-tiles-for-images-of-32-bits-or-less),
+  which completes step 7 of the [Implementation order](#implementation-order). What was built, where it
+  differs from the plan, and the measurements are in that section; in short:
+  - `DistributionAggregator` counts images of 32 bits or less in histograms, in one pass for images of
+    16 bits or less and in two to six for images of 32 bits. The results equal those of the tiles.
+  - The rule of `"auto"` changed after the measurements: images of 16 bits follow the rule of 32 bits,
+    not of 8 bits. The path taken and the reason are logged, with a warning when the tiles are taken
+    although the largest is over the budget.
+  - `test_reference.py` compares the histograms with scipy and NumPy too, now also for bool, int8 and
+    uint32 images, for an instance with infinite values, and for a pass split into several bundles.
+  - The bool images showed an older defect in `MomentAggregator`: `"max"` was always True for them, as
+    the merge started from a value that no bool can exceed. It is fixed.
+  - Images and masks in another byte order than that of the machine are converted in the constructor of
+    both aggregators; the MAD of a big-endian image failed in numba before.
+  - Docs: the page `docs/development/histograms.md`; the table of the path per case, in the class Notes
+    and in `aggregation.md`, checked row by row against `choose_path`; which
+    [Limitations](#limitations) concern only the tiles; and `moments.md`, which said that the
+    histograms would share `_tree_reduce`.
