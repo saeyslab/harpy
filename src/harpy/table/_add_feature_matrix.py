@@ -14,7 +14,7 @@ from spatialdata import SpatialData
 from spatialdata.models import TableModel
 
 from harpy._storage._anndata import _matrix_format, _MissingAnnDataElement, _read_anndata_element
-from harpy.image._image import _get_translation, _precondition, get_dataarray
+from harpy.image._image import _get_translation, _precondition, _resolve_channels, get_dataarray
 from harpy.table._metadata import (
     _ADD_FEATURE_MATRIX_SOURCE_KIND,
     _COORDINATE_SYSTEM_FIELD,
@@ -815,47 +815,6 @@ def _compute_pair_feature_frame(
     return pair_frame, ordered_columns, source_channels
 
 
-def _resolve_channels(
-    image,
-    channels: int | str | list[int] | list[str] | None,
-) -> tuple[list[str], list[int]]:
-    available_channels = list(image.c.data)
-    if channels is None:
-        indices = list(range(len(available_channels)))
-    else:
-        requested = _make_list(channels)
-        indices = []
-        seen: set[int] = set()
-        string_to_index = {str(name): index for index, name in enumerate(available_channels)}
-        for channel in requested:
-            if isinstance(channel, (int, np.integer)) and not isinstance(channel, bool):
-                if channel < 0 or channel >= len(available_channels):
-                    raise ValueError(
-                        f"Channel index '{channel}' is out of range for image element '{image.name}'. "
-                        f"Available indices are 0 through {len(available_channels) - 1}."
-                    )
-                index = int(channel)
-            else:
-                channel_key = str(channel)
-                if channel_key not in string_to_index:
-                    raise ValueError(
-                        f"Channel '{channel}' was not found in image element '{image.name}'. "
-                        f"Available channels are {[str(name) for name in available_channels]}."
-                    )
-                index = string_to_index[channel_key]
-
-            if index in seen:
-                continue
-            seen.add(index)
-            indices.append(index)
-
-    if not indices:
-        raise ValueError("At least one channel must be selected when requesting intensity-derived features.")
-
-    channel_names = [_format_channel_name(available_channels[index], index=index) for index in indices]
-    return channel_names, indices
-
-
 def _prepare_raster_arrays(
     image_array,
     labels_array,
@@ -996,9 +955,3 @@ def _compute_regionprops_feature_frame(
     result = frame.loc[:, [instance_key, *features]].copy()
     result[instance_key] = result[instance_key].astype(int, copy=False)
     return result
-
-
-def _format_channel_name(channel_name: object, index: int) -> str:
-    if channel_name is None:
-        return f"channel_{index}"
-    return str(channel_name)

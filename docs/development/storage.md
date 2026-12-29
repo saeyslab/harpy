@@ -40,10 +40,16 @@ For where metadata lives and which data it describes, see
   calls these chunks, as in `X.chunks`.
 - **Stored chunk:** a separately compressed piece of a Zarr array on disk, which
   Zarr decompresses whole whenever any part of it is read.
+- **Shard:** in Zarr v3, a group of whole stored chunks stored as one object,
+  with an index of where each chunk sits. Zarr reads single chunks of a shard
+  through that index, but writes a shard whole.
+- **Write unit:** what Zarr writes as one object: a shard, or a stored chunk in
+  an array without shards (Zarr v2, or AnnData's `auto_shard_zarr_v3` setting
+  off).
 - **Input block:** a block of a Dask array passed to a writer. Its layout comes
-  from the caller and may split columns or stored chunks.
+  from the caller and may split columns or write units.
 - **Write block:** a block as it is written to Zarr, in one step. A write block
-  that covers only part of a stored chunk makes Zarr read and rewrite that chunk.
+  that covers only part of a write unit makes Zarr read and rewrite that unit.
 
 ## `X` in memory and on disk
 
@@ -182,18 +188,28 @@ Callers pass the value's position in the AnnData table as `logical_path`,
 because staged paths need not be logical ones:
 {func}`write_table_components <harpy.tb.io.write_table_components>` stages
 components as `component-N`. The writer uses it to choose the stored layout.
-Dense matrices are stored in row-only chunks of 4 MiB, and sparse matrices in
-chunks of 524,288 entries per array, at most 4 MiB each. Both are fixed, and
-deliberately much smaller than the read blocks of about `array.chunk-size`,
-which combine whole stored chunks. Everything else keeps AnnData's defaults.
-Dense matrices are stored without shards for now
-([#270](https://github.com/saeyslab/harpy/issues/270)): with AnnData 0.13, Zarr's
-automatic shards held one row-only chunk each. Everything else follows
-AnnData's `auto_shard_zarr_v3` setting, on by default since AnnData 0.13. The
-comment at
-`_STORED_CHUNK_BYTES` explains the difference from Dask's `array.chunk-size`
-and from Zarr's default. The docstring of
-`_write_anndata_element` gives the rules and the helpers that apply them.
+Dense matrices are stored in row-only chunks of 4 MiB, grouped into shards of
+128 MiB, and sparse matrices in chunks of 524,288 entries per array, at most
+4 MiB each, grouped into shards of 32 chunks, at most 128 MiB each. These sizes
+are fixed. The chunks are small because Zarr decompresses a chunk whole:
+reading a few rows costs at most one 4 MiB chunk. Computations still get large
+blocks of about `array.chunk-size`: dense blocks combine whole chunks or whole
+shards, while sparse blocks cut through them at row (CSR) or column (CSC)
+boundaries, which costs only a shared chunk at each block's edges. Shards follow
+AnnData's `auto_shard_zarr_v3` setting, on by default since AnnData 0.13: with
+it off, and in Zarr v2 stores, matrices have no shards. Everything else keeps
+AnnData's defaults, including its automatic shards.
+
+Each write unit is written once. Dense Dask inputs are rechunked into write
+blocks of whole shards, or of whole chunks without shards, and dense matrices
+in memory are written one shard at a time: written whole, Zarr would encode up
+to its `async.concurrency` shards at once. Sparse matrices, from memory or from
+Dask, go through Harpy's own writer, which keeps values in memory until they
+fill a whole unit (`_write_sparse_in_units`). The comments at
+`_STORED_CHUNK_BYTES` and `_STORED_SHARD_BYTES` explain the sizes and how they
+differ from Dask's `array.chunk-size` and from Zarr's default. The docstring of
+`_write_element_with_layout` gives the rules, the helpers that apply them and
+one exception for Zarr v2 stores.
 
 This helper does not create a workspace, publish paths, retain backups or
 automatically read the result. The caller supplies the target group, normally
@@ -406,13 +422,16 @@ the values and meaning of the lazy readers (see the table-reader contract
 below). The existing matrix is read as
 {func}`read_table <harpy.tb.io.read_table>` reads it, and the same
 settings size the values Harpy splits into blocks itself: matrices in memory or
-backed by Zarr, and new matrices requiring unselected rows. `"storage"` only
-applies to dense matrices in storage and behaves like `"auto"` otherwise. Dask
-inputs keep their blocks; merging may lazily repartition a working view without
-changing supplied arrays. When only some regions are selected, the output keeps
-the existing matrix's blocks. When all observations are supplied, it instead
-keeps the prepared input's blocks, even when updating an existing entry.
-Neither setting specifies on-disk chunk sizes.
+backed by Zarr, and new matrices requiring unselected rows. With `"auto"`, the
+dense blocks Harpy sizes itself are rounded as lazy reads round them, but
+against the layout the writer will choose, so that from one shard up they are
+written without rechunking (`_block_length`). `"storage"` only applies to dense
+matrices in storage and behaves like `"auto"` otherwise. Dask inputs keep their
+blocks; merging may lazily repartition a working view without changing
+supplied arrays. When only some regions are selected, the output keeps the
+existing matrix's blocks. When all observations are supplied, it instead keeps
+the prepared input's blocks, even when updating an existing entry. Neither
+setting changes the stored chunks or shards.
 
 Memory may include identity columns, requested metadata, active chunks and
 caller-supplied computations. Inputs are not modified. The function returns
@@ -708,8 +727,10 @@ both `"auto"` by default. Neither changes disk storage or backed/eager reads.
   with; `_sparse_block_length` explains why that stays cheap.
 - Dense blocks are whole rows, the layout {doc}`scanpy <scanpy:index>` and
   {doc}`rapids-singlecell <rapids_singlecell:index>` require, built from whole
-  stored chunks so that no stored chunk is split. `"storage"` keeps the stored
-  chunks instead. `_dense_lazy_chunks` documents the sizing rule.
+  shards, or from whole stored chunks when not even one shard fits, so that no
+  stored chunk is split. `"storage"` gives one block per stored shard, or per
+  stored chunk without shards, instead. "How dense lazy blocks are sized" below
+  shows the rule; `_dense_lazy_chunks` implements it.
 
 `array.chunk-size` is read when the lazy arrays are built. Tables reopened by
 {func}`add_table <harpy.tb.io.add_table>`,
@@ -717,8 +738,8 @@ both `"auto"` by default. Neither changes disk storage or backed/eager reads.
 regional adapter use the same
 defaults. The regional writer reads existing matrices with its own
 `sparse_chunks` and `dense_chunks`, by default the same as these readers. The
-merged result is written like any other matrix, in Harpy's stored chunks, so the
-stored layout of an older target changes.
+merged result is written like any other matrix, in Harpy's stored chunks and
+shards, so the stored layout of an older target changes.
 
 Lazy reads of matrices from a local store are registered by their Dask name, so
 that a table write-back can recognise matrices not changed since they were read;
@@ -760,6 +781,117 @@ backed handles depend on their source paths: they are **not immutable snapshots*
 after overwriting backing data; downstream operations may materialize matrices.
 None of these readers writes, publishes or restores data. Use permanent backing
 paths for installed objects, as described below.
+
+#### How dense lazy blocks are sized
+
+Lazy reads size the blocks of a dense matrix in two steps: the mode sets how
+many rows a block requests, and those rows are rounded down to the stored
+layout, its shards or stored chunks (see Terminology). `"auto"` takes its
+target from Dask's `array.chunk-size`, the memory one block should hold; the
+setting plays no part with an integer or `"storage"`, and nothing on disk
+depends on it. The rule at a glance, also at the top of the docstring of
+`_dense_lazy_chunks`:
+
+```text
+              step 1: requested rows      step 2: rounded down to                 blocks span
+  "storage"   -                           -  (one block per stored shard,         the stored layout
+                                             or per chunk without shards)         (may split columns)
+  "auto"      rows that fit in            whole shards if >= 1 shard fits,        all columns
+              array.chunk-size            otherwise whole stored (inner) chunks
+                                          (>= 1 chunk; 4 MiB for Harpy's matrices)
+  integer     the integer                 whole stored (inner) chunks             all columns
+                                          (>= 1 chunk)
+
+  Step 1 sets the memory per task (the user's setting); step 2 aligns it with the
+  stored layout (the store's). A block holds more than the requested rows only
+  when one stored (inner) chunk does.
+```
+
+**Rounding to whole shards.** When the requested rows hold at least one shard,
+`"auto"` rounds them down to whole shards. Take a float32 matrix with 2,000
+columns, 8,000 bytes per row, written by Harpy: stored chunks of 524 rows
+(4 MiB) in shards of 16,768 rows (32 chunks, 128 MiB). An `array.chunk-size` of
+200 MiB requests 26,214 rows, which round down to one shard. Drawn to scale, 14
+characters per shard; the dashed line is the request, and the last row shows
+the write blocks of Harpy's writer when the matrix is written back:
+
+```text
+shards, 128 MiB each      |   shard 0   |   shard 1   |   shard 2   |   shard 3   |
+"auto": 200 MiB requested |- - - - - - - - - - -|
+  rounded down to shards  |   block 0   |   block 1   |   block 2   |   block 3   |
+write blocks              |   write 0   |   write 1   |   write 2   |   write 3   |
+```
+
+The read blocks are the write blocks, so each shard is written once, as it was
+read. At Dask's default of 128 MiB, the target is exactly one shard of Harpy's
+matrices, because the shard size was chosen to match that default.
+
+**Rounding to whole stored chunks.** When the requested rows hold no whole
+shard, a block of whole shards would exceed the request. `"auto"` then aligns
+with the next smaller unit of the stored layout instead, whole stored chunks,
+at least one: the best alignment with the stored layout that stays within the
+request. This happens for Harpy's matrices when `array.chunk-size` is set below
+128 MiB, for stores written by other tools with shards larger than the target,
+and always for arrays without shards (Zarr v2, or `auto_shard_zarr_v3=False`).
+For the same matrix, an `array.chunk-size` of 90 MiB requests 11,796 rows,
+22.5 chunks, which round down to 22 chunks: 11,528 rows. Drawn to scale,
+2 characters per chunk:
+
+```text
+shards, 128 MiB each      |                            shard 0                            |      shard 1
+chunks, 4 MiB each        | | | | | | | | | | | | | | | | | | | | | | | | | | | | | | | | | | | | | | | | |
+"auto": 90 MiB requested  |- - - - - - - - - - - - - - - - - - - - - - |
+  rounded down to chunks  |                  block 0                  |              block 1
+write blocks              |                            write 0                            |      write 1
+```
+
+Reading keeps the benefit of the alignment: Zarr reads each block's chunks
+through the shard index, and no chunk is decompressed twice. Writing does not:
+the blocks no longer line up with the shards, so the writer splits and merges
+them into whole shards. Here, write 0 takes all of block 0 and the first 5,240
+rows of block 1, which become the last 10 inner chunks of shard 0. Integers
+always round to whole stored chunks, so
+their blocks line up with the shards only when they are a whole number of
+shards, such as `dense_chunks=33_536` here.
+
+**Why `"auto"` does not go straight to the shards.** Whoever wrote the store
+chose them, so they are a poor answer to how much memory one task should hold.
+A matrix Harpy wrote has 128 MiB shards, a matrix AnnData wrote from memory can
+have shards of several hundred MiB that split the columns, and a Zarr v2 store
+has none. With blocks equal to shards, the memory per task would depend on who
+wrote the store, and `array.chunk-size` would have no effect. `"storage"` gives
+those blocks to callers that want them.
+
+The flowchart sums up the path of each mode, through to Harpy's writer when the
+matrix is written back. For a Zarr v2 store, or with
+`auto_shard_zarr_v3=False`, the writer aligns its write blocks to whole chunks
+instead of shards.
+
+```mermaid
+flowchart TD
+    start(["Lazy read of a dense matrix<br/>(read_table, read_zarr, regional writers)"]) --> mode{"dense_chunks"}
+    mode -- "'auto' (default)" --> target["Target: Dask's array.chunk-size,<br/>read once, when the lazy array is built<br/>(128 MiB unless the user set it)"]
+    target --> requested["Requested rows =<br/>target ÷ bytes per row"]
+    requested --> fits{"Requested rows hold<br/>at least one shard?"}
+    fits -- yes --> shards["Round down to whole shards"]
+    fits -- "no, or not sharded" --> chunks["Round down to whole chunks,<br/>at least one"]
+    mode -- "an integer" --> integer["Requested rows = the integer"]
+    integer --> chunks
+    mode -- "'storage'" --> stored["One block per shard,<br/>or per chunk if not sharded"]
+    shards --> lazy["read_elem_lazy(element, chunks=(rows, -1)):<br/>Dask blocks of that many rows, all columns.<br/>Nothing is read from disk yet"]
+    chunks --> lazy
+    stored --> lazy_stored["read_elem_lazy(element, chunks=stored shape):<br/>one block per shard or chunk, which may split<br/>columns in stores written by other tools"]
+    lazy_stored --> written
+    lazy --> written{"Written back<br/>by Harpy?"}
+    written -- no --> compute(["Each task reads and<br/>computes one block"])
+    written -- yes --> whole{"_rechunk_to_write_blocks:<br/>blocks of whole shards?"}
+    whole -- yes --> as_is["Written as they are"]
+    whole -- "no: smaller, and a whole<br/>fraction of a shard" --> merge["Merged up to one shard"]
+    whole -- "no: otherwise" --> split["Split and merged into whole shards:<br/>a write block takes pieces<br/>of two or more read blocks"]
+    as_is --> disk[("On disk: 4 MiB chunks in 128 MiB shards,<br/>from Harpy's constants, whatever the read")]
+    merge --> disk
+    split --> disk
+```
 
 ### Reading a SpatialData store with selected tables
 

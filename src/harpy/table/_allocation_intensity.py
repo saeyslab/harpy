@@ -310,12 +310,13 @@ def aggregate_image(
             if _prefix != "count":
                 rename_columns(_df, prefix=_prefix)
             else:
-                _df.rename(columns={0: instance_size_key}, inplace=True)
+                _df.columns = [instance_size_key if _name == 0 else _name for _name in _df.columns]
         # merge
         df_obs = reduce(lambda left, right: pd.merge(left, right, how="inner", on=instance_key), df_obs)
 
     _cells_id = df_X[instance_key].values
-    channel_intensities = df_X.drop([instance_key], axis=1).values
+    # A copy, so that the table's matrix is writable: under copy-on-write, pandas returns read-only views.
+    channel_intensities = df_X.drop([instance_key], axis=1).to_numpy(copy=True)
 
     channels = list(map(str, channels))
     var = pd.DataFrame(index=channels)
@@ -338,7 +339,8 @@ def aggregate_image(
     if calculate_center_of_mass:
         # center of the cells, (z, y, x), in the row order of df_X, without background
         df_center = dfs[-1]
-        coordinates = df_center[df_center[instance_key] != 0].drop(columns=[instance_key]).to_numpy()
+        # A copy, as it is changed in place below: under copy-on-write, pandas returns read-only views.
+        coordinates = df_center[df_center[instance_key] != 0].drop(columns=[instance_key]).to_numpy(copy=True)
         coordinates += np.array([0, t1y, t1x])  # we account for possible translation in y and x
         # swap y and x, because adata.obsm["SPATIAL"] requires x,y.
         coordinates[:, [-2, -1]] = coordinates[:, [-1, -2]]
@@ -348,15 +350,11 @@ def aggregate_image(
 
     # merge the obs
     if obs_stats_funcs:
-        adata.obs.reset_index(inplace=True)
         df_obs = df_obs[df_obs[instance_key] != 0]
         assert adata.obs.shape[0] == df_obs.shape[0], "Number of observations in `adata.obs` and `df_obs` do not match."
-        adata.obs = adata.obs.merge(
-            df_obs,
-            on=[instance_key],
-            how="inner",
+        adata.obs = (
+            adata.obs.reset_index().merge(df_obs, on=[instance_key], how="inner").set_index(cell_index_name, drop=True)
         )
-        adata.obs.set_index(cell_index_name, inplace=True, drop=True)
 
     if append:
         region = []

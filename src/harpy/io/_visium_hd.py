@@ -75,7 +75,7 @@ def visium_hd(
         adata.var_names_make_unique()
 
         _old_instance_key = sdata[table_name].uns[TableModel.ATTRS_KEY][TableModel.INSTANCE_KEY]
-        adata.obs.rename(columns={VisiumHDKeys.REGION_KEY: region_key, _old_instance_key: instance_key}, inplace=True)
+        adata.obs = adata.obs.rename(columns={VisiumHDKeys.REGION_KEY: region_key, _old_instance_key: instance_key})
         adata.uns.pop(TableModel.ATTRS_KEY)
         adata = TableModel.parse(
             adata,
@@ -95,7 +95,7 @@ def visium_hd(
             adata.obs.set_index(VisiumHDKeys.INSTANCE_KEY).loc[sdata[shapes_name].index, instance_key].values
         )
         if VisiumHDKeys.INSTANCE_KEY in adata.obs.columns:
-            adata.obs.drop(columns=VisiumHDKeys.INSTANCE_KEY, inplace=True)
+            adata.obs = adata.obs.drop(columns=VisiumHDKeys.INSTANCE_KEY)
         sdata[shapes_name].index.name = instance_key
 
         del sdata[table_name]

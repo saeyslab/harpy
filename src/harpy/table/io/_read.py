@@ -70,14 +70,22 @@ def read_table(
         integer give blocks of whole rows, spanning all other axes, the layout
         :doc:`scanpy <scanpy:index>` and
         :doc:`rapids-singlecell <rapids_singlecell:index>` expect for lazy
-        matrices. Their number of rows is the largest multiple of the stored
-        row chunk size that does not exceed the requested rows, and at least
-        one stored chunk. ``"auto"`` requests the rows that fit in Dask's
-        ``array.chunk-size`` setting, as for ``sparse_chunks``; an integer
-        requests that number of rows. A block therefore never splits a stored
-        chunk; when one stored chunk exceeds the target, a block is that chunk.
-        ``"storage"`` keeps the stored chunks. String arrays always keep their
-        stored chunks. Ignored for sparse matrices and other modes.
+        matrices. ``"auto"`` requests the rows that fit in Dask's
+        ``array.chunk-size`` setting, as for ``sparse_chunks``, and rounds them
+        down to whole stored shards when at least one fits, otherwise to whole
+        stored chunks. An integer requests that number of rows and rounds it
+        down to whole stored chunks. A block therefore never splits a stored
+        chunk; when one stored chunk exceeds the request, a block is that
+        chunk. ``"storage"`` gives one block per stored shard, or per stored
+        chunk when the array has no shards. String arrays always get one block
+        per stored shard or chunk. Ignored for sparse matrices and other modes.
+
+        Matrices written by Harpy have stored chunks of about 4 MiB in shards
+        of about 128 MiB, so with Dask's default ``array.chunk-size``,
+        ``"auto"`` gives one shard per block. Harpy's writers write whole
+        shards, so blocks of whole shards are written back without
+        rechunking; an integer gets there only when it is a whole number of
+        shards.
 
     Returns
     -------

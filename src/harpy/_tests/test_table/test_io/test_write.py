@@ -516,6 +516,8 @@ def test_end_to_end_csr_write_lazy_read_and_scanpy_pca(make_table_io_store, monk
     # Writes store each array of a sparse matrix in chunks of _STORED_CHUNK_BYTES
     # // 8 entries (_choose_sparse_stored_chunks): 256 bytes give 32 entries.
     monkeypatch.setattr(anndata_storage, "_STORED_CHUNK_BYTES", 256)
+    # Shards of four chunks: sparse shards are not capped at the matrix size.
+    monkeypatch.setattr(anndata_storage, "_STORED_SHARD_BYTES", 4 * 256)
     path = make_table_io_store()
     rng = np.random.default_rng(0)
     values = rng.normal(size=(40, 30)) * (rng.random((40, 30)) < 0.3)
@@ -523,8 +525,10 @@ def test_end_to_end_csr_write_lazy_read_and_scanpy_pca(make_table_io_store, monk
     obs = pd.DataFrame(index=[f"c{i}" for i in range(40)])
     var = pd.DataFrame(index=[f"g{i}" for i in range(30)])
     write_table(path, table_name="sparse", adata=AnnData(X=in_memory_counts, obs=obs, var=var))
-    # The lazy component's first block holds a single row. AnnData writes that
-    # block first, and its size must not decide the chunks of the whole matrix.
+    # The lazy component's first block holds a single row, 10 values. A layout derived
+    # from that block, as AnnData's own Dask writer derives its defaults, would hold only
+    # those, but Harpy's chunk length does not depend on the matrix: the component gets
+    # the same chunks as X (checked below).
     meta = sparse.csr_matrix((0, 0), dtype=in_memory_counts.dtype)
     lazy_counts = da.concatenate(
         [

@@ -240,9 +240,9 @@ def _write_aggregation_table(
         feature_axis=expression_axis,
     )
     log.info(f"Writing AnnData '.X' to staged table at '{staging_table_path / 'X'}'.")
-    # AnnData recognizes this as a Dask array with CSR chunks. Its sparse
-    # writer computes and appends one row chunk at a time: this bounds memory,
-    # but the ordered CSR append serializes the chunk writes.
+    # A Dask array with CSR blocks. Harpy's sparse writer (_write_sparse_in_units)
+    # computes its blocks a batch at a time and writes whole shards in order: memory
+    # stays bounded, each shard is written once, and the writes run one after another.
     _write_anndata_element(staging_group, ("X",), expression, logical_path=("X",), create_parents=False)
     log.info(f"Finished writing AnnData '.X' to staged table at '{staging_table_path / 'X'}'.")
     for key, feature_axis in non_expression_class_matrix_axes:

@@ -10,6 +10,7 @@ from numpy.typing import NDArray
 from spatialdata import SpatialData
 from spatialdata.transformations import Affine, Identity, Scale
 
+from harpy._spatial_bounds import SpatialBounds, _xy_crd_tuple
 from harpy.points._points import add_points
 from harpy.utils._keys import _GENES_KEY
 
@@ -178,7 +179,7 @@ def read_transcripts(
     delimiter: str = ",",
     header: int | None = None,
     comment: str | None = None,
-    crd: tuple[int, int, int, int] | None = None,
+    crd: SpatialBounds | tuple[float, float, float, float] | None = None,
     to_coordinate_system: str = "global",
     to_micron_coordinate_system: str | None = None,
     filter_gene_names: str | list[str] | None = None,
@@ -243,7 +244,9 @@ def read_transcripts(
         This parameter must be a single character.
         Ignored if `path_count_matrix` is a `.parquet` file.
     crd
-        The coordinates (in pixels) for the region of interest in the format (xmin, xmax, ymin, ymax).
+        The region of interest, in pixels, as :class:`harpy.SpatialBounds`, for example
+        `hp.SpatialBounds(x=(xmin, xmax), y=(ymin, ymax))`. A tuple (xmin, xmax, ymin, ymax) is also accepted.
+        Transcripts with `xmin <= x < xmax` and `ymin <= y < ymax` are kept. z bounds are not supported.
         If `None`, all transcripts are considered.
     to_coordinate_system
         Intrinsic pixel coordinate system to which `output_points_name` will be added.
@@ -261,11 +264,14 @@ def read_transcripts(
     ------
     ValueError
         If `pixel_size` is not `None`, and `transform_matrix` is not equal to the identity matrix.
+    ValueError
+        If `crd` has z bounds or invalid bounds.
 
     Returns
     -------
     The updated SpatialData object containing the transcripts.
     """
+    crd = _xy_crd_tuple(crd, function="harpy.io.read_transcripts")
 
     def _read_parquet_file(path_count_matrix):
         try:

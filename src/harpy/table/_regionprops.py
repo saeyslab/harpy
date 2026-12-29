@@ -292,15 +292,11 @@ def _calculate_regionprop_features(
     # rename centroid, if calculated
     if "centroid-0" in cell_props.columns and "centroid-1" in cell_props.columns:
         if "centroid-2" in cell_props.columns:
-            cell_props.rename(
-                columns={"centroid-0": "centroid_z", "centroid-1": "centroid_y", "centroid-2": "centroid_x"},
-                inplace=True,
+            cell_props = cell_props.rename(
+                columns={"centroid-0": "centroid_z", "centroid-1": "centroid_y", "centroid-2": "centroid_x"}
             )
         else:
-            cell_props.rename(
-                columns={"centroid-0": "centroid_y", "centroid-1": "centroid_x"},
-                inplace=True,
-            )
+            cell_props = cell_props.rename(columns={"centroid-0": "centroid_y", "centroid-1": "centroid_x"})
 
     return cell_props
 

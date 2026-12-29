@@ -440,7 +440,7 @@ def _annotate_celltype_iter(
     for column in marker_genes.columns:
         if column in adata.obs.columns:
             log.info(f"Column '{column}' already a column in '.obs'. Removing.")
-            adata.obs.drop(column, axis=1, inplace=True)
+            adata.obs = adata.obs.drop(column, axis=1)
 
     adata, _ = _annotate_celltype_weighted(
         adata,
@@ -500,12 +500,9 @@ def _annotate_celltype_iter(
         df = pd.concat(mean_per_ct, axis=1)
         next_mean = df.mean(axis=1)
         if f"{celltype_column}_previous" in adata.obs.columns:
-            adata.obs.drop(columns=[f"{celltype_column}_previous"], inplace=True)
+            adata.obs = adata.obs.drop(columns=[f"{celltype_column}_previous"])
 
-        adata.obs.rename(
-            columns={celltype_column: f"{celltype_column}_previous"},
-            inplace=True,
-        )
+        adata.obs = adata.obs.rename(columns={celltype_column: f"{celltype_column}_previous"})
         adata, scores = _annotate_celltype_weighted(
             adata,
             marker_genes=marker_genes,
@@ -544,8 +541,7 @@ def _annotate_celltype_iter(
             # changes.append(0)
             break
 
-    adata.obs.drop(columns=["own_score_genes_diff_iter"], inplace=True)
-    adata.obs.drop(columns=[f"{celltype_column}_previous"], inplace=True)
+    adata.obs = adata.obs.drop(columns=["own_score_genes_diff_iter", f"{celltype_column}_previous"])
 
     scores.index = adata.obs.index
 

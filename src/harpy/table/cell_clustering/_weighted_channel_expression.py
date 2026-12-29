@@ -98,12 +98,12 @@ def weighted_channel_expression(
 
     if clustering_key.value == ClusteringKey._METACLUSTERING_KEY.value:
         df_intensity = adata_cluster_intensity.uns[clustering_key.value].copy()
-        df_intensity.set_index(clustering_key.value, inplace=True)
+        df_intensity = df_intensity.set_index(clustering_key.value)
         df_intensity.index = df_intensity.index.astype(int)
     elif clustering_key.value == ClusteringKey._CLUSTERING_KEY.value:
         df_intensity = adata_cluster_intensity.to_df().copy()
         df_intensity[clustering_key.value] = adata_cluster_intensity.obs[process_table_intensity.instance_key]
-        df_intensity.set_index(clustering_key.value, inplace=True)
+        df_intensity = df_intensity.set_index(clustering_key.value)
     else:
         raise ValueError(
             f"'clustering_key' should either be {ClusteringKey._METACLUSTERING_KEY} or {ClusteringKey._CLUSTERING_KEY}."

@@ -16,6 +16,7 @@ from spatialdata import SpatialData
 from xarray import DataTree
 
 from harpy.image._image import get_dataarray
+from harpy.image._percentile import _percentile
 
 
 def image_histogram(
@@ -32,7 +33,6 @@ def image_histogram(
     density: bool = False,
     log_y: bool = False,
     percentile_lines: Sequence[float] | None = None,
-    percentile_internal_method: str = "tdigest",
     kind: str = "hist",
     exclude_zeros: bool = True,
     exclude_nan: bool = True,
@@ -81,9 +81,9 @@ def image_histogram(
     log_y
         If ``True``, use a logarithmic scale for the y-axis.
     percentile_lines
-        Percentile values in the interval ``[0, 100]`` to visualize as vertical guide lines.
-    percentile_internal_method
-        Internal Dask method used when computing percentile guide lines.
+        Percentile values in the interval ``[0, 100]`` to visualize as vertical guide lines. The percentiles are
+        exact, as :func:`harpy.im.percentile`: they always exclude NaN, also with ``exclude_nan=False``, and exclude
+        zeros if ``exclude_zeros`` is ``True``. A channel without values left gets no guide lines.
     kind
         Plot kind. Choose between ``"hist"`` for a histogram and ``"ecdf"`` for an empirical cumulative
         distribution plot.
@@ -160,7 +160,6 @@ def image_histogram(
             density=density,
             log_y=log_y,
             percentile_lines=percentile_lines,
-            percentile_internal_method=percentile_internal_method,
             kind=kind,
             exclude_zeros=exclude_zeros,
             exclude_nan=exclude_nan,
@@ -205,7 +204,6 @@ def image_histogram(
             density=density,
             log_y=log_y,
             percentile_lines=percentile_lines,
-            percentile_internal_method=percentile_internal_method,
             kind=kind,
             exclude_zeros=exclude_zeros,
             exclude_nan=exclude_nan,
@@ -233,7 +231,6 @@ def _plot_histogram_for_channel(
     density: bool,
     log_y: bool,
     percentile_lines: Sequence[float] | None,
-    percentile_internal_method: str,
     kind: str,
     exclude_zeros: bool,
     exclude_nan: bool,
@@ -243,8 +240,8 @@ def _plot_histogram_for_channel(
     if kind not in {"hist", "ecdf"}:
         raise ValueError(f"Unknown 'kind': {kind}. Expected one of ['hist', 'ecdf'].")
 
-    array = se.data[se.c.data.tolist().index(channel)].ravel()
-    array = _filter_image_values(array, exclude_zeros=exclude_zeros, exclude_nan=exclude_nan)
+    channel_array = se.data[se.c.data.tolist().index(channel)]
+    array = _filter_image_values(channel_array.ravel(), exclude_zeros=exclude_zeros, exclude_nan=exclude_nan)
 
     if range is None:
         range = tuple(dask.compute(da.nanmin(array), da.nanmax(array)))
@@ -282,11 +279,11 @@ def _plot_histogram_for_channel(
             ax.set_xlim(range)
 
     if percentile_lines is not None:
-        percentile_values = da.percentile(
-            array, q=list(percentile_lines), internal_method=percentile_internal_method
-        ).compute()
-        percentile_values = np.atleast_1d(percentile_values)
+        # Exact percentiles of the channel, which always exclude NaN; counted per chunk, without the filtered array.
+        percentile_values = _percentile([channel_array], list(percentile_lines), exclude_zeros=exclude_zeros)[0]
         for percentile, value in zip(percentile_lines, percentile_values, strict=True):
+            if np.isnan(value):
+                continue  # no values left in the channel: no line to draw
             ax.axvline(value, color=color, linestyle="--", linewidth=1, alpha=0.6)
             ax.text(
                 value,

@@ -165,7 +165,7 @@ def cluster_intensity_heatmap(
         )
     df = sdata.tables[table_name].uns[cluster_key_uns].copy()
     df.index = df[cluster_key]
-    df.drop(cluster_key, axis=1, inplace=True)
+    df = df.drop(cluster_key, axis=1)
     if channels is not None:
         df = df[channels]
 

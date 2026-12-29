@@ -16,7 +16,7 @@ from spatialdata.models.models import ScaleFactors_t
 from spatialdata.transformations import get_transformation
 
 from harpy.image._image import _get_spatial_element, add_image
-from harpy.image._normalize import _nonzero_nonnan_percentile, _nonzero_nonnan_percentile_axis_0
+from harpy.image._percentile import _percentile
 
 
 def pixel_clustering_preprocess(
@@ -32,7 +32,6 @@ def pixel_clustering_preprocess(
     cap_max: float | None = None,
     chunks: str | int | tuple[int, ...] | None = None,
     scale_factors: ScaleFactors_t | None = None,
-    cast_dtype: type | None = np.float32,
     persist_intermediate: bool = True,
     overwrite: bool = False,
 ) -> SpatialData:
@@ -40,6 +39,14 @@ def pixel_clustering_preprocess(
     Preprocess image elements specified in `image_name`. Normalizes and blurs the images based on various percentile and gaussian blur parameters. The results are added to `sdata` as specified in `output_image_name`.
 
     Preprocessing function specifically designed for preprocessing images before using `harpy.im.flowsom`.
+
+    The images are cast to float32 before preprocessing starts, and the preprocessed images are float32.
+
+    The percentiles `p`, `p_sum` and `p_post` are exact, as :func:`numpy.percentile` with its default linear method,
+    and taken over the values that are not zero and not NaN; see :func:`harpy.im.percentile`. With several images,
+    each is the mean of the images' percentiles. They are computed when the function is called, in order, each on the
+    data as preprocessed up to its step, which is computed again for it; the preprocessed images themselves are
+    computed when they are persisted or written.
 
     Parameters
     ----------
@@ -76,9 +83,6 @@ def pixel_clustering_preprocess(
         Set to `False` to write to intermediate zarr store instead, which will reduce ram usage, but will increase computation time slightly.
         Persist or writing to intermediate zarr store is needed, otherwise Dask will not be able to optimize the computation graph for the multiple `image_name` use case.
         Ignored if `sdata` is not backed by a zarr store, or if there is only one element in `image_name`.
-    cast_dtype
-        Image data in `image_name` will be casted to `dtype` before preprocessing starts. If set to None, and input image is of integer type, normalizations will lead to
-        data of type `numpy.float64` due to percentile normalizations, leading to increased memory usage.
     overwrite
         If `True`, overwrites existing data in `output_image_name`.
 
@@ -138,43 +142,30 @@ def pixel_clustering_preprocess(
             # add trivial z dimension for 2D case
             arr = arr[:, None, ...]
             to_squeeze = True
-        if cast_dtype is not None:
-            arr = arr.astype(cast_dtype)
+        arr = arr.astype(np.float32)
         _arr_list.append(arr)
 
     if p is not None:
-        results_arr_percentile = []
-        for _arr in _arr_list:
-            # 1) calculate percentiles (excluding nan and 0 from calculation)
-            arr_percentile = _nonzero_nonnan_percentile_axis_0(_arr, q=p, dtype=_arr.dtype)
-            results_arr_percentile.append(arr_percentile)
-        arr_percentile = da.stack(results_arr_percentile, axis=0)
-        arr_percentile_mean = da.mean(arr_percentile, axis=0)  # mean over all images
-        # arr_percentile_mean has shape (#n_channels,)
-        # for multiple image_name, in ark one uses np.mean( arr_percentile ) as the percentile to normalize
+        # 1) the percentile of each channel, excluding zeros and NaN, averaged over the images, as in ark, where
+        # one uses np.mean(arr_percentile) as the percentile to normalize; shape (#n_channels,)
+        arr_percentile_mean = _mean_percentiles([_channels_of(_arr) for _arr in _arr_list], q=p)
 
     # 2) calculate norm sum percentile for image_name
     # now normalize by percentile (percentile for each channel separate)
     if p is not None:
         for i in range(len(_arr_list)):
-            _arr_list[i] = _arr_list[i] / da.asarray(arr_percentile_mean[..., None, None, None])
+            _arr_list[i] = _arr_list[i] / arr_percentile_mean[..., None, None, None]
 
     # sum over all channels for each image
     _arr_sum_list = []
     for _arr in _arr_list:
         _arr_sum_list.append(da.sum(_arr, axis=0))
-    # norm_sum_percentile = da.percentile(arr_norm_sum.flatten(), q=p_sum)
-    # in ark_analysis, np.quantile is used, which uses 0's for quantile computation, so equivalent would be da.percentile, not sure if we should also use it instead of _nonzeropercentile
+    # in ark_analysis, np.quantile is used, which uses 0's for quantile computation, so equivalent would be a
+    # percentile with zeros; the zeros are excluded here, which feels like a better choice when an image has many.
     if p_sum is not None:
-        results_norm_sum_percentile = []
-        for _arr_sum in _arr_sum_list:
-            # using da.percentile reproduces exactly results of ark, but nonzero_nonnan feels like a better choice (i.e. case where there is a lot of zero in image)
-            # norm_sum_percentile = da.percentile(_arr_sum.flatten(), q=p_sum)
-            norm_sum_percentile = _nonzero_nonnan_percentile(_arr_sum, q=p_sum, dtype=_arr_sum.dtype)
-            results_norm_sum_percentile.append(norm_sum_percentile)
-        # pixel_thresh_val in ark analysis, if multiple images, we take average over all norm_sum_percentile for all images, and we use that value later on.
-        norm_sum_percentile = da.stack(results_norm_sum_percentile, axis=0)
-        norm_sum_percentile = da.mean(norm_sum_percentile, axis=0)
+        # pixel_thresh_val in ark analysis, if multiple images, we take average over all norm_sum_percentile for all
+        # images, and we use that value later on.
+        norm_sum_percentile = _mean_percentiles([[_arr_sum] for _arr_sum in _arr_sum_list], q=p_sum)[0]
 
     # 3) gaussian blur
     if sigma is not None:
@@ -192,7 +183,6 @@ def pixel_clustering_preprocess(
 
     # sanity check
     assert len(_arr_sum_list) == len(_arr_list) == len(image_name)
-    results_arr_percentile_post_norm = []
     for i in range(len(_arr_list)):
         # sanity update to make sure that if pixel at certain location in a channel is nan, all pixels at that location for all channels are set to nan.
         # use fact that sum is nan if one of the values is nan along that axis -> this is necesarry for map_blocks of the _sampling function
@@ -208,22 +198,12 @@ def pixel_clustering_preprocess(
             # for each pixel position, divide by its sum over all channels, if sum is 0 (i.e. if all channels give zero at this pixel position, set it to nan)
             _arr_list[i] = da.where(_arr_sum > 0, _arr_list[i] / _arr_sum, np.nan)
 
-        if p_post is not None:
-            arr_percentile_post_norm = _nonzero_nonnan_percentile_axis_0(
-                _arr_list[i], q=p_post, dtype=_arr_list[i].dtype
-            )
-            results_arr_percentile_post_norm.append(arr_percentile_post_norm)
-
+    # Now normalize each image element by the percentile of each channel, averaged over the images, of shape
+    # (#n_channels,), and add to spatialdata object
     if p_post is not None:
-        arr_percentile_post_norm = da.stack(results_arr_percentile_post_norm, axis=0)
-        arr_percentile_post_norm_mean = da.mean(
-            arr_percentile_post_norm, axis=0
-        )  # arr_percentil_post_mean is of shape (#n_channels,)
-
-    # Now normalize each image element by arr_percentile_post_norm and add to spatialdata object
-    if p_post is not None:
+        arr_percentile_post_norm_mean = _mean_percentiles([_channels_of(_arr) for _arr in _arr_list], q=p_post)
         for i in range(len(_arr_list)):
-            _arr_list[i] = _arr_list[i] / da.asarray(arr_percentile_post_norm_mean[..., None, None, None])
+            _arr_list[i] = _arr_list[i] / arr_percentile_post_norm_mean[..., None, None, None]
 
     if cap_max is not None:
         for i in range(len(_arr_list)):
@@ -269,6 +249,24 @@ def pixel_clustering_preprocess(
             shutil.rmtree(_intermediate_zarr_store)
 
     return sdata
+
+
+def _channels_of(arr: Array) -> list[Array]:
+    """The channels of an array with the channels along its first axis."""
+    return [arr[channel] for channel in range(arr.shape[0])]
+
+
+def _mean_percentiles(arrays_per_image: list[list[Array]], q: float) -> np.ndarray:
+    """The ``q``-th percentile of each array, of its non-zero, non-NaN values, averaged over the images.
+
+    ``arrays_per_image`` holds, per image, the same number of arrays, such as its channels; the result has one value
+    per array position. All arrays of all images share the passes of one :func:`_percentile` call. The mean of the
+    exact percentiles is cast to float32, the dtype in which the images are preprocessed.
+    """
+    n_images, n_arrays = len(arrays_per_image), len(arrays_per_image[0])
+    arrays = [array for image_arrays in arrays_per_image for array in image_arrays]
+    percentiles = _percentile(arrays, [q])[:, 0].reshape(n_images, n_arrays)
+    return percentiles.mean(axis=0).astype(np.float32)
 
 
 def _gaussian_blur(

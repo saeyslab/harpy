@@ -195,9 +195,9 @@ def xenium(
             # barcode index explicitly while keeping "cell_ID" available as the instance key column.
             if XeniumKeys.CELL_ID in adata.obs.columns:
                 logger.info(f"Setting '{XeniumKeys.CELL_ID}' as table index.")
-                adata.obs.set_index(XeniumKeys.CELL_ID, inplace=True)
+                adata.obs = adata.obs.set_index(XeniumKeys.CELL_ID)
                 adata.obs.index.name = _CELL_INDEX
-            adata.obs.rename(columns={"region": region_key, "cell_labels": instance_key}, inplace=True)
+            adata.obs = adata.obs.rename(columns={"region": region_key, "cell_labels": instance_key})
             adata.obs[region_key] = pd.Categorical(adata.obs[region_key].astype(str) + f"_{_to_coordinate_system}")
             adata.uns.pop(TableModel.ATTRS_KEY)
             adata.obsm[spatial_key] = adata.obsm[spatial_key] * (1 / pixel_size)

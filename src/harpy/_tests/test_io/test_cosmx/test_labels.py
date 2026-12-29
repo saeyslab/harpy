@@ -76,10 +76,7 @@ def test_add_instance_labels_remaps_stitches_and_roundtrips(
         },
         "source_origin_px": {"x": 0, "y": 0},
         "orientation": {"flip_x": True, "flip_y": False},
-        "mosaic_grouping": {
-            "mode": preview.mosaic_mode,
-            "adjacency_tolerance_px": preview.adjacency_tolerance_px,
-        },
+        "mosaic_grouping": {"sections": 2, "min_section_fovs": 1},
         "acquisition_timestamp": "20240101_100000_S2",
     }
     assert roundtripped.attrs["harpy"]["labels"]["instance_labels_mosaic_1"] == {
@@ -245,7 +242,8 @@ def _labelled_preview(decoded_cosmx_path: Path, *, fov_2_x_px: int = 8):
             replace(position, x_px=fov_2_x_px) if position.fov == 2 else position for position in manifest.positions
         )
         manifest = replace(manifest, positions=positions)
-    return _preview_cosmx(manifest)
+    # FOVs 1 and 2 lie side by side, FOV 3 far from them: two sections.
+    return _preview_cosmx(manifest, sections=2, min_section_fovs=1)
 
 
 def _instance_tile(fov: int) -> np.ndarray:

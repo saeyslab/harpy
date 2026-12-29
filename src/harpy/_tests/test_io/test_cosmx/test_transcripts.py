@@ -29,7 +29,7 @@ def test_add_transcript_points_splits_mosaics_and_roundtrips(
     decoded_cosmx_path: Path,
     tmp_path: Path,
 ) -> None:
-    preview = _preview_cosmx(_discover_cosmx(decoded_cosmx_path))
+    preview = _preview_cosmx(_discover_cosmx(decoded_cosmx_path), sections=2, min_section_fovs=1)
     _write_transcript_csv(
         preview.manifest.fovs_by_id[1].transcripts,
         genes=("GeneB", "GeneA"),
@@ -74,15 +74,17 @@ def test_add_transcript_points_splits_mosaics_and_roundtrips(
     assert "CellId" not in points_1.columns
     assert "fov" not in points_1.columns
 
-    # AtoMx pixel corners become pixel centers, x - 0.5, and x is flipped, as 8 - 1 - (x - 0.5).
+    # AtoMx pixel corners are kept, and x is flipped, as 8 - x, less the epsilon that keeps
+    # whole numbers in the mirrored pixel.
+    epsilon = _transcripts._TIE_EPSILON
     values_1 = points_1.compute().reset_index(drop=True)
-    np.testing.assert_allclose(sorted(values_1["x"]), [4.0, 6.5, 15.5], atol=1e-5)
-    np.testing.assert_allclose(sorted(values_1["y"]), [0.5, 1.5, 4.0], atol=1e-5)
+    np.testing.assert_allclose(sorted(values_1["x"]), np.array([4.5, 7.0, 16.0]) - epsilon)
+    np.testing.assert_allclose(sorted(values_1["y"]), [1.0, 2.0, 4.5])
     assert values_1["source_compartment"].isna().sum() == 1
     assert sorted(values_1["quality"]) == [0.5, 0.5, 1.5]
 
     values_2 = points_2.compute()
-    np.testing.assert_allclose(values_2[["x", "y"]], [[0.5, 5.5]], atol=1e-5)
+    np.testing.assert_allclose(values_2[["x", "y"]], [[1.0 - epsilon, 6.0]])
     _assert_transformations(sdata, "transcripts_mosaic_1", mosaic=1)
     _assert_transformations(sdata, "transcripts_mosaic_2", mosaic=2)
 
@@ -102,10 +104,7 @@ def test_add_transcript_points_splits_mosaics_and_roundtrips(
         },
         "source_origin_px": {"x": 0, "y": 0},
         "orientation": {"flip_x": True, "flip_y": False},
-        "mosaic_grouping": {
-            "mode": preview.mosaic_mode,
-            "adjacency_tolerance_px": preview.adjacency_tolerance_px,
-        },
+        "mosaic_grouping": {"sections": 2, "min_section_fovs": 1},
         "acquisition_timestamp": "20240101_100000_S2",
     }
     metadata = roundtripped.attrs["harpy"]["points"]["transcripts_mosaic_1"]
@@ -156,8 +155,8 @@ def test_transcript_coordinates_follow_raster_orientation(
         path=Path("transcripts.csv"),
     )
 
-    # The pixel on which the transcript lies, as labels lookups round to it.
-    assert (np.rint(result.loc[0, "x"]), np.rint(result.loc[0, "y"])) == expected
+    # The pixel that contains the transcript: pixel j covers [j, j + 1), as in labels lookups.
+    assert (np.floor(result.loc[0, "x"]), np.floor(result.loc[0, "y"])) == expected
 
 
 @pytest.mark.parametrize(
@@ -202,7 +201,7 @@ def test_transcript_coordinates_must_be_inside_fov_bounds(x: float, y: float) ->
         (6.0, 8.0),
     ],
 )
-def test_transcript_coordinates_round_to_the_atomx_pixel(x: float, y: float, flip_x: bool, flip_y: bool) -> None:
+def test_transcript_coordinates_lie_on_the_atomx_pixel(x: float, y: float, flip_x: bool, flip_y: bool) -> None:
     frame = _transcript_partition(x=x, y=y)
 
     # An odd and a large origin: the conversion must survive the float64 spacing at mosaic coordinates.
@@ -216,8 +215,8 @@ def test_transcript_coordinates_round_to_the_atomx_pixel(x: float, y: float, fli
         path=Path("transcripts.csv"),
     )
 
-    assert np.rint(result.loc[0, "x"]) == 13 + _atomx_pixel(x, 6, flip=flip_x)
-    assert np.rint(result.loc[0, "y"]) == 100_001 + _atomx_pixel(y, 8, flip=flip_y)
+    assert np.floor(result.loc[0, "x"]) == 13 + _atomx_pixel(x, 6, flip=flip_x)
+    assert np.floor(result.loc[0, "y"]) == 100_001 + _atomx_pixel(y, 8, flip=flip_y)
 
 
 @pytest.mark.parametrize("flip_y", [False, True])
@@ -236,7 +235,7 @@ def test_transcripts_are_counted_in_the_cell_atomx_assigns_them_to(
             source_labels,
             metadata=None,
         )
-    preview = _preview_cosmx(_discover_cosmx(decoded_cosmx_path), fovs=(1, 2))
+    preview = _preview_cosmx(_discover_cosmx(decoded_cosmx_path), fovs=(1, 2), sections=1)
     # Whole numbers, halves, the origin and the far edges, in FOVs 1 and 2, adjacent 8 x 8 tiles of one mosaic.
     x = (0.0, 3.0, 2.5, 4.99, 8.0, 1.5, 8.0, 7.99)
     y = (0.0, 5.0, 6.5, 1.99, 3.25, 8.0, 8.0, 0.01)
@@ -279,7 +278,7 @@ def test_transcript_preflight_rejects_missing_retained_column_without_writing(
     decoded_cosmx_path: Path,
     tmp_path: Path,
 ) -> None:
-    preview = _preview_cosmx(_discover_cosmx(decoded_cosmx_path), fovs=(1,))
+    preview = _preview_cosmx(_discover_cosmx(decoded_cosmx_path), fovs=(1,), sections=1)
     path = preview.manifest.fovs_by_id[1].transcripts
     assert path is not None
     path.write_text("V1,CellComp,codeclass,target,x,y\n1,Nuclear,Endogenous,GeneA,1,2\n")
@@ -298,7 +297,7 @@ def test_transcript_ingestion_rejects_invalid_blocksize(
     tmp_path: Path,
     blocksize: object,
 ) -> None:
-    preview = _preview_cosmx(_discover_cosmx(decoded_cosmx_path), fovs=(1,))
+    preview = _preview_cosmx(_discover_cosmx(decoded_cosmx_path), fovs=(1,), sections=1)
     sdata = _backed_sdata(tmp_path)
 
     with pytest.raises(ValueError, match="blocksize"):
@@ -306,7 +305,7 @@ def test_transcript_ingestion_rejects_invalid_blocksize(
 
 
 def test_transcript_ingestion_requires_backed_spatialdata(decoded_cosmx_path: Path) -> None:
-    preview = _preview_cosmx(_discover_cosmx(decoded_cosmx_path), fovs=(1,))
+    preview = _preview_cosmx(_discover_cosmx(decoded_cosmx_path), fovs=(1,), sections=1)
 
     with pytest.raises(ValueError, match="requires a backed SpatialData"):
         _add_transcript_points(SpatialData(), preview, sample_id="sample")
@@ -316,7 +315,7 @@ def test_transcript_materialization_rejects_nonfinite_coordinates(
     decoded_cosmx_path: Path,
     tmp_path: Path,
 ) -> None:
-    preview = _preview_cosmx(_discover_cosmx(decoded_cosmx_path), fovs=(1,))
+    preview = _preview_cosmx(_discover_cosmx(decoded_cosmx_path), fovs=(1,), sections=1)
     _write_transcript_csv(
         preview.manifest.fovs_by_id[1].transcripts,
         genes=("GeneA",),
@@ -336,7 +335,7 @@ def test_transcript_ingestion_without_plex_keeps_raw_classes(
     tmp_path: Path,
 ) -> None:
     (decoded_cosmx_path / "plex-analysis.txt").unlink()
-    preview = _preview_cosmx(_discover_cosmx(decoded_cosmx_path), fovs=(1,))
+    preview = _preview_cosmx(_discover_cosmx(decoded_cosmx_path), fovs=(1,), sections=1)
     _write_transcript_csv(
         preview.manifest.fovs_by_id[1].transcripts,
         genes=("GeneA",),
@@ -360,7 +359,7 @@ def test_transcript_materialization_rejects_panel_disagreement(
     decoded_cosmx_path: Path,
     tmp_path: Path,
 ) -> None:
-    preview = _preview_cosmx(_discover_cosmx(decoded_cosmx_path), fovs=(1,))
+    preview = _preview_cosmx(_discover_cosmx(decoded_cosmx_path), fovs=(1,), sections=1)
     _write_transcript_csv(
         preview.manifest.fovs_by_id[1].transcripts,
         genes=("GeneA",),
@@ -380,7 +379,7 @@ def test_transcript_preflight_rejects_malformed_stored_panel(
     decoded_cosmx_path: Path,
     tmp_path: Path,
 ) -> None:
-    preview = _preview_cosmx(_discover_cosmx(decoded_cosmx_path), fovs=(1,))
+    preview = _preview_cosmx(_discover_cosmx(decoded_cosmx_path), fovs=(1,), sections=1)
     _write_transcript_csv(
         preview.manifest.fovs_by_id[1].transcripts,
         genes=("GeneA",),
@@ -407,7 +406,7 @@ def test_transcript_preflight_rejects_malformed_stored_panel(
 
 def test_transcript_ingestion_rejects_unsorted_stored_panel(decoded_cosmx_path, tmp_path):
     """Invalid persisted ordering fails before points or panel metadata are written."""
-    preview = _preview_cosmx(_discover_cosmx(decoded_cosmx_path), fovs=(1,))
+    preview = _preview_cosmx(_discover_cosmx(decoded_cosmx_path), fovs=(1,), sections=1)
     _write_transcript_csv(preview.manifest.fovs_by_id[1].transcripts, genes=("GeneA",), x=(1.0,), y=(2.0,))
     panel = preview.manifest.feature_panel
     assert panel is not None
@@ -428,7 +427,7 @@ def test_transcript_ingestion_rejects_unsorted_stored_panel(decoded_cosmx_path, 
 
 def test_cosmx_and_existing_points_share_identical_panel_metadata(decoded_cosmx_path, tmp_path):
     """Generic registration reuses a reader's panel without changing its key or source records."""
-    preview = _preview_cosmx(_discover_cosmx(decoded_cosmx_path), fovs=(1,))
+    preview = _preview_cosmx(_discover_cosmx(decoded_cosmx_path), fovs=(1,), sections=1)
     _write_transcript_csv(preview.manifest.fovs_by_id[1].transcripts, genes=("GeneA",), x=(1.0,), y=(2.0,))
     sdata = _add_transcript_points(_backed_sdata(tmp_path), preview, sample_id="sample")
     previous_attrs = deepcopy(sdata.attrs)

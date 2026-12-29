@@ -590,7 +590,9 @@ def _availability_diagnostics(
             diagnostics.append(f"{product}: available for {len(available)}/{len(fov_ids)} FOVs; missing {missing}.")
     unpositioned = sorted(fov_ids - set(positions))
     if unpositioned:
-        diagnostics.append(f"No authoritative global position for FOVs {unpositioned}.")
+        diagnostics.append(
+            f"No stage position for FOVs {unpositioned}: they have no morphology TIFF, so they are excluded."
+        )
     return diagnostics
 
 

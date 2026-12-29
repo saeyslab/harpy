@@ -15,6 +15,7 @@ from scipy import sparse
 from spatialdata.models import TableModel
 from zarr.storage import LocalStore
 
+import harpy._storage._anndata as anndata_storage
 import harpy.table.io._write as table_writer
 import harpy.table.io._write_by_region as regional_writer
 from harpy._storage._anndata import _decode_anndata_element
@@ -22,7 +23,7 @@ from harpy._tests.test_table.test_io.test_write import _store_bytes
 from harpy.table.io import read_table_components, write_table_components, write_table_components_by_region
 
 
-def _input_matrix(tmp_path, values, matrix_format, mode):
+def _input_matrix(tmp_path, values, matrix_format, mode, shards=None):
     matrix = values if matrix_format == "dense" else getattr(sparse, f"{matrix_format}_matrix")(values)
     if mode == "memory":
         return matrix
@@ -31,8 +32,11 @@ def _input_matrix(tmp_path, values, matrix_format, mode):
         return da.from_array(matrix, chunks=(2, 2), asarray=False)
     group = zarr.open_group(str(tmp_path / "input.zarr"), mode="w")
     # Dense stored chunks of (2, 2) split rows and columns, so the readers' row
-    # blocks of whole stored chunks differ from the stored layout.
-    write_elem(group, "matrix", matrix, dataset_kwargs={"chunks": (2, 2)} if matrix_format == "dense" else {})
+    # blocks of whole stored chunks differ from the stored layout. The shards are
+    # passed explicitly, so that the layout does not depend on AnnData's
+    # automatic sharding.
+    dataset_kwargs = {"chunks": (2, 2), "shards": shards} if matrix_format == "dense" else {}
+    write_elem(group, "matrix", matrix, dataset_kwargs=dataset_kwargs)
     return _decode_anndata_element(group["matrix"], mode="backed")
 
 
@@ -130,15 +134,18 @@ def test_lazy_matrix_applies_integer_settings_to_all_but_dask_inputs(tmp_path, m
         assert lazy.chunks == (((4,), (3, 2)) if matrix_format == "csc" else ((3, 1), (5,)))
 
 
-def test_lazy_matrix_storage_setting_keeps_stored_chunks_of_storage_backed_dense_inputs_only(tmp_path):
-    """``"storage"`` keeps the stored chunks of a dense zarr.Array.
+@pytest.mark.parametrize("shards, expected", [(None, ((2, 2), (2, 2, 1))), ((4, 4), ((4,), (4, 1)))])
+def test_lazy_matrix_storage_setting_keeps_stored_layout_of_storage_backed_dense_inputs_only(
+    tmp_path, shards, expected
+):
+    """``"storage"`` gives one block per stored shard of a dense zarr.Array, or per chunk without shards.
 
-    An in-memory matrix has no stored chunks to keep, so it is split as with ``"auto"``.
+    An in-memory matrix has no stored layout to keep, so it is split as with ``"auto"``.
     """
     values = np.ones((4, 5), dtype=np.float32)
-    backed = _input_matrix(tmp_path, values, "dense", "backed")
+    backed = _input_matrix(tmp_path, values, "dense", "backed", shards=shards)
     storage = {"sparse_chunks": "auto", "dense_chunks": "storage"}
-    assert regional_writer._lazy_matrix(backed, "dense", **storage).chunks == ((2, 2), (2, 2, 1))
+    assert regional_writer._lazy_matrix(backed, "dense", **storage).chunks == expected
     # The readers' row blocks of whole stored chunks, for comparison.
     assert regional_writer._lazy_matrix(backed, "dense", sparse_chunks="auto", dense_chunks=3).chunks == (
         (2, 2),
@@ -240,19 +247,22 @@ def test_auto_settings_read_existing_matrices_as_read_table_and_size_new_entries
     New entries are sized from ``array.chunk-size``, here 64 bytes, for the
     full 12-row output of the 4 × 5 float32 input of ones:
 
-    - dense: 20 bytes per row, so 3 rows;
+    - dense: 20 bytes per row, so 3 rows, rounded down to one shard of Harpy's
+      layout, lowered here to stored chunks of one row in shards of 2 rows;
     - CSR: 5 values per selected row, 8 bytes each (float32 data and int32
       index), plus 4 bytes of indptr, 44 bytes per row, so 1 row;
     - CSC: 4 values per column, 36 bytes, so 1 column.
     """
     path, _, identity, _ = regional_store(matrix_format)
+    monkeypatch.setattr(anndata_storage, "_STORED_CHUNK_BYTES", 20)
+    monkeypatch.setattr(anndata_storage, "_STORED_SHARD_BYTES", 2 * 20)
     component = ("obsm", "new" if create else "features")
     values = np.ones((4, 5), dtype=np.float32)
     payload = values if matrix_format == "dense" else getattr(sparse, f"{matrix_format}_matrix")(values)
     with dask.config.set({"array.chunk-size": "64B"}):
         if create:
             expected = {
-                "dense": ((3, 3, 3, 3), (5,)),
+                "dense": ((2,) * 6, (5,)),
                 "csr": ((1,) * 12, (5,)),
                 "csc": ((12,), (1,) * 5),
             }[matrix_format]
@@ -283,14 +293,72 @@ def test_new_csr_entries_are_sized_from_the_input_rows_and_limited_by_the_table_
         assert regional_writer._block_length(values, "csr", **options) == 12
 
 
-@pytest.mark.parametrize("create", [False, True])
-def test_storage_setting_keeps_stored_chunks_of_existing_dense_matrices_only(regional_store, monkeypatch, create):
-    """``"storage"`` keeps the stored (3, 2) chunks of an existing dense matrix.
+@pytest.mark.parametrize(
+    "value_rows, blocked_axis_length, dense_chunks, target_rows, expected",
+    [
+        # Below one shard of 6 rows: whole stored chunks of 3 rows.
+        (24, 24, "auto", 5, 3),
+        # Between whole shards: whole shards, not three whole chunks of 9 rows.
+        (24, 24, "auto", 9, 6),
+        (24, 24, "auto", 13, 12),
+        # "storage" has no stored layout to keep, so it behaves like "auto".
+        (24, 24, "storage", 9, 6),
+        # An integer stays exact.
+        (24, 24, 11, None, 11),
+        # A shard capped at the matrix, 6 rows for 5: a target that holds the
+        # whole matrix gives one block, not one chunk of 3 rows.
+        (5, 5, "auto", 5, 5),
+        # A new entry: the layout follows from the entry's 24 rows, so 5 rows round
+        # down to one chunk of 3. The input's own 2 rows would give chunks and
+        # shards of 2 rows, and 4-row blocks.
+        (2, 24, "auto", 5, 3),
+    ],
+)
+def test_dense_blocks_without_stored_layout_round_to_the_layout_they_are_written_in(
+    monkeypatch, value_rows, blocked_axis_length, dense_chunks, target_rows, expected
+):
+    """Dense ``"auto"`` blocks of in-memory values and new entries are rounded against Harpy's layout.
 
-    A new entry has no stored chunks to keep, so it is sized as with
-    ``"auto"``: 3 rows of 20 bytes for an ``array.chunk-size`` of 64 bytes.
+    The layout is the one Harpy's writer chooses for ``blocked_axis_length``
+    rows: here stored chunks of 3 rows of 4 float64 columns (96 bytes), in
+    shards of 2 chunks (6 rows, 192 bytes). Rows round down to whole shards
+    when at least one fits, otherwise to whole chunks, as lazy reads round
+    against a stored layout. Blocks of whole shards are written as they are.
     """
-    path, _, identity, _ = regional_store()
+    monkeypatch.setattr(anndata_storage, "_STORED_CHUNK_BYTES", 3 * 4 * 8)
+    monkeypatch.setattr(anndata_storage, "_STORED_SHARD_BYTES", 2 * 3 * 4 * 8)
+    values = np.zeros((value_rows, 4), dtype=np.float64)
+    # The target only matters for "auto" and "storage".
+    with dask.config.set({"array.chunk-size": (target_rows or 1) * 4 * 8}):
+        rows = regional_writer._block_length(
+            values,
+            "dense",
+            blocked_axis_length=blocked_axis_length,
+            sparse_chunks="auto",
+            dense_chunks=dense_chunks,
+        )
+    assert rows == expected
+    if rows % 6 == 0 or rows == blocked_axis_length:
+        # Whole shards, or one block for the whole matrix: the writer writes them as they are.
+        lazy = da.from_array(np.zeros((blocked_axis_length, 4)), chunks=(rows, -1))
+        assert anndata_storage._rechunk_to_write_blocks(lazy, unit_rows=6) is lazy
+
+
+@pytest.mark.parametrize("shards, existing_chunks", [(None, ((3, 3, 3, 3), (2, 2, 1))), ((6, 4), ((6, 6), (4, 1)))])
+@pytest.mark.parametrize("create", [False, True])
+def test_storage_setting_keeps_stored_layout_of_existing_dense_matrices_only(
+    regional_store, monkeypatch, create, shards, existing_chunks
+):
+    """``"storage"`` gives one block per stored shard of an existing dense matrix, or per (3, 2) chunk.
+
+    A new entry has no stored layout to keep, so it is sized as with
+    ``"auto"``: 3 rows of 20 bytes fit in an ``array.chunk-size`` of 64 bytes,
+    rounded down to one shard of Harpy's layout, lowered here to stored chunks
+    of one row in shards of 2 rows.
+    """
+    path, _, identity, _ = regional_store(shards=shards)
+    monkeypatch.setattr(anndata_storage, "_STORED_CHUNK_BYTES", 20)
+    monkeypatch.setattr(anndata_storage, "_STORED_SHARD_BYTES", 2 * 20)
     component = ("obsm", "new" if create else "features")
     with dask.config.set({"array.chunk-size": "64B"}):
         chunks = _prepared_chunks(
@@ -302,7 +370,7 @@ def test_storage_setting_keeps_stored_chunks_of_existing_dense_matrices_only(reg
             create=create,
             dense_chunks="storage",
         )
-    assert chunks == (((3, 3, 3, 3), (5,)) if create else ((3, 3, 3, 3), (2, 2, 1)))
+    assert chunks == (((2,) * 6, (5,)) if create else existing_chunks)
 
 
 @pytest.mark.parametrize("matrix_format, expected", [("csr", ((2,) * 6, (5,))), ("csc", ((12,), (1,) * 5))])

@@ -4,13 +4,14 @@ from collections.abc import Iterable
 
 import dask.array as da
 from dask.array import Array
-from loguru import logger as log
-from spatialdata import SpatialData, bounding_box_query
+from spatialdata import SpatialData
 from spatialdata.models.models import ScaleFactors_t
 from spatialdata.transformations import get_transformation
 from xarray import DataArray
 
+from harpy._spatial_bounds import SpatialBounds
 from harpy.image._image import (
+    _crop_to_crd,
     _get_spatial_element,
     add_image,
 )
@@ -22,7 +23,7 @@ def combine(
     output_image_name: str,
     nuc_channels: int | str | Iterable[int | str] | None = None,
     mem_channels: int | str | Iterable[int | str] | None = None,
-    crd: tuple[int, int, int, int] | None = None,
+    crd: SpatialBounds | tuple[float, float, float, float] | None = None,
     scale_factors: ScaleFactors_t | None = None,
     overwrite: bool = False,
 ) -> SpatialData:
@@ -44,7 +45,9 @@ def combine(
     mem_channels
         Specifies which channel(s) to consider as membrane channels.
     crd
-        The coordinates specifying the region of the image to be processed. Defines the bounds (x_min, x_max, y_min, y_max).
+        The region of the image to be processed, in the coordinate system "global", as
+        :class:`harpy.SpatialBounds`, for example `hp.SpatialBounds(x=(x_min, x_max), y=(y_min, y_max))`.
+        A tuple (x_min, x_max, y_min, y_max) is also accepted.
     scale_factors
         Scale factors to apply for multiscale.
     overwrite
@@ -63,6 +66,8 @@ def combine(
         If no channels are specified for combining.
     ValueError
         If provided arrays are not 2D or 3D (c, (z) , y, x).
+    ValueError
+        If `crd` has z bounds, invalid bounds, or does not overlap `image_name`.
 
     Notes
     -----
@@ -83,19 +88,9 @@ def combine(
     se = _get_spatial_element(sdata, element_name=image_name)
 
     if crd is not None:
-        se_crop = bounding_box_query(
-            se,
-            axes=["x", "y"],
-            min_coordinate=[crd[0], crd[2]],
-            max_coordinate=[crd[1], crd[3]],
-            target_coordinate_system="global",
+        se = _crop_to_crd(
+            se, crd=crd, to_coordinate_system="global", element_name=image_name, function="harpy.im.combine"
         )
-        if se_crop is not None:
-            se = se_crop
-        else:
-            log.warning(
-                f"Cropped spatial element using crd '{crd}' is None. Falling back to processing on full dataset."
-            )
 
     def _process_channels(
         channels: int | Iterable[int] | None,

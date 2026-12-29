@@ -231,7 +231,7 @@ def _get_values_grid_most_frequent(
     # this way we prevent recalculation of labels
     index = featurizer._labels[featurizer._labels != 0]
     (df_center_of_mass,) = aggregator.aggregate_stats("center_of_mass", index=index)
-    df_center_of_mass.rename(columns={0: "z", 1: "y", 2: "x"}, inplace=True)
+    df_center_of_mass = df_center_of_mass.rename(columns={0: "z", 1: "y", 2: "x"})
 
     # sanity check
     valid = set(df_most_frequent[_INSTANCE_KEY])

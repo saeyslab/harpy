@@ -10,6 +10,7 @@ from loguru import logger as log
 from spatialdata import SpatialData
 from spatialdata.models.models import ScaleFactors_t
 
+from harpy._spatial_bounds import SpatialBounds, _normalize_xy_spatial_bounds
 from harpy.image._map import _get_spatial_element, map_image
 
 
@@ -19,7 +20,7 @@ def min_max_filtering(
     size_min_max_filter: int | list[int] = 85,
     chunks: str | tuple[int, ...] | int | None = None,
     output_image_name: str = "min_max_filtered",
-    crd: tuple[int, int, int, int] | None = None,
+    crd: SpatialBounds | tuple[float, float, float, float] | None = None,
     to_coordinate_system: str = "global",
     scale_factors: ScaleFactors_t | None = None,
     overwrite: bool = False,
@@ -45,7 +46,9 @@ def min_max_filtering(
     output_image_name
         The name of the output element. Defaults to "min_max_filtered".
     crd
-        The coordinates specifying the region of the image to be processed. Defines the bounds (x_min, x_max, y_min, y_max).
+        The region of the image to be processed, in `to_coordinate_system`, as :class:`harpy.SpatialBounds`,
+        for example `hp.SpatialBounds(x=(x_min, x_max), y=(y_min, y_max))`. A tuple (x_min, x_max, y_min, y_max)
+        is also accepted.
     to_coordinate_system
         The coordinate system to which the `crd` is specified. Ignored if `crd` is None.
     scale_factors
@@ -61,6 +64,8 @@ def min_max_filtering(
     ------
     ValueError
         If `size_min_max_filter` is a list and its length does not match the number of channels.
+    ValueError
+        If `crd` has z bounds, invalid bounds, or does not overlap `image_name`.
 
     Examples
     --------
@@ -152,7 +157,7 @@ def min_max_filtering(
         fn_kwargs=fn_kwargs,
         chunks=chunks,
         blockwise=False,
-        crd=crd,
+        crd=_normalize_xy_spatial_bounds(crd, function="harpy.im.min_max_filtering"),
         to_coordinate_system=to_coordinate_system,
         scale_factors=scale_factors,
         overwrite=overwrite,
@@ -167,7 +172,7 @@ def gaussian_filtering(
     sigma: int | list[int] = 6,
     chunks: str | tuple[int, ...] | int | None = None,
     output_image_name: str = "gaussian_filtered",
-    crd: tuple[int, int, int, int] | None = None,
+    crd: SpatialBounds | tuple[float, float, float, float] | None = None,
     to_coordinate_system: str = "global",
     scale_factors: ScaleFactors_t | None = None,
     overwrite: bool = False,
@@ -193,7 +198,9 @@ def gaussian_filtering(
     output_image_name
         The name of the output element. Defaults to "gaussian_filtered".
     crd
-        The coordinates specifying the region of the image to be processed. Defines the bounds (x_min, x_max, y_min, y_max).
+        The region of the image to be processed, in `to_coordinate_system`, as :class:`harpy.SpatialBounds`,
+        for example `hp.SpatialBounds(x=(x_min, x_max), y=(y_min, y_max))`. A tuple (x_min, x_max, y_min, y_max)
+        is also accepted.
     to_coordinate_system
         The coordinate system to which the `crd` is specified. Ignored if `crd` is None.
     scale_factors
@@ -209,6 +216,8 @@ def gaussian_filtering(
     ------
     ValueError
         If `sigma` is a list and its length does not match the number of channels.
+    ValueError
+        If `crd` has z bounds, invalid bounds, or does not overlap `image_name`.
 
     Examples
     --------
@@ -272,7 +281,7 @@ def gaussian_filtering(
         fn_kwargs=fn_kwargs,
         chunks=chunks,
         blockwise=False,
-        crd=crd,
+        crd=_normalize_xy_spatial_bounds(crd, function="harpy.im.gaussian_filtering"),
         to_coordinate_system=to_coordinate_system,
         scale_factors=scale_factors,
         overwrite=overwrite,

@@ -15,9 +15,14 @@ def regional_store(tmp_path):
     Both regions use instance ID 1. Three-row chunks straddle A, mix A/B,
     and include a final B-only chunk. C is an unused categorical category,
     not a declared region. Expression and unrelated obsm data are sentinels.
+
+    A dense ``obsm["features"]`` is stored in chunks of (3, 2), without shards
+    unless ``shards`` is given (Zarr v3 only). The shards are always passed
+    explicitly, so that the layout does not depend on AnnData's automatic
+    sharding.
     """
 
-    def make(matrix_format="dense", zarr_format=3):
+    def make(matrix_format="dense", zarr_format=3, shards=None):
         root_path = tmp_path / f"{matrix_format}-{zarr_format}.zarr"
         regions = np.array(["B", "A", "A", "A", "B", "B", "A", "B", "B", "B", "B", "B"])
         obs = pd.DataFrame({"region": pd.Categorical(regions, categories=["A", "B", "C"])})
@@ -41,7 +46,9 @@ def regional_store(tmp_path):
         root.attrs["spatialdata_attrs"] = {"version": "0.2"}
         write_elem(root.require_group("tables"), "counts", table)
         if matrix_format == "dense":
-            write_elem(root["tables/counts/obsm"], "features", matrix, dataset_kwargs={"chunks": (3, 2)})
+            write_elem(
+                root["tables/counts/obsm"], "features", matrix, dataset_kwargs={"chunks": (3, 2), "shards": shards}
+            )
         identity = table.obs.loc[table.obs["region"] == "A", ["region", "instance"]].copy()
         return root_path, table, identity, old
 

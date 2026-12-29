@@ -73,10 +73,7 @@ def test_add_morphology_images_stitches_groups_and_roundtrips(
         },
         "source_origin_px": {"x": 0, "y": 0},
         "orientation": {"flip_x": True, "flip_y": False},
-        "mosaic_grouping": {
-            "mode": preview.mosaic_mode,
-            "adjacency_tolerance_px": preview.adjacency_tolerance_px,
-        },
+        "mosaic_grouping": {"sections": 2, "min_section_fovs": 1},
         "acquisition_timestamp": "20240101_100000_S2",
     }
     metadata = roundtripped.attrs["harpy"]["images"]["morphology_image_mosaic_1"]
@@ -116,7 +113,7 @@ def test_morphology_mosaic_does_not_read_pixels_during_construction(
 
 
 def test_channel_selection_is_deterministic_and_strict(decoded_cosmx_path: Path) -> None:
-    preview = _preview_cosmx(_discover_cosmx(decoded_cosmx_path))
+    preview = _preview_cosmx(_discover_cosmx(decoded_cosmx_path), sections=2, min_section_fovs=1)
 
     selected = _images._select_channels(preview, ("U", "Histone"))
     assert [(channel.channel_id, channel.plane) for channel in selected] == [("B", 0), ("U", 4)]
@@ -278,7 +275,8 @@ def _valued_preview(decoded_cosmx_path: Path, *, fov_2_x_px: int = 8):
             replace(position, x_px=fov_2_x_px) if position.fov == 2 else position for position in manifest.positions
         )
         manifest = replace(manifest, positions=positions)
-    return _preview_cosmx(manifest)
+    # FOVs 1 and 2 lie side by side, FOV 3 far from them: two sections.
+    return _preview_cosmx(manifest, sections=2, min_section_fovs=1)
 
 
 def _rewrite_morphology_values(path: Path, *, fov: int) -> None:

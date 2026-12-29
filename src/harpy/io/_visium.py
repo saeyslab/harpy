@@ -86,10 +86,10 @@ def visium(
         sdata.shapes[dataset_id].index.name = instance_key
 
         if _old_region_key in adata.obs.columns:
-            adata.obs.drop(columns=_old_region_key, inplace=True)
+            adata.obs = adata.obs.drop(columns=_old_region_key)
 
         if _old_instance_key in adata.obs.columns:
-            adata.obs.drop(columns=_old_instance_key, inplace=True)
+            adata.obs = adata.obs.drop(columns=_old_instance_key)
 
         # Convert Points to Polygons
         if "radius" not in sdata.shapes[dataset_id].columns:

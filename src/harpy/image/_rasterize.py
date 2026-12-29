@@ -112,7 +112,7 @@ def rasterize(
     # set index name to this value, because otherwise reset_index could cause error, if _INSTANCE_KEY column already exists in the shapes element
     index_name = f"{_INSTANCE_KEY}_{uuid.uuid4()}"
     shapes.index.name = index_name
-    shapes.reset_index(inplace=True)
+    shapes = shapes.reset_index()
 
     if out_shape is not None:
         if out_shape[0] <= y_min or out_shape[1] <= x_min:

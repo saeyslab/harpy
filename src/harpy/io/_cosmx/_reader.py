@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import shutil
-import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,7 +31,13 @@ from harpy.io._cosmx._names import _element_name, _pixel_coordinate_system, _sam
 from harpy.io._cosmx._preview import _preview_cosmx
 from harpy.io._cosmx._transcripts import _add_transcript_points
 from harpy.io._cosmx._validation import _validate_cosmx_sdata
-from harpy.metadata._registry import _FEATURE_PANELS_METADATA_KEY, _HARPY_METADATA_KEY, _PROVENANCE_METADATA_KEY
+from harpy.io._staging import (
+    _publish_staging_store,
+    _remove_generated_path,
+    _unique_sibling,
+    _validate_replaceable_output,
+)
+from harpy.metadata._registry import _FEATURE_PANELS_METADATA_KEY, _HARPY_METADATA_KEY
 
 
 @dataclass(frozen=True)
@@ -70,19 +74,28 @@ def cosmx(
     generated element and coordinate system is prefixed by its sample ID,
     including for a one-entry mapping.
 
-    The FOVs of a sample are grouped into mosaics: a mosaic is a group of
-    adjacent FOVs, stitched into one canvas. For each mosaic, the reader
-    writes one element per enabled product, named
+    The FOVs of a sample are grouped into mosaics, each stitched into one
+    canvas: one per tissue section, and one per stray section, a small group
+    of FOVs far from every section, such as FOVs placed off the tissue.
+    ``sections`` and ``min_section_fovs`` of :class:`CosmxSample` set the
+    grouping, which the Notes of :class:`CosmxSample` explain. The log reports
+    the grouping of each sample, and warns when the sections lie close
+    together for the gaps inside them.
+
+    Harpy numbers the mosaics of a sample, not CosMx. The numbers count from
+    1: first the sections, in order of decreasing FOV count, then the stray
+    sections, in the same order. A mosaic numbered above ``sections``, which
+    its record holds under ``mosaic_grouping``, is a stray section.
+
+    For each mosaic, the reader writes one element per enabled product, named
     ``<sample>_<base>_mosaic_<n>``, unscaled in the mosaic's own pixel
-    coordinate system, ``<sample>_<coordinate_system>_<n>``. Harpy assigns the
-    mosaic numbers, not CosMx: they count from 1, in order of decreasing FOV
-    count. The facts of each mosaic, such as its sample, number ``<n>`` and
-    pixel size, are recorded once, under the name of its coordinate system,
-    so an element's mosaic follows from the coordinate system it lies in,
-    without parsing names. Elements derived from the reader's elements, such
-    as a segmentation of a morphology image, keep their source's coordinate
-    systems and so the same lookup. ``mosaic_mode`` of :class:`CosmxSample`
-    sets how FOVs are grouped.
+    coordinate system, ``<sample>_<coordinate_system>_<n>``. The facts of each
+    mosaic, such as its sample, number ``<n>`` and pixel size, are recorded
+    once, under the name of its coordinate system, so an element's mosaic
+    follows from the coordinate system it lies in, without parsing names.
+    Elements derived from the reader's elements, such as a segmentation of a
+    morphology image, keep their source's coordinate systems and so the same
+    lookup.
 
     The complete output is transactional. Data are written directly into a
     temporary sibling Zarr store and published only after that store can be
@@ -160,8 +173,8 @@ def cosmx(
         │       │   ├── flip_x: <bool>
         │       │   └── flip_y: <bool>
         │       ├── mosaic_grouping
-        │       │   ├── mode: "spatial_groups" | "single"
-        │       │   └── adjacency_tolerance_px: <int> | None
+        │       │   ├── sections: <int>
+        │       │   └── min_section_fovs: <int>
         │       └── acquisition_timestamp: <source OrigTimeStamp>  [optional]
         │
         ├── images
@@ -217,9 +230,10 @@ def cosmx(
     half-open bounds ``[y0, y1) × [x0, x1)`` in units of the coordinate
     system, the intrinsic frame of the mosaic's elements at full resolution,
     keyed by FOV number as a string; see :func:`harpy.io.assign_cosmx_fovs`.
-    ``source_origin_px``, the upper-left corner of the mosaic in the source
-    pixel frame, and ``mosaic_grouping``, the sample's grouping settings, are
-    in pixels of the CosMx source. ``microns_per_unit``, ``orientation``,
+    ``source_origin_px`` is the upper-left corner of the mosaic in the source
+    pixel frame, in pixels of the CosMx source. ``mosaic_grouping`` holds the
+    sample's ``sections`` and ``min_section_fovs``, the settings of the
+    grouping. ``microns_per_unit``, ``orientation``,
     ``mosaic_grouping`` and ``acquisition_timestamp`` are the same in each
     coordinate system of a sample. ``acquisition_timestamp`` is the source
     ``OrigTimeStamp`` preserved verbatim when it is non-empty and consistent
@@ -272,16 +286,17 @@ def cosmx(
     and the transcript-provided targets and classes are retained.
 
     AtoMx measures transcript coordinates from pixel corners, from 0 up to and
-    including the FOV's width and height, while Harpy centers each pixel on its
-    integer coordinates, as when it counts transcripts in cells. The reader
-    converts the coordinates, so that each transcript lies on the pixel on which
-    AtoMx assigns it to a cell; a transcript on a FOV's far edge lies on the
-    FOV's last pixel. A coordinate beyond the FOV's width or height, or below
-    0, raises.
+    including the FOV's width and height. Harpy and spatialdata use the same
+    convention: pixel ``j`` covers ``[j, j + 1)``, as when Harpy counts
+    transcripts in cells. The reader keeps the coordinates, flips them with
+    their FOV, and places each transcript on the pixel on which AtoMx assigns it
+    to a cell; a transcript on a FOV's far edge lies on the FOV's last pixel. A
+    coordinate beyond the FOV's width or height, or below 0, raises.
 
     FOV selection is permissive for known FOVs. For each sample, the reader
-    intersects requested and positioned FOVs with availability across all
-    enabled modalities. Known requested FOVs that do not satisfy that
+    intersects requested and positioned FOVs (FOVs with a morphology TIFF,
+    which gives their stage position) with availability across all enabled
+    modalities. Known requested FOVs that do not satisfy that
     intersection are excluded, reported through logging, and not persisted as
     exclusion metadata. An ID absent from the manifest raises immediately, and
     a sample for which no requested FOV remains usable also raises.
@@ -326,7 +341,7 @@ def cosmx(
     if output_exists and not overwrite:
         raise FileExistsError(f"CosMx output already exists: {output_path}")
     if output_exists:
-        _validate_replaceable_output(output_path)
+        _validate_replaceable_output(output_path, reader="cosmx", reader_name="CosMx")
 
     prepared = _prepare_cosmx_samples(
         samples,
@@ -338,7 +353,7 @@ def cosmx(
     _log_prepared_samples(prepared)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    staging = _unique_sibling(output_path, purpose="staging")
+    staging = _unique_sibling(output_path, reader="cosmx", purpose="staging")
     try:
         SpatialData().write(staging)
         sdata = read_zarr(staging)
@@ -356,8 +371,9 @@ def cosmx(
 
         # Reopening validates the final-format staging store before publication.
         read_zarr(staging)
-        return _publish_staging_store(staging, output_path, replace_existing=output_exists)
-    except Exception:
+        return _publish_staging_store(staging, output_path, reader="cosmx", replace_existing=output_exists)
+    # Also on an interrupt (Ctrl-C), which is not an Exception.
+    except BaseException:
         _remove_generated_path(staging)
         raise
 
@@ -548,6 +564,8 @@ def _log_prepared_samples(samples: tuple[_PreparedCosmxSample, ...]) -> None:
     for sample in samples:
         for message in sample.preview.diagnostics:
             log.info(f"CosMx sample {sample.sample_id!r}: {message}")
+        for message in sample.preview.warnings:
+            log.warning(f"CosMx sample {sample.sample_id!r}: {message}")
         if sample.preview.excluded_fovs:
             log.warning(f"CosMx sample {sample.sample_id!r} excludes FOVs {list(sample.preview.excluded_fovs)}.")
 
@@ -572,13 +590,17 @@ def _prepare_cosmx_samples(
         manifest = _discover_cosmx(config.path, products=products)
         _validate_source_output_paths(manifest.root, output)
         requested_fovs = manifest.fov_ids if config.fovs is None else tuple(sorted({int(fov) for fov in config.fovs}))
-        preview = _preview_cosmx(
-            manifest,
-            fovs=requested_fovs,
-            products=products,
-            mosaic_mode=config.mosaic_mode,
-            adjacency_tolerance_px=config.adjacency_tolerance_px,
-        )
+        try:
+            preview = _preview_cosmx(
+                manifest,
+                fovs=requested_fovs,
+                products=products,
+                sections=config.sections,
+                min_section_fovs=config.min_section_fovs,
+            )
+        except ValueError as error:
+            # The grouping's messages point to "this sample's hp.io.CosmxSample": name the sample.
+            raise ValueError(f"CosMx sample {sample_id!r}: {error}") from error
         if not preview.mosaics:
             raise ValueError(
                 f"CosMx sample {sample_id!r} has no common positioned FOVs for the requested selection and "
@@ -769,54 +791,3 @@ def _validate_planned_panels(
             continue
         _validate_feature_panel_collision(panel, existing_panels=panels)
         panels.setdefault(panel.storage_key, panel)
-
-
-def _validate_replaceable_output(output: Path) -> None:
-    """Require whole-store overwrite targets to originate from this reader."""
-    try:
-        existing = read_zarr(output)
-    except Exception as error:
-        raise ValueError(f"Refusing to replace unreadable or non-SpatialData output: {output}") from error
-    harpy_metadata = existing.attrs.get(_HARPY_METADATA_KEY)
-    provenance = harpy_metadata.get(_PROVENANCE_METADATA_KEY) if isinstance(harpy_metadata, dict) else None
-    if not isinstance(provenance, dict) or provenance.get("reader") != "cosmx":
-        raise ValueError(f"Refusing to replace SpatialData output not created by the CosMx reader: {output}")
-
-
-def _unique_sibling(output: Path, *, purpose: str) -> Path:
-    """Return a unique generated sibling path for staging or backup state."""
-    while True:
-        candidate = output.with_name(f".{output.name}.cosmx-{uuid.uuid4().hex}.{purpose}")
-        if not candidate.exists():
-            return candidate
-
-
-def _publish_staging_store(staging: Path, output: Path, *, replace_existing: bool) -> SpatialData:
-    """Atomically publish a validated staging store and restore old output on failure."""
-    if output.exists() != replace_existing:
-        raise RuntimeError(f"CosMx output existence changed during ingestion: {output}")
-
-    backup = _unique_sibling(output, purpose="backup") if replace_existing else None
-    if backup is not None:
-        output.replace(backup)
-    try:
-        staging.replace(output)
-        result = read_zarr(output)
-    except Exception:
-        if output.exists() and not staging.exists():
-            output.replace(staging)
-        if backup is not None and backup.exists() and not output.exists():
-            backup.replace(output)
-        raise
-    else:
-        if backup is not None:
-            _remove_generated_path(backup)
-        return result
-
-
-def _remove_generated_path(path: Path) -> None:
-    """Remove a reader-generated staging or backup path if it exists."""
-    if path.is_dir():
-        shutil.rmtree(path)
-    elif path.exists():
-        path.unlink()

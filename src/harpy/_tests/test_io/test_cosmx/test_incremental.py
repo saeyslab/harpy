@@ -26,7 +26,7 @@ def test_add_cosmx_samples_preserves_existing_sample_and_adds_independent_sample
 ) -> None:
     output = tmp_path / "incremental.zarr"
     original = cosmx(
-        {"sample_a": CosmxSample(path=decoded_cosmx_path, fovs=[1])},
+        {"sample_a": CosmxSample(path=decoded_cosmx_path, sections=1, fovs=[1])},
         output,
         instance_labels=False,
         compartment_labels=False,
@@ -45,7 +45,7 @@ def test_add_cosmx_samples_preserves_existing_sample_and_adds_independent_sample
 
     result = add_cosmx_samples(
         output,
-        {"sample_b": CosmxSample(path=decoded_cosmx_path, fovs=[2], coordinate_system="pixels")},
+        {"sample_b": CosmxSample(path=decoded_cosmx_path, sections=1, fovs=[2], coordinate_system="pixels")},
         instance_labels=False,
         compartment_labels=False,
         points=False,
@@ -72,7 +72,7 @@ def test_add_cosmx_samples_rejects_existing_sample_before_source_discovery(
 ) -> None:
     output = tmp_path / "duplicate.zarr"
     cosmx(
-        {"sample": CosmxSample(path=decoded_cosmx_path, fovs=[1])},
+        {"sample": CosmxSample(path=decoded_cosmx_path, sections=1, fovs=[1])},
         output,
         instance_labels=False,
         compartment_labels=False,
@@ -87,7 +87,7 @@ def test_add_cosmx_samples_rejects_existing_sample_before_source_discovery(
     with pytest.raises(ValueError, match="sample identifiers already exist"):
         add_cosmx_samples(
             output,
-            {"sample": CosmxSample(path=decoded_cosmx_path, fovs=[2])},
+            {"sample": CosmxSample(path=decoded_cosmx_path, sections=1, fovs=[2])},
             instance_labels=False,
             compartment_labels=False,
             points=False,
@@ -101,7 +101,7 @@ def test_add_cosmx_samples_checks_existing_point_contents_before_source_discover
 ) -> None:
     output = tmp_path / "point-content-preflight.zarr"
     cosmx(
-        {"sample_a": CosmxSample(path=decoded_cosmx_path, fovs=[1])},
+        {"sample_a": CosmxSample(path=decoded_cosmx_path, sections=1, fovs=[1])},
         output,
         instance_labels=False,
         compartment_labels=False,
@@ -123,7 +123,7 @@ def test_add_cosmx_samples_checks_existing_point_contents_before_source_discover
     with pytest.raises(AssertionError, match="reached source discovery"):
         add_cosmx_samples(
             output,
-            {"sample_b": CosmxSample(path=decoded_cosmx_path, fovs=[2])},
+            {"sample_b": CosmxSample(path=decoded_cosmx_path, sections=1, fovs=[2])},
             instance_labels=False,
             compartment_labels=False,
             points=False,
@@ -141,7 +141,7 @@ def test_add_cosmx_samples_rejects_existing_namespace_collisions(
 ) -> None:
     output = tmp_path / f"{collision}.zarr"
     cosmx(
-        {"sample_a": CosmxSample(path=decoded_cosmx_path, fovs=[1])},
+        {"sample_a": CosmxSample(path=decoded_cosmx_path, sections=1, fovs=[1])},
         output,
         instance_labels=False,
         compartment_labels=False,
@@ -167,7 +167,7 @@ def test_add_cosmx_samples_rejects_existing_namespace_collisions(
     with pytest.raises(ValueError, match="output element|output coordinate system"):
         add_cosmx_samples(
             output,
-            {"sample_b": CosmxSample(path=decoded_cosmx_path, fovs=[1])},
+            {"sample_b": CosmxSample(path=decoded_cosmx_path, sections=1, fovs=[1])},
             instance_labels=False,
             compartment_labels=False,
             points=False,
@@ -190,7 +190,7 @@ def test_add_cosmx_samples_reuses_identical_panels_and_separates_different_panel
     plex.write_text(plex.read_text().replace("SystemControl1,SystemControl", "SystemControl2,SystemControl"))
     output = tmp_path / "panels.zarr"
     cosmx(
-        {"sample_a": CosmxSample(path=source, fovs=[1])},
+        {"sample_a": CosmxSample(path=source, sections=1, fovs=[1])},
         output,
         images=False,
         instance_labels=False,
@@ -200,7 +200,7 @@ def test_add_cosmx_samples_reuses_identical_panels_and_separates_different_panel
 
     add_cosmx_samples(
         output,
-        {"sample_b": CosmxSample(path=source, fovs=[2])},
+        {"sample_b": CosmxSample(path=source, sections=1, fovs=[2])},
         images=False,
         instance_labels=False,
         compartment_labels=False,
@@ -211,7 +211,7 @@ def test_add_cosmx_samples_reuses_identical_panels_and_separates_different_panel
 
     result = add_cosmx_samples(
         output,
-        {"sample_c": CosmxSample(path=different_source, fovs=[3])},
+        {"sample_c": CosmxSample(path=different_source, sections=1, fovs=[3])},
         images=False,
         instance_labels=False,
         compartment_labels=False,
@@ -229,7 +229,7 @@ def test_add_cosmx_samples_accepts_points_registered_with_add_feature_panel(
     source = _write_valid_transcripts(decoded_cosmx_path)
     output = tmp_path / "registered_points.zarr"
     sdata = cosmx(
-        {"sample_a": CosmxSample(path=source, fovs=[1])},
+        {"sample_a": CosmxSample(path=source, sections=1, fovs=[1])},
         output,
         images=False,
         instance_labels=False,
@@ -253,7 +253,7 @@ def test_add_cosmx_samples_accepts_points_registered_with_add_feature_panel(
 
     result = add_cosmx_samples(
         output,
-        {"sample_b": CosmxSample(path=source, fovs=[2])},
+        {"sample_b": CosmxSample(path=source, sections=1, fovs=[2])},
         images=False,
         instance_labels=False,
         compartment_labels=False,
@@ -275,7 +275,7 @@ def test_add_cosmx_samples_later_element_failure_retains_preceding_commit_and_re
 ) -> None:
     output = tmp_path / "partial_sample.zarr"
     cosmx(
-        {"sample_a": CosmxSample(path=decoded_cosmx_path, fovs=[1])},
+        {"sample_a": CosmxSample(path=decoded_cosmx_path, sections=1, fovs=[1])},
         output,
         instance_labels=False,
         compartment_labels=False,
@@ -291,7 +291,7 @@ def test_add_cosmx_samples_later_element_failure_retains_preceding_commit_and_re
     with pytest.raises(RuntimeError, match="planned labels failure"):
         add_cosmx_samples(
             output,
-            {"sample_b": CosmxSample(path=decoded_cosmx_path, fovs=[2])},
+            {"sample_b": CosmxSample(path=decoded_cosmx_path, sections=1, fovs=[2])},
             compartment_labels=False,
             points=False,
             image_chunks=(1, 4, 4),
@@ -308,7 +308,7 @@ def test_add_cosmx_samples_later_element_failure_retains_preceding_commit_and_re
     with pytest.raises(ValueError, match="sample identifiers already exist"):
         add_cosmx_samples(
             output,
-            {"sample_b": CosmxSample(path=decoded_cosmx_path, fovs=[2])},
+            {"sample_b": CosmxSample(path=decoded_cosmx_path, sections=1, fovs=[2])},
             instance_labels=False,
             compartment_labels=False,
             points=False,
@@ -322,7 +322,7 @@ def test_add_cosmx_samples_metadata_failure_removes_only_new_element_and_restore
 ) -> None:
     output = tmp_path / "metadata_failure.zarr"
     cosmx(
-        {"sample_a": CosmxSample(path=decoded_cosmx_path, fovs=[1])},
+        {"sample_a": CosmxSample(path=decoded_cosmx_path, sections=1, fovs=[1])},
         output,
         instance_labels=False,
         compartment_labels=False,
@@ -345,7 +345,7 @@ def test_add_cosmx_samples_metadata_failure_removes_only_new_element_and_restore
     with pytest.raises(RuntimeError, match="planned metadata failure"):
         add_cosmx_samples(
             output,
-            {"sample_b": CosmxSample(path=decoded_cosmx_path, fovs=[2])},
+            {"sample_b": CosmxSample(path=decoded_cosmx_path, sections=1, fovs=[2])},
             instance_labels=False,
             compartment_labels=False,
             points=False,
@@ -370,7 +370,7 @@ def test_add_cosmx_samples_commits_new_panel_with_its_first_points_element(
     plex.write_text(plex.read_text().replace("SystemControl1,SystemControl", "SystemControl2,SystemControl"))
     output = tmp_path / "panel_metadata_failure.zarr"
     cosmx(
-        {"sample_a": CosmxSample(path=source, fovs=[1])},
+        {"sample_a": CosmxSample(path=source, sections=1, fovs=[1])},
         output,
         images=False,
         instance_labels=False,
@@ -393,7 +393,7 @@ def test_add_cosmx_samples_commits_new_panel_with_its_first_points_element(
     with pytest.raises(RuntimeError, match="planned panel metadata failure"):
         add_cosmx_samples(
             output,
-            {"sample_b": CosmxSample(path=different_source, fovs=[2])},
+            {"sample_b": CosmxSample(path=different_source, sections=1, fovs=[2])},
             images=False,
             instance_labels=False,
             compartment_labels=False,
@@ -413,7 +413,7 @@ def test_add_cosmx_samples_commits_each_mosaic_element_independently(
 ) -> None:
     output = tmp_path / "second_mosaic_failure.zarr"
     cosmx(
-        {"sample_a": CosmxSample(path=decoded_cosmx_path, fovs=[2])},
+        {"sample_a": CosmxSample(path=decoded_cosmx_path, sections=1, fovs=[2])},
         output,
         instance_labels=False,
         compartment_labels=False,
@@ -435,7 +435,7 @@ def test_add_cosmx_samples_commits_each_mosaic_element_independently(
     with pytest.raises(RuntimeError, match="planned second mosaic metadata failure"):
         add_cosmx_samples(
             output,
-            {"sample_b": CosmxSample(path=decoded_cosmx_path, fovs=[1, 3])},
+            {"sample_b": CosmxSample(path=decoded_cosmx_path, sections=2, min_section_fovs=1, fovs=[1, 3])},
             instance_labels=False,
             compartment_labels=False,
             points=False,
@@ -460,7 +460,7 @@ def test_add_cosmx_samples_failure_in_later_requested_sample_keeps_earlier_sampl
 ) -> None:
     output = tmp_path / "later_sample_failure.zarr"
     cosmx(
-        {"sample_a": CosmxSample(path=decoded_cosmx_path, fovs=[1])},
+        {"sample_a": CosmxSample(path=decoded_cosmx_path, sections=1, fovs=[1])},
         output,
         instance_labels=False,
         compartment_labels=False,
@@ -479,8 +479,8 @@ def test_add_cosmx_samples_failure_in_later_requested_sample_keeps_earlier_sampl
         add_cosmx_samples(
             output,
             {
-                "sample_b": CosmxSample(path=decoded_cosmx_path, fovs=[2]),
-                "sample_c": CosmxSample(path=decoded_cosmx_path, fovs=[3]),
+                "sample_b": CosmxSample(path=decoded_cosmx_path, sections=1, fovs=[2]),
+                "sample_c": CosmxSample(path=decoded_cosmx_path, sections=1, fovs=[3]),
             },
             instance_labels=False,
             compartment_labels=False,
@@ -495,7 +495,7 @@ def test_add_cosmx_samples_failure_in_later_requested_sample_keeps_earlier_sampl
 
 
 def _write_valid_transcripts(root: Path) -> Path:
-    preview = _reader._preview_cosmx(_reader._discover_cosmx(root))
+    preview = _reader._preview_cosmx(_reader._discover_cosmx(root), sections=2, min_section_fovs=1)
     for fov in preview.included_fovs:
         path = preview.manifest.fovs_by_id[fov].transcripts
         assert path is not None

@@ -8,9 +8,9 @@ from spatialdata import SpatialData
 from spatialdata.models import TableModel, get_table_keys
 from spatialdata.transformations import get_transformation
 
-from harpy.io._cosmx._constants import _FOV_BOUNDS_KEY, _MOSAIC_KEY, _SAMPLE_ID_KEY
+from harpy.io._cosmx._constants import _FOV_BOUNDS_KEY, _MOSAIC_KEY
 from harpy.metadata._coordinate_systems import _coordinate_system_records, get_element_coordinate_system
-from harpy.metadata._registry import _COORDINATE_SYSTEMS_METADATA_KEY, _HARPY_METADATA_KEY
+from harpy.metadata._registry import _COORDINATE_SYSTEMS_METADATA_KEY, _HARPY_METADATA_KEY, _SAMPLE_ID_KEY
 from harpy.table.canonical_centers import CANONICAL_OBSM_KEY
 
 
@@ -25,8 +25,8 @@ def assign_cosmx_fovs(
     """Add the CosMx sample ID, mosaic number and FOV number of each row of a table to its ``.obs``, in place.
 
     For each segmentation mask that the table annotates, such as a custom
-    segmentation, on a mosaic (a group of adjacent FOVs stitched into one
-    image) written by :func:`harpy.io.cosmx`::
+    segmentation, on a mosaic written by :func:`harpy.io.cosmx` (a section or
+    stray section of FOVs, stitched into one image)::
 
         table.obsm["spatial_canonical"]          centers, in the mask's intrinsic frame
                   │

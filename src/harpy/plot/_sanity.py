@@ -9,10 +9,12 @@ from loguru import logger as log
 from shapely.affinity import translate
 from spatialdata import SpatialData
 
+from harpy._spatial_bounds import SpatialBounds, _normalize_xy_spatial_bounds
 from harpy.image._image import (
     _apply_transform,
     _get_boundary,
     _get_spatial_element,
+    _raise_crd_outside_element,
     _unapply_transform,
 )
 from harpy.plot._plot import _get_translation_values_shapes, _get_z_slice_polygons
@@ -38,7 +40,7 @@ def sanity(
     name_gene_column: str = _GENES_KEY,
     gene: str | None = None,
     radius: str | None = None,
-    crd: tuple[int, int, int, int] | None = None,
+    crd: SpatialBounds | tuple[float, float, float, float] | None = None,
     to_coordinate_system: str = "global",
     figsize: tuple[int, int] | None = None,
     output: Path | str | None = None,
@@ -89,7 +91,8 @@ def sanity(
         Column in the `shapes_name` specifying the radius. The radius will be applied using `geometry.buffer` before plotting `shapes_name`.
         Useful when the `geometry` of the `shapes_name` contains points instead of polygons.
     crd
-        Coordinates to define a rectangular region for plotting as (xmin, xmax, ymin, ymax).
+        Rectangular region to plot, in `to_coordinate_system`, as :class:`harpy.SpatialBounds`, for example
+        `hp.SpatialBounds(x=(xmin, xmax), y=(ymin, ymax))`. A tuple (xmin, xmax, ymin, ymax) is also accepted.
         If None, the entire image boundary is used.
     to_coordinate_system
         Coordinate system to plot.
@@ -108,10 +111,10 @@ def sanity(
         If both `image_name` and `labels_name` are specified.
     ValueError
         If `image_name` or `labels_name` is specified, and they are not found in `sdata.images` respectively `sdata.labels`.
+    ValueError
+        If `crd` has z bounds, invalid bounds, or does not overlap the plotted image or labels element.
     AttributeError
         If `sdata` does not contain a `points_name`.
-    Warning
-        If provided coordinates (crd) and image boundary do not have overlap.
     Warning
         If provided shapes_name is not present in the SpatialData object.
 
@@ -147,22 +150,24 @@ def sanity(
 
     se = _get_spatial_element(sdata, element_name=element_name)
 
-    _, ax = plt.subplots(figsize=(10, 10) if figsize is None else figsize)
-
     image_boundary = _get_boundary(se, to_coordinate_system=to_coordinate_system)
 
-    if crd is not None:
-        _crd = crd
-        crd = intersect_rectangles(crd, image_boundary)
+    bounds = _normalize_xy_spatial_bounds(crd, function="harpy.pl.sanity")
+    if bounds is not None:
+        crd = intersect_rectangles(bounds.as_tuple(), image_boundary)
         if crd is None:
-            log.warning(
-                f"Provided crd '{_crd}' and image_boundary '{image_boundary}' do not have any overlap. "
-                f"Please provide a crd that has some overlap with the image. Skipping."
+            _raise_crd_outside_element(
+                bounds,
+                se,
+                to_coordinate_system=to_coordinate_system,
+                element_name=element_name,
+                element_type="image" if is_image else "labels",
             )
-            return
     # if crd is None, set crd equal to image_boundary
     else:
         crd = image_boundary
+
+    _, ax = plt.subplots(figsize=(10, 10) if figsize is None else figsize)
 
     se, x_coords_orig, y_coords_orig = _apply_transform(se, to_coordinate_system=to_coordinate_system)
 

@@ -850,7 +850,7 @@ class Featurizer:
             + (center_of_mass["y_chunk"].astype(int) * nx)
             + center_of_mass["x_chunk"].astype(int)
         )
-        center_of_mass.sort_values(["chunk_idx", _INSTANCE_KEY], inplace=True)
+        center_of_mass = center_of_mass.sort_values(["chunk_idx", _INSTANCE_KEY])
         instance_ids = center_of_mass[_INSTANCE_KEY].values
 
         _chunks_without_depth_added = array_mask.chunks
@@ -907,14 +907,6 @@ class Featurizer:
         centroids = np.concatenate(centroids, axis=0)
         centroid_map = dict(zip(instance_ids.tolist(), centroids, strict=True))
 
-        center_of_mass.drop(
-            columns=[
-                "z",
-                "y",
-                "x",
-            ],
-            inplace=True,
-        )
         del center_of_mass
 
         # persisting speeds up processing, when we do not persist, it gets slower
@@ -1126,8 +1118,7 @@ class Featurizer:
 
             for _df in dfs:
                 _df[instance_key] = instance_ids
-                _df.sort_values(by=instance_key, inplace=True, ignore_index=True)
-            return dfs
+            return [_df.sort_values(by=instance_key, ignore_index=True) for _df in dfs]
         else:
             return instance_ids, quantiles
 
@@ -1207,7 +1198,7 @@ class Featurizer:
         radii_and_principal_axes = radii_and_principal_axes_lazy.compute().squeeze(1)
         df = pd.DataFrame(radii_and_principal_axes)
         df[instance_key] = instance_ids
-        df.sort_values(by=instance_key, inplace=True, ignore_index=True)
+        df = df.sort_values(by=instance_key, ignore_index=True)
         return df
 
     def _mean(

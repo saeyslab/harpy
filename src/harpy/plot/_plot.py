@@ -703,7 +703,7 @@ def _plot(
                     N=len(adata_view.uns[column + "_colors"]),
                 )
             if column in adata_view.obs.columns:
-                if pd.api.types.is_categorical_dtype(adata_view.obs[column]):
+                if isinstance(adata_view.obs[column].dtype, pd.CategoricalDtype):
                     is_categorical = True
                 else:
                     is_categorical = False

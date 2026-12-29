@@ -6,12 +6,13 @@ import pytest
 from anndata import AnnData
 from spatialdata import SpatialData
 from spatialdata.models import Image2DModel, Labels2DModel, PointsModel, TableModel
-from spatialdata.transformations import Identity, Translation
+from spatialdata.transformations import Affine, Identity, Scale, Sequence, Translation
 
 import harpy as hp
 from harpy.metadata import (
     get_coordinate_system_metadata,
     get_element_coordinate_system,
+    get_element_microns_per_pixel,
     validate_coordinate_system_metadata,
 )
 from harpy.metadata._coordinate_systems import _coordinate_system_records
@@ -95,13 +96,60 @@ def test_registry_that_is_not_a_mapping_raises():
         get_element_coordinate_system(sdata, "image")
 
 
+def _sdata_with_labels(transformation, record=RECORDS["s1_global_1"]):
+    """Labels with `transformation` to coordinate system 's1_global_1', which has `record`."""
+    sdata = SpatialData(labels={"labels": _labels({"s1_global_1": transformation})})
+    sdata.attrs[_HARPY_METADATA_KEY] = {
+        "metadata_version": 1,
+        _COORDINATE_SYSTEMS_METADATA_KEY: {"s1_global_1": record},
+    }
+    return sdata
+
+
+@pytest.mark.parametrize(
+    ("transformation", "expected"),
+    [
+        (Identity(), {"y": 0.12, "x": 0.12}),
+        (Translation([2, 2], axes=("y", "x")), {"y": 0.12, "x": 0.12}),
+        (Sequence([Scale([3.0, 2.0], axes=("y", "x")), Translation([5, 5], axes=("y", "x"))]), {"y": 0.36, "x": 0.24}),
+        # Scale y by 3 and x by 2, then rotate by 90°: a pixel keeps its length along each axis.
+        (
+            Affine(np.array([[0, -3, 0], [2, 0, 0], [0, 0, 1]]), input_axes=("x", "y"), output_axes=("x", "y")),
+            {"y": 0.36, "x": 0.24},
+        ),
+    ],
+)
+def test_get_element_microns_per_pixel(transformation, expected):
+    # microns_per_unit of 's1_global_1' is 0.12.
+    assert get_element_microns_per_pixel(_sdata_with_labels(transformation), "labels") == pytest.approx(expected)
+
+
+def test_get_element_microns_per_pixel_of_a_derived_element():
+    # A crop of the image keeps the image's coordinate system, and so its pixel size.
+    assert get_element_microns_per_pixel(_sdata(), "crop_labels") == pytest.approx({"y": 0.12, "x": 0.12})
+
+
+def test_get_element_microns_per_pixel_rejects_an_element_without_metadata():
+    with pytest.raises(ValueError, match="'unrecorded_labels' has no transformation to a coordinate system with Harpy"):
+        get_element_microns_per_pixel(_sdata(), "unrecorded_labels")
+
+
+@pytest.mark.parametrize("microns_per_unit", [None, 0, -0.12, float("nan"), float("inf"), True, "0.12"])
+def test_get_element_microns_per_pixel_rejects_an_invalid_microns_per_unit(microns_per_unit):
+    record = {"sample_id": "s1"} if microns_per_unit is None else {"microns_per_unit": microns_per_unit}
+    with pytest.raises(ValueError, match=r"'s1_global_1'.*holds 'microns_per_unit' .*positive, finite number"):
+        get_element_microns_per_pixel(_sdata_with_labels(Identity(), record=record), "labels")
+
+
 def test_public_functions_are_exported_at_the_top_level():
     assert hp.get_coordinate_system_metadata is get_coordinate_system_metadata
     assert hp.get_element_coordinate_system is get_element_coordinate_system
+    assert hp.get_element_microns_per_pixel is get_element_microns_per_pixel
     assert hp.validate_coordinate_system_metadata is validate_coordinate_system_metadata
     assert {
         "get_coordinate_system_metadata",
         "get_element_coordinate_system",
+        "get_element_microns_per_pixel",
         "validate_coordinate_system_metadata",
     } <= set(hp.__all__)
 

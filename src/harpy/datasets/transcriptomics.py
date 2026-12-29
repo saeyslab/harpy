@@ -302,14 +302,14 @@ def xenium_human_ovarian_cancer(
         raise ValueError(
             f"Name of the index of the AnnData table with name '{table_name}' should be {_CELL_INDEX}, please report this bug."
         )
-    adata.obs.reset_index(inplace=True)
+    obs = adata.obs.reset_index()
 
     cell_groups = pd.read_csv(path_cell_groups)
-    cell_groups.rename(columns={XeniumKeys.CELL_ID: _CELL_INDEX}, inplace=True)
+    cell_groups = cell_groups.rename(columns={XeniumKeys.CELL_ID: _CELL_INDEX})
     gene_groups = pd.read_csv(path_gene_groups)
 
     # i) check which cells in adata.obs could be matched to a group
-    missing = set(adata.obs[_CELL_INDEX]) - set(cell_groups[_CELL_INDEX])
+    missing = set(obs[_CELL_INDEX]) - set(cell_groups[_CELL_INDEX])
     if missing:
         log.info(
             f"{len(missing)} {XeniumKeys.CELL_ID} values in .obs not found in cell groups (e.g. {list(missing)[:5]}). These will be removed from the AnnData table."
@@ -323,8 +323,7 @@ def xenium_human_ovarian_cancer(
         )
 
     # merge cell groups with adata
-    adata.obs = pd.merge(adata.obs, cell_groups, how="left", on=_CELL_INDEX)
-    adata.obs.set_index(_CELL_INDEX, inplace=True)
+    adata.obs = pd.merge(obs, cell_groups, how="left", on=_CELL_INDEX).set_index(_CELL_INDEX)
 
     adata = adata[~adata.obs["group"].isna()].copy()  # copy because we can not pop on a view
 

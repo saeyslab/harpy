@@ -23,8 +23,9 @@ def cosmx_store(module_decoded_cosmx_path: Path, tmp_path_factory: pytest.TempPa
     output = tmp_path_factory.mktemp("cosmx") / "cosmx.zarr"
     sdata = cosmx(
         {
-            "sample_a": CosmxSample(path=module_decoded_cosmx_path),
-            "sample_b": CosmxSample(path=module_decoded_cosmx_path, fovs=[2, 3]),
+            # FOVs 1 and 2 lie side by side, FOV 3 far from them: two sections in both samples.
+            "sample_a": CosmxSample(path=module_decoded_cosmx_path, sections=2, min_section_fovs=1),
+            "sample_b": CosmxSample(path=module_decoded_cosmx_path, sections=2, min_section_fovs=1, fovs=[2, 3]),
         },
         output,
         compartment_labels=False,
