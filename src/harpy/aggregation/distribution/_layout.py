@@ -99,10 +99,11 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 import dask.array as da
+import numba
 import numpy as np
 from numpy.typing import NDArray
 
-_LOW_32_BITS = np.uint64(0xFFFFFFFF)
+from harpy.aggregation._partials import _group_labels
 
 # a piece of a tile: (chunk index, slice within the chunk, slice within the tile), per spatial axis
 Piece = tuple[tuple[int, ...], tuple[slice, ...], tuple[slice, ...]]
@@ -184,39 +185,56 @@ def _chunk_starts(chunks: tuple[tuple[int, ...], ...]) -> list[NDArray[np.int64]
     return [np.r_[0, np.cumsum(c)[:-1]].astype(np.int64) for c in chunks]
 
 
-def _sort_labels_with_positions(labels: NDArray, positions: NDArray[np.intp]) -> tuple[NDArray, NDArray[np.intp]]:
-    """Sort by label, keeping raster order within a label."""
-    low = labels.min()
-    span = int(labels.max()) - int(low)
-    if span < 2**32 and positions.size < 2**32:
-        keys = (labels - low).astype(np.uint64) << np.uint64(32)
-        keys |= positions.astype(np.uint64)
-        keys.sort()
-        return (keys >> np.uint64(32)).astype(labels.dtype) + low, (keys & _LOW_32_BITS).astype(np.intp)
-    order = np.argsort(labels, kind="stable")
-    return labels[order], positions[order]
+@numba.njit(nogil=True, cache=True)
+def _boxes_kernel(instance_index, nz, ny, nx, k):  # pragma: no cover (compiled)
+    # The smallest and the largest z, y, x of every instance index, both of shape (k, 3), the largest inclusive.
+    # The box is updated once per run of equal indices within a row, by the first and the last x of the run:
+    # the pixels between them cannot change it.
+    low = np.full((k, 3), np.iinfo(np.int64).max)
+    high = np.full((k, 3), -1)
+    row = 0  # position in `instance_index` of the first pixel of the row
+    for z in range(nz):
+        for y in range(ny):
+            x = 0
+            while x < nx:
+                instance = instance_index[row + x]
+                first = x
+                x += 1
+                while x < nx and instance_index[row + x] == instance:
+                    x += 1
+                low[instance, 0] = min(low[instance, 0], z)
+                high[instance, 0] = max(high[instance, 0], z)
+                low[instance, 1] = min(low[instance, 1], y)
+                high[instance, 1] = max(high[instance, 1], y)
+                low[instance, 2] = min(low[instance, 2], first)
+                high[instance, 2] = max(high[instance, 2], x - 1)
+            row += nx
+    return low, high
 
 
 def _chunk_instance_boxes(chunk: NDArray, offset: tuple[int, ...]) -> NDArray[np.int64]:
     """
     Per instance in `chunk`: ``[id, area, min_0..min_n, max_0..max_n]`` in global coordinates.
 
+    `_group_labels` gives the areas and the instance index of every pixel, from which `_boxes_kernel` reads the
+    boxes, without sorting the pixels.
+
     The table is int64, so uint64 ids of 2**63 and more wrap to negative values in it;
     `compute_instance_boxes` casts them back.
     """
     ndim = chunk.ndim
-    flat = chunk.reshape(-1)
-    positions = np.flatnonzero(flat)
-    if positions.size == 0:
+    if not chunk.any():  # only background, or no pixels at all, which `_group_labels` does not take
         return np.empty((0, 2 + 2 * ndim), dtype=np.int64)
-    labels, positions = _sort_labels_with_positions(flat[positions], positions)
-    starts = np.flatnonzero(np.r_[True, labels[1:] != labels[:-1]])
-    out = np.empty((starts.size, 2 + 2 * ndim), dtype=np.int64)
-    out[:, 0] = labels[starts]
-    out[:, 1] = np.diff(np.r_[starts, labels.size])
-    for axis, coordinate in enumerate(np.unravel_index(positions, chunk.shape)):
-        out[:, 2 + axis] = np.minimum.reduceat(coordinate, starts) + offset[axis]
-        out[:, 2 + ndim + axis] = np.maximum.reduceat(coordinate, starts) + offset[axis]
+    labels, counts, instance_index = _group_labels(chunk)
+    # a 2D chunk is one plane of a 3D chunk, whose z is left out of the table
+    shape_3d = (1,) * (3 - ndim) + chunk.shape
+    low, high = _boxes_kernel(instance_index, *shape_3d, labels.size)
+    instances = labels != 0
+    out = np.empty((np.count_nonzero(instances), 2 + 2 * ndim), dtype=np.int64)
+    out[:, 0] = labels[instances]
+    out[:, 1] = counts[instances]
+    out[:, 2 : 2 + ndim] = low[instances, 3 - ndim :] + offset
+    out[:, 2 + ndim :] = high[instances, 3 - ndim :] + offset
     return out
 
 

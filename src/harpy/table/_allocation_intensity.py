@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Iterable
-from functools import reduce
 from typing import Literal
 
 import anndata as ad
@@ -13,12 +12,25 @@ from loguru import logger as log
 from spatialdata import SpatialData
 from spatialdata.models import TableModel
 
+from harpy.aggregation._nan_policy import NanPolicy, check_nan_policy
+from harpy.aggregation.distribution._aggregator import DistributionAggregator
 from harpy.aggregation.moments._aggregator import MomentAggregator
 from harpy.image._image import _get_translation, get_dataarray
+from harpy.table._distribution_features import (
+    DISTRIBUTION_FEATURES,
+    QUANTILE_RULE,
+    canonical_distribution_feature,
+    compute_distribution_features,
+)
 from harpy.table._utils import _sanity_check_append_region
 from harpy.table.io._add_table import add_table
 from harpy.utils._deprecation import _renamed_functions
 from harpy.utils._keys import _CELL_INDEX, _CELLSIZE_KEY, _INSTANCE_KEY, _REGION_KEY, _SPATIAL
+from harpy.utils.utils import _make_list
+
+_MODES = ("sum", "mean", "median")
+# The statistics of MomentAggregator that `obs_stats` accepts, next to those of _distribution_features.py.
+_MOMENT_STATS = ("sum", "mean", "count", "var", "kurtosis", "skew", "max", "min")
 
 
 def aggregate_image(
@@ -27,7 +39,7 @@ def aggregate_image(
     labels_name: str | None = None,
     output_table_name: str = "table_intensities",
     channels: int | str | Iterable[int] | Iterable[str] | None = None,
-    mode: Literal["sum", "mean"] = "mean",
+    mode: Literal["sum", "mean", "median"] = "mean",
     obs_stats: list[str] | None = None,
     to_coordinate_system: str = "global",
     chunks: str | int | tuple[int, ...] | None = None,
@@ -39,6 +51,8 @@ def aggregate_image(
     instance_size_key: str = _CELLSIZE_KEY,
     cell_index_name: str = _CELL_INDEX,
     overwrite: bool = True,
+    *,
+    nan_policy: NanPolicy = "propagate",
 ) -> SpatialData:
     """
     Aggregate image intensities per labeled instance into a table.
@@ -47,8 +61,10 @@ def aggregate_image(
     channels of `image_name` are aggregated with `mode` into `.X` of
     `sdata.tables[output_table_name]`: one row per instance, one column per
     channel. The statistics in `obs_stats` are added to `.obs`, and the center
-    of mass of each instance to `.obsm[spatial_key]`. All of them are computed
-    in one pass over the image and the labels, with
+    of mass of each instance to `.obsm[spatial_key]`. The median, the quantiles,
+    the IQR and the MAD come from
+    :class:`harpy.aggregation.DistributionAggregator`, everything else from one
+    pass over the image and the labels with
     :class:`harpy.aggregation.MomentAggregator`.
 
     The image and labels elements must have the same spatial shape and the
@@ -91,18 +107,24 @@ def aggregate_image(
         its `c` coordinate. If `None`, all channels are used.
     mode
         Statistic stored in `.X`: `"mean"` for the mean intensity per instance,
-        `"sum"` for the total intensity.
+        `"sum"` for the total intensity, `"median"` for the median intensity.
     obs_stats
-        Statistics to add to `.obs`, as a list or a single string. Choose from
-        `"sum"`, `"mean"`, `"count"`, `"var"`, `"kurtosis"`, `"skew"`, `"max"`
-        and `"min"`.
+        Statistics to add to `.obs`, as a list or a single string:
 
-        - Each statistic except `"count"` is stored per channel as
-          `{stat}_{channel_name}`.
-        - `"count"`, the number of pixels per instance, is stored as
-          `instance_size_key`.
-        - The statistic given as `mode` is already in `.X` and is not added to
-          `.obs` again.
+        - `"sum"`, `"mean"`, `"count"`, `"var"`, `"kurtosis"`, `"skew"`, `"max"`
+          and `"min"`;
+        - `"median"`, `"iqr"` (interquartile range, `q0.75 - q0.25`), `"mad"`
+          (median absolute deviation from the median, unscaled), and
+          `"q<value>"` for a quantile, for example `"q0.1"`. The value is a
+          decimal number from 0 to 1, without sign or exponent. Its shortest
+          form names the column: `"q0.10"` gives `q0.1_{channel_name}`.
+
+        Each statistic except `"count"` is stored per channel as
+        `{stat}_{channel_name}`. `"count"`, the number of pixels per instance, is
+        stored as `instance_size_key`. The statistic given as `mode` is already
+        in `.X` and is not added to `.obs` again. In `.obs`, the statistics of the
+        first group come before those of the second, with max and min last in
+        their group.
     to_coordinate_system
         Coordinate system that holds `image_name` and `labels_name`. It should
         be in pixels: only the translation of the elements in it is used.
@@ -119,8 +141,8 @@ def aggregate_image(
         table holds only the rows of `labels_name`.
     calculate_center_of_mass
         If `True`, store the center of mass of each instance in
-        `.obsm[spatial_key]`. It is computed in the same pass over the labels
-        as the intensity statistics.
+        `.obsm[spatial_key]`. It is computed in the pass of
+        :class:`harpy.aggregation.MomentAggregator`.
     region_key
         Column in `.obs` holding the labels element of each row.
     instance_key
@@ -135,6 +157,23 @@ def aggregate_image(
     overwrite
         If `True`, replace `sdata.tables[output_table_name]` if it already
         exists.
+    nan_policy
+        What NaN pixels do to the intensity statistics of an instance, per
+        channel:
+
+        - `"propagate"` (default): every statistic of a channel in which the
+          instance has a NaN pixel is NaN. A warning reports the instances.
+        - `"omit"`: the statistics over the pixels that are not NaN. `"sum"` then
+          covers only those pixels, so an instance with NaN pixels gets a smaller
+          sum than it would without them. An instance whose pixels in a channel
+          are all NaN gets NaN there. An info message reports the instances.
+        - `"raise"`: a `ValueError`. It is raised after the computation, which is
+          what finds the NaN pixels.
+
+        Label 0 is background: its NaN pixels change nothing and are not
+        reported. `"count"` and the center of mass come from the labels alone.
+        The table does not record the policy, so with `append=True`, pass the
+        policy of the existing rows.
 
     Returns
     -------
@@ -145,6 +184,15 @@ def aggregate_image(
     The image and labels are processed chunk by chunk with Dask. For a
     Zarr-backed `sdata`, keep `chunks=None` and store the elements with chunks
     that suit both storage and computation.
+
+    The median, the quantiles, the IQR and the MAD are computed separately from
+    the other statistics, which reads the image again when both are requested.
+    The tasks for them read whole instances, so labels whose instances cover
+    large parts of the image, such as tissue regions, can need much memory. For
+    images of 32 bits or less with few instances (up to 341 for images of 16 and
+    32 bits), the pixel values are then counted chunk by chunk instead, which
+    needs less memory and reads images of 32 bits two to six times. When that is
+    not possible, a warning says what to do. The results are the same.
 
     Examples
     --------
@@ -184,12 +232,13 @@ def aggregate_image(
     See Also
     --------
     harpy.tb.add_feature_matrix : per-instance intensity and morphology features in `.obsm`.
-    harpy.aggregation.MomentAggregator : the per-instance statistics used here, from Dask arrays.
+    harpy.aggregation.MomentAggregator, harpy.aggregation.DistributionAggregator : the per-instance
+        statistics used here, from Dask arrays.
     """
-    assert mode in ["sum", "mean"], "'mode' must be either 'sum' or 'mean'."
-    if obs_stats is not None:
-        if isinstance(obs_stats, str):
-            obs_stats = [obs_stats]
+    if mode not in _MODES:
+        raise ValueError(f"'mode' is {mode!r}; choose from {list(_MODES)}.")
+    obs_stats = _normalize_obs_stats(obs_stats, mode)
+    check_nan_policy(nan_policy)
     if image_name is None:
         image_name = [*sdata.images][-1]
         log.warning(
@@ -275,86 +324,75 @@ def aggregate_image(
         )
         _array_mask_rechunked = _array_mask_rechunked.rechunk(_array_img.chunks[1:])
 
-    aggregator = MomentAggregator(
-        mask_dask_array=_array_mask_rechunked,
-        image_dask_array=_array_img,
-        instance_key=instance_key,
-    )
-
-    # Every statistic in one pass: the mode, then the statistics for .obs with max and min
-    # last, as .obs orders them, then the center of mass.
-    other_stats = [stat for stat in obs_stats if stat != mode] if obs_stats is not None else []
-    obs_stats_funcs = [stat for stat in other_stats if stat not in ("max", "min")]
-    obs_stats_funcs += [stat for stat in ("max", "min") if stat in other_stats]
-    stats_funcs = [mode, *obs_stats_funcs]
+    # Both aggregators return a row for every instance. MomentAggregator computes its statistics and the
+    # center of mass in one pass, DistributionAggregator the median, the quantiles, the IQR and the MAD.
+    moment_stats = [stat for stat in (mode, *obs_stats) if stat in _MOMENT_STATS]
+    distribution_stats = [stat for stat in (mode, *obs_stats) if stat not in _MOMENT_STATS]
     if calculate_center_of_mass:
-        stats_funcs.append("center_of_mass")
-    # Without an index, the rows are every label of the mask, background included, in ascending order.
-    dfs = aggregator.aggregate_stats(stats_funcs=stats_funcs)
+        moment_stats.append("center_of_mass")
+    # DistributionAggregator counts the pixels of every instance to place its tiles, so the count alone
+    # needs no pass of MomentAggregator. The mode is then the median, as "count" is not a mode.
+    count_from_distribution = moment_stats == ["count"]
 
-    def rename_columns(_df: pd.DataFrame, prefix: str):
-        # helper function to rename column of a dataframe to prefix_channel_name
-        new_columns = []
-        for _name in _df.columns:
-            if _name != instance_key:
-                new_columns.append(f"{prefix}_{channels[_name]}")
-            else:
-                new_columns.append(_name)
-        _df.columns = new_columns
+    frames: dict[str, pd.DataFrame] = {}
+    if moment_stats and not count_from_distribution:
+        moment_aggregator = MomentAggregator(
+            mask_dask_array=_array_mask_rechunked,
+            image_dask_array=_array_img,
+            instance_key=instance_key,
+        )
+        dfs = moment_aggregator.aggregate_stats(stats_funcs=moment_stats, nan_policy=nan_policy)
+        frames.update(zip(moment_stats, dfs, strict=True))
+    if distribution_stats:
+        distribution_aggregator = DistributionAggregator(
+            mask_dask_array=_array_mask_rechunked,
+            image_dask_array=_array_img,
+            instance_key=instance_key,
+        )
+        frames.update(compute_distribution_features(distribution_aggregator, distribution_stats, nan_policy))
+        if count_from_distribution:
+            # float32, as MomentAggregator returns it
+            count = distribution_aggregator.instance_table[[instance_key, "area"]].astype({"area": np.float32})
+            frames["count"] = count.rename(columns={"area": 0})
 
-    df_X = dfs[0]  # the first one is the mode
-
-    if obs_stats_funcs:
-        df_obs = dfs[1 : 1 + len(obs_stats_funcs)]
-        for _df, _prefix in zip(df_obs, obs_stats_funcs, strict=True):
-            if _prefix != "count":
-                rename_columns(_df, prefix=_prefix)
-            else:
-                _df.columns = [instance_size_key if _name == 0 else _name for _name in _df.columns]
-        # merge
-        df_obs = reduce(lambda left, right: pd.merge(left, right, how="inner", on=instance_key), df_obs)
-
-    _cells_id = df_X[instance_key].values
-    # A copy, so that the table's matrix is writable: under copy-on-write, pandas returns read-only views.
-    channel_intensities = df_X.drop([instance_key], axis=1).to_numpy(copy=True)
+    # Join on the instance ids, not on the row positions: only MomentAggregator has a row for the background.
+    # The ids of the mode, ascending, give the rows of the table.
+    frames = {stat: frame.set_index(instance_key).drop(index=0, errors="ignore") for stat, frame in frames.items()}
+    instance_ids = frames[mode].index
+    frames = {stat: frame.loc[instance_ids] for stat, frame in frames.items()}
 
     channels = list(map(str, channels))
     var = pd.DataFrame(index=channels)
     var.index = var.index.map(str)
     var.index.name = "channels"
 
-    # _cells_id = unique(se_labels.data).compute()  # two times computation of unique labels, this is not necessary.
-    cells = pd.DataFrame(index=_cells_id)
+    obs_columns = {
+        instance_key: instance_ids.to_numpy().astype(int),
+        region_key: pd.Categorical([labels_name] * len(instance_ids)),
+    }
+    for stat in obs_stats:
+        if stat == "count":
+            obs_columns[instance_size_key] = frames[stat][0].to_numpy()
+        else:
+            for position, channel in enumerate(channels):
+                obs_columns[f"{stat}_{channel}"] = frames[stat][position].to_numpy()
     _uuid_value = str(uuid.uuid4())[:8]
-    cells.index = cells.index.map(lambda x: f"{x}_{labels_name}_{_uuid_value}")
-    cells.index.name = cell_index_name
-    adata = AnnData(X=channel_intensities, obs=cells, var=var)
-
-    adata.obs[instance_key] = _cells_id.astype(int)
-    adata.obs[region_key] = pd.Categorical([labels_name] * len(adata.obs))
-    # remove background intensity
-    adata = adata[adata.obs[instance_key] != 0]
-    _cells_id = _cells_id[_cells_id != 0]
+    cell_index = pd.Index([f"{x}_{labels_name}_{_uuid_value}" for x in instance_ids], name=cell_index_name, dtype=str)
+    # A copy, so that the table's matrix is writable: under copy-on-write, pandas returns read-only views.
+    # Rows contiguous in memory, as tables are mostly read by row; pandas holds the columns contiguous.
+    channel_intensities = np.array(frames[mode].to_numpy(), order="C")
+    adata = AnnData(X=channel_intensities, obs=pd.DataFrame(obs_columns, index=cell_index), var=var)
 
     if calculate_center_of_mass:
-        # center of the cells, (z, y, x), in the row order of df_X, without background
-        df_center = dfs[-1]
+        # center of the cells, (z, y, x)
         # A copy, as it is changed in place below: under copy-on-write, pandas returns read-only views.
-        coordinates = df_center[df_center[instance_key] != 0].drop(columns=[instance_key]).to_numpy(copy=True)
+        coordinates = frames["center_of_mass"].to_numpy(copy=True)
         coordinates += np.array([0, t1y, t1x])  # we account for possible translation in y and x
         # swap y and x, because adata.obsm["SPATIAL"] requires x,y.
         coordinates[:, [-2, -1]] = coordinates[:, [-1, -2]]
         if to_squeeze:
             coordinates = coordinates[:, -2:]
         adata.obsm[spatial_key] = coordinates
-
-    # merge the obs
-    if obs_stats_funcs:
-        df_obs = df_obs[df_obs[instance_key] != 0]
-        assert adata.obs.shape[0] == df_obs.shape[0], "Number of observations in `adata.obs` and `df_obs` do not match."
-        adata.obs = (
-            adata.obs.reset_index().merge(df_obs, on=[instance_key], how="inner").set_index(cell_index_name, drop=True)
-        )
 
     if append:
         region = []
@@ -391,6 +429,28 @@ def aggregate_image(
     )
 
     return sdata
+
+
+def _normalize_obs_stats(obs_stats: str | Iterable[str] | None, mode: str) -> list[str]:
+    """The statistics to add to ``.obs``, in the order of its columns: without duplicates and without `mode`.
+
+    The moment statistics come first, with max and min last, then the distribution statistics, with
+    quantiles under their canonical name.
+    """
+    requested = [] if obs_stats is None else _make_list(obs_stats)
+    names = [stat if stat in _MOMENT_STATS else canonical_distribution_feature(stat) for stat in requested]
+    unsupported = [stat for stat, name in zip(requested, names, strict=True) if name is None]
+    if unsupported:
+        raise ValueError(
+            f"Unsupported statistic(s) in 'obs_stats': {unsupported}. Please choose statistics from "
+            f"{[*_MOMENT_STATS, *DISTRIBUTION_FEATURES]}, or {QUANTILE_RULE}."
+        )
+    names = [name for name in dict.fromkeys(names) if name != mode]
+    return [
+        *(name for name in names if name in _MOMENT_STATS and name not in ("max", "min")),
+        *(name for name in ("max", "min") if name in names),
+        *(name for name in names if name not in _MOMENT_STATS),
+    ]
 
 
 __getattr__ = _renamed_functions(__name__, namespace="harpy.tb", renamed={"allocate_intensity": "aggregate_image"})

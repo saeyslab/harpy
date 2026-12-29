@@ -27,6 +27,7 @@ from harpy.aggregation import DistributionAggregator
 from harpy.aggregation.distribution._aggregator import _cut, _group_tile, _index_dtype
 from harpy.aggregation.distribution._layout import (
     ChunkPlan,
+    _chunk_instance_boxes,
     assign_owner_chunks,
     compute_instance_boxes,
     plan_cuts,
@@ -309,6 +310,43 @@ def test_compute_instance_boxes_matches_numpy(shape, chunks, dtype):
         assert boxes.area[k] == len(where)
         np.testing.assert_array_equal(boxes.bbox_min[k], where.min(axis=0))
         np.testing.assert_array_equal(boxes.bbox_max[k], where.max(axis=0))
+
+
+@pytest.mark.parametrize(
+    ("mask", "offset"),
+    [
+        (_synthetic_mask()[0], (30, 7)),
+        (_synthetic_mask(shape=(4, 40, 50), n_seeds=30), (2, 30, 7)),
+        (np.random.default_rng(0).integers(0, 21, size=(30, 40)), (30, 7)),
+        # with a table entry per id, this label range would take 16 GB: these ids are grouped with pd.factorize
+        (np.random.default_rng(0).choice([0, 3, 10**9], size=(30, 40)), (30, 7)),
+        (np.random.default_rng(0).choice([-4, 0, 6], size=(30, 40)), (30, 7)),
+        (np.full((3, 5), 8), (30, 7)),
+        # a run at the end of a row and one at the start of the next are two runs, not one
+        (np.array([[0, 0, 5], [5, 0, 0]]), (30, 7)),
+    ],
+    ids=["cells 2D", "cells 3D", "scattered", "wide id range", "negative id", "no background", "run across rows"],
+)
+def test_chunk_instance_boxes_matches_find_objects(mask, offset):
+    """The table of one chunk, in coordinates of the whole mask, against `scipy.ndimage.find_objects`."""
+    ids, index = np.unique(mask, return_inverse=True)
+    index = index.reshape(mask.shape)
+    boxes = ndimage.find_objects(index + 1)  # it takes labels from 1 on
+    expected = []
+    for position in np.flatnonzero(ids):
+        low = [axis.start + start for axis, start in zip(boxes[position], offset, strict=True)]
+        high = [axis.stop - 1 + start for axis, start in zip(boxes[position], offset, strict=True)]
+        expected.append([ids[position], np.count_nonzero(index == position), *low, *high])
+    table = _chunk_instance_boxes(mask, offset)
+    assert table.dtype == np.int64
+    np.testing.assert_array_equal(table[np.argsort(table[:, 0])], expected)
+
+
+@pytest.mark.parametrize("shape", [(4, 5), (2, 4, 5), (0, 5)], ids=["2D", "3D", "no pixels"])
+def test_chunk_instance_boxes_without_instances(shape):
+    table = _chunk_instance_boxes(np.zeros(shape, dtype=np.int32), (0,) * len(shape))
+    assert table.shape == (0, 2 + 2 * len(shape))
+    assert table.dtype == np.int64
 
 
 @pytest.mark.parametrize(

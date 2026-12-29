@@ -1491,6 +1491,13 @@ Decisions, taken 2026-12-23:
       1.0 s on the tiles and 14.9 s with `method="histogram"`. A path forced by `method` gives no
       warning. The estimate takes the item size of the image instead of 4 bytes: 21 bytes plus one
       value per pixel of the tile.
+- [x] Decided 2026-12-29: the warning gives advice that users of the `hp.tb` functions can follow, who
+      cannot pass `method` or `depth`. For smaller tiles it also names the `chunks` parameter of those
+      functions: they rechunk the labels to the chunks of the image, so smaller chunks of the labels
+      alone change nothing there. Casting the image to 32 bits they can do themselves. `method` is
+      named as a parameter of `harpy.aggregation.DistributionAggregator`, which they can call
+      directly. One text for every caller, without a parameter that says who calls. `depth=None` needs
+      no such care, as the `hp.tb` functions always pass it.
 - [x] Decided 2026-12-29: a table of the path per case (dtype, number of instances, size of the largest
       tile, `depth`) goes into the class docstring and `aggregation.md`, with the docs
       below, after the measurements, as they may change the rule.
@@ -1693,61 +1700,68 @@ Files: [`harpy/table/_add_feature_matrix.py`](../../src/harpy/table/_add_feature
 
 Feature names:
 
-- [ ] Distribution features: `"median"`, `"iqr"` (`q0.75 - q0.25`), `"mad"` (unscaled median
+- [x] Distribution features: `"median"`, `"iqr"` (`q0.75 - q0.25`), `"mad"` (unscaled median
       absolute deviation from the median) and `"q<value>"`. They are intensity features: they need
       `image_name`, follow `channels`, and count towards `source_channels`.
-- [ ] A `"q<value>"` name matches `^q(\d+\.?\d*|\.\d+)$`, with a value in `[0, 1]`, and is stored
+- [x] A `"q<value>"` name matches `^q(\d+\.?\d*|\.\d+)$`, with a value in `[0, 1]`, and is stored
       under its canonical name from `_quantile_name`. Names equal after canonicalization are
       duplicates and dropped, as other duplicates are. `"median"` and `"q0.5"` may both be requested;
       their columns are equal.
-- [ ] Other names starting with `q` (`"q"`, `"q1.5"`, `"qfoo"`, `"q-0.1"`, `"q1e-5"`, `"q0.2_5"`)
+- [x] Other names starting with `q` (`"q"`, `"q1.5"`, `"qfoo"`, `"q-0.1"`, `"q1e-5"`, `"q0.2_5"`)
       raise a `ValueError` that names them and gives the accepted form, next to the list of supported
       features.
-- [ ] Columns are `f"{feature}__{channel}"`, as for the moment features: `median__CD3`,
+- [x] The rule and the translation to the arguments of `DistributionAggregator` are in a new module,
+      `harpy/table/_distribution_features.py`, as section 4 needs both too.
+- [x] Columns are `f"{feature}__{channel}"`, as for the moment features: `median__CD3`,
       `q0.1__CD3`, `iqr__CD3`, `mad__CD3`. As today, the intensity columns come first, in the order
       of `features`, then the morphology columns.
 
 Computation:
 
-- [ ] A keyword-only parameter `nan_policy="propagate"`, passed to both aggregators.
-- [ ] When updating an existing table, compare `nan_policy` with the stored metadata right after
+- [x] A keyword-only parameter `nan_policy="propagate"`, passed to both aggregators.
+- [x] When updating an existing table, compare `nan_policy` with the stored metadata right after
       `_existing_feature_matrix` reads it, before any computation.
-- [ ] `_compute_pair_feature_frame` builds a third frame, next to the `MomentAggregator` frame and the
+- [x] `_compute_pair_feature_frame` builds a third frame, next to the `MomentAggregator` frame and the
       regionprops frame, with a new `_compute_distribution_feature_frame`, only when distribution
       features are requested.
-- [ ] It runs `DistributionAggregator` on the labels and the selected channels as
+- [x] It runs `DistributionAggregator` on the labels and the selected channels as
       `_prepare_raster_arrays` returns them, with `depth=None` and `index=None`. It translates the
       names: `"median"`, `"iqr"` and `"mad"` as they are, and all `"q<value>"` names as
       `"quantiles"` with `q` their values.
-- [ ] Its rows are the instances without background, sorted; instance ids are cast to `int`, as
+- [x] Its rows are the instances without background, sorted; instance ids are cast to `int`, as
       `_without_background` does. It is outer-merged on `instance_key` with the other frames, as
       today.
-- [ ] `"area"` comes from the `MomentAggregator` pass if it runs for moment features, and otherwise,
+- [x] `"area"` comes from the `MomentAggregator` pass if it runs for moment features, and otherwise,
       when `DistributionAggregator` runs, from its `instance_table`, which reuses its bounding-box
       pass. `MomentAggregator` thus runs only for moment features, or for `"area"` without
       distribution features. Requesting moment and distribution features reads the image twice.
 
 Metadata:
 
-- [ ] `features` holds the canonical names, for example `["mean", "median", "q0.1", "q0.9", "area"]`.
-- [ ] A new field `nan_policy`, named in `_metadata.py` as `_NAN_POLICY_FIELD`: the requested policy,
+- [x] `features` holds the canonical names, for example `["mean", "median", "q0.1", "q0.9", "area"]`.
+- [x] A new field `nan_policy`, named in `_metadata.py` as `_NAN_POLICY_FIELD`: the requested policy,
       or `None` without intensity features.
-- [ ] `_merge_feature_matrix_metadata` also compares `nan_policy`, reading a missing field as missing,
-      not as `None`. Its message keeps the phrase "compatible schema", which existing storage tests
-      match, and names the field that differs, with the stored and the requested value. Its fix: pass
-      the stored policy; for metadata without the field, written before this change, remove the
-      matrix and compute it again for every region.
-- [ ] Quantiles need no change there: `feature_columns` holds their values, so an update with other
+- [x] `_check_existing_feature_metadata` compares `nan_policy`, before the calculation, reading a
+      missing field as missing, not as `None`. Changed 2026-12-29: planned in
+      `_merge_feature_matrix_metadata` as well, which would compare the same values again. The checks
+      of the schema version, the source kind and `regions` moved with it, so they fail before the
+      calculation too; `_merge_feature_matrix_metadata` keeps those of the columns and channels. Between
+      a matrix with and one without intensity features, the message is that of differing columns, as
+      passing the stored policy would not help. The message keeps the phrase "compatible schema",
+      which existing storage tests match, and names the field that differs, with the stored and the
+      requested value. Its fix: pass the stored policy; for metadata without the field, written
+      before this change, remove the matrix and compute it again for every region.
+- [x] Quantiles need no change there: `feature_columns` holds their values, so an update with other
       quantiles is rejected already.
-- [ ] `docs/development/metadata.md`: the field in the layout, and an example with a quantile name.
+- [x] `docs/development/metadata.md`: the field in the layout, and an example with a quantile name.
 
 Docstring:
 
-- [ ] The supported features, the `"q<value>"` rule, the column names, and `nan_policy`.
-- [ ] Notes: what each policy gives, that label 0 is background, and that under `"omit"` `sum` covers
-      only the valid pixels. Distribution features read the image a second time, or, for images of 32
-      bits that take the histograms, two to six times more. On the tiles, a task reads the bounding boxes of
-      the instances it owns, so labels whose instances cover large parts of the image, such as tissue
+- [x] The supported features, the `"q<value>"` rule, the column names, and `nan_policy`.
+- [x] Notes, and the parameter `nan_policy`: what each policy gives, that label 0 is background, and
+      that under `"omit"` `sum` covers only the valid pixels. Distribution features read the image a
+      second time, or, for images of 32 bits that take the histograms, two to six times more. On the
+      tiles, a task reads the bounding boxes of the instances it owns, so labels whose instances cover large parts of the image, such as tissue
       regions, make one task read those parts whole. The exception: images of 32 bits or less take
       the histograms for such labels, chunk by chunk, up to 341 instances for images of 16 and 32
       bits. So the note holds for images of 64 bits, such as float64, and for more instances than
@@ -1756,67 +1770,67 @@ Docstring:
 Tests, in [`test_add_feature_matrix.py`](../../src/harpy/_tests/test_table/test_add_feature_matrix.py)
 and [`test_add_feature_matrix_storage.py`](../../src/harpy/_tests/test_table/test_add_feature_matrix_storage.py):
 
-- [ ] Distribution features, 2D and 3D, several channels: the columns equal the output of
+- [x] Distribution features, 2D and 3D, several channels: the columns equal the output of
       `DistributionAggregator` for the same labels, channels and statistics.
       [Tests against scipy](#tests-against-scipy) checks the values.
-- [ ] Mixed with moment and morphology features: column order, `features`, `source_channels` and
+- [x] Mixed with moment and morphology features: column order, `features`, `source_channels` and
       `nan_policy`. The test that asserts the exact set of metadata fields gets `nan_policy`.
-- [ ] An image with NaN pixels, also in the background, under each policy: moment and distribution
+- [x] An image with NaN pixels, also in the background, under each policy: moment and distribution
       features equal the output of both aggregators under that policy.
-- [ ] `"area"` with only distribution features equals `"area"` from `MomentAggregator`.
-- [ ] Canonical `"q<value>"` names, duplicates, and invalid names.
-- [ ] Updating an existing table: the same quantiles and policy succeed; other quantiles and another
+- [x] `"area"` with only distribution features equals `"area"` from `MomentAggregator`.
+- [x] Canonical `"q<value>"` names, duplicates, and invalid names.
+- [x] Updating an existing table: the same quantiles and policy succeed; other quantiles and another
       policy are rejected, the policy before any computation. Metadata without `nan_policy` is
       rejected, with and without intensity features.
-- [ ] A backed update with distribution features.
-- [ ] `hp.tb.concat` rejects two tables whose feature matrices differ in `nan_policy`, and a table
+- [x] A backed update with distribution features.
+- [x] `hp.tb.concat` rejects two tables whose feature matrices differ in `nan_policy`, and a table
       whose metadata lacks the field next to one that has it, naming the field.
 
 ## 4. `hp.tb.aggregate_image`
 
 Files: [`harpy/table/_allocation_intensity.py`](../../src/harpy/table/_allocation_intensity.py).
 
-- [ ] `mode` accepts `"sum"`, `"mean"` and `"median"`, typed `Literal["sum", "mean", "median"]`. The
+- [x] `mode` accepts `"sum"`, `"mean"` and `"median"`, typed `Literal["sum", "mean", "median"]`. The
       `assert` becomes a `ValueError` that names the accepted modes.
-- [ ] `obs_stats` accepts `"median"`, `"iqr"`, `"mad"` and `"q<value>"`, with the rule of section 3.
+- [x] `obs_stats` accepts `"median"`, `"iqr"`, `"mad"` and `"q<value>"`, with the rule of section 3.
       They are stored per channel as `f"{stat}_{channel}"`: `median_CD3`, `q0.1_CD3`. Validate
       `obs_stats` before any computation, with an error that lists every accepted name. Today an
       unknown name fails inside `MomentAggregator`, whose message lists only the moment statistics.
-- [ ] A keyword-only parameter `nan_policy="propagate"`, after `overwrite`, as the other parameters
+- [x] A keyword-only parameter `nan_policy="propagate"`, after `overwrite`, as the other parameters
       can be given by position; passed to both aggregators.
-- [ ] Order in `.obs`: the moment statistics as today, with max and min last, then the distribution
+- [x] Order in `.obs`: the moment statistics as today, with max and min last, then the distribution
       statistics in the order requested. The statistic given as `mode` is not added to `.obs`, as
       today.
-- [ ] With `mode="median"`, `.X` comes from `DistributionAggregator`. `"count"` comes from the
+- [x] With `mode="median"`, `.X` comes from `DistributionAggregator`. `"count"` comes from the
       `MomentAggregator` pass if it runs for other statistics, and otherwise from
       `DistributionAggregator.instance_table`. `MomentAggregator` thus runs only for `mode="sum"` or
       `"mean"`, for moment statistics in `obs_stats`, or for the center of mass.
-- [ ] Join `.X`, the `.obs` statistics and the center of mass on `instance_key`, not by row position.
-      Today the center of mass is
+- [x] Join `.X`, the `.obs` statistics and the center of mass on `instance_key`, not by row position.
+      Before, the center of mass was
       [aligned by position](https://github.com/saeyslab/harpy/blob/5759046d8edecf1813c06a9512380940ca1f8e02/src/harpy/table/_allocation_intensity.py#L341)
-      with `.X`, which only holds because both come from one `MomentAggregator` call.
-- [ ] Docstring: `mode`, `obs_stats`, `nan_policy`, the **Writes** block, and the notes of section 3.
+      with `.X`, which only held because both came from one `MomentAggregator` call.
+- [x] Docstring: `mode`, `obs_stats`, `nan_policy`, the **Writes** block, and the notes of section 3.
       The introduction says today that every statistic comes from one pass with `MomentAggregator`;
       describe the two aggregators. `nan_policy` is not recorded, so `append=True` can join rows
       computed under different policies.
-- [ ] The pixel-clustering caller (`mode="sum"`) keeps the default `"propagate"`. Its NaN pixels are
+- [x] The pixel-clustering caller (`mode="sum"`) keeps the default `"propagate"`. Its NaN pixels are
       background (see [Background](#where-nan-pixels-come-from)), so neither its results nor its log
       change.
 
 Tests, in [`test_allocation_intensity.py`](../../src/harpy/_tests/test_table/test_allocation_intensity.py):
 
-- [ ] `mode="median"`, 2D and 3D, with the center of mass and moment statistics in `obs_stats`:
+- [x] `mode="median"`, 2D and 3D, with the center of mass and moment statistics in `obs_stats`:
       `.X`, `.obs` and the center of mass equal the output of the aggregators, per instance.
       [Tests against scipy](#tests-against-scipy) checks the values.
-- [ ] Distribution statistics in `obs_stats`: names and order, and values equal to the output of
+- [x] Distribution statistics in `obs_stats`: names and order, and values equal to the output of
       `DistributionAggregator`.
-- [ ] `mode="median"` with `obs_stats="count"` only: `count` equals that of `MomentAggregator`, and no
+- [x] `mode="median"` with `obs_stats="count"` only: `count` equals that of `MomentAggregator`, and no
       `MomentAggregator` pass runs.
-- [ ] An image with NaN pixels, also in the background, under each policy: `.X` and `.obs` equal the
+- [x] An image with NaN pixels, also in the background, under each policy: `.X` and `.obs` equal the
       output of both aggregators under that policy.
-- [ ] `append=True` with distribution statistics.
-- [ ] Write and read back a Zarr-backed table with a `q0.1_<channel>` column, whose name holds a dot.
-- [ ] Error messages for an invalid `mode`, invalid `obs_stats` and an invalid `nan_policy`.
+- [x] `append=True` with distribution statistics.
+- [x] Write and read back a Zarr-backed table with a `q0.1_<channel>` column, whose name holds a dot.
+- [x] Error messages for an invalid `mode`, invalid `obs_stats` and an invalid `nan_policy`.
 
 ## Implementation order
 
@@ -1836,8 +1850,8 @@ In this order, running the focused tests of each step:
 7. [x] [Histograms instead of tiles](#histograms-instead-of-tiles-for-images-of-32-bits-or-less),
        before section 3, so that the notes of sections 3 and 4 describe both paths once, and their
        tests, which compare with `DistributionAggregator`, run on both.
-8. [ ] Section 3: `add_feature_matrix`.
-9. [ ] Section 4: `aggregate_image`.
+8. [x] Section 3: `add_feature_matrix`.
+9. [x] Section 4: `aggregate_image`.
 10. [ ] A broader run of `src/harpy/_tests/test_table/`, `src/harpy/_tests/test_utils/` and
         `src/harpy/_tests/test_aggregation/` at the end, as section 2 changes results of every caller
         of `MomentAggregator`; ask before running it.
@@ -1867,7 +1881,8 @@ In this order, running the focused tests of each step:
   statistics are requested; pixel clustering uses `mode="sum"`.
 - Images of 16 and 32 bits with more than 341 instances and a tile over the budget take the tiles
   under `"auto"`, with a warning. The `hp.tb` functions expose neither `method` nor
-  `depth`, so their users can only follow its advice on the chunks of the labels.
+  `depth`, so their users pass smaller `chunks`, as the warning says, or call
+  `DistributionAggregator` with `method="histogram"` themselves.
 - `nan_policy="raise"` raises only after the pass over the image, or, for images of 32 bits with
   histograms, after the first pass. `aggregate_stats_lazy` logs nothing. It raises from a task, which
   names the instances of one tile only, or with histograms those of one chunk of channels; for images
@@ -2906,3 +2921,30 @@ In this order, running the focused tests of each step:
     and in `aggregation.md`, checked row by row against `choose_path`; which
     [Limitations](#limitations) concern only the tiles; and `moments.md`, which said that the
     histograms would share `_tree_reduce`.
+
+- 2026-12-29: [Section 3](#3-hptbadd_feature_matrix), step 8: `hp.tb.add_feature_matrix` takes
+  `"median"`, `"iqr"`, `"mad"` and `"q<value>"`, and `nan_policy`, which its metadata records. The
+  rule for the names is in `harpy/table/_distribution_features.py`, for section 4 too. Metadata that an
+  update cannot keep is now rejected before the calculation, except for other columns or channels. The
+  warning of `"auto"` about large tiles names what `hp.tb` users can do.
+
+- 2026-12-29: [Section 4](#4-hptbaggregate_image), step 9: `hp.tb.aggregate_image` takes
+  `mode="median"`, the distribution statistics in `obs_stats`, and `nan_policy`. It joins the
+  statistics and the center of mass on the instance ids. The arguments are checked before anything is
+  read, and duplicates in `obs_stats` are dropped; before, a statistic given twice was computed and
+  joined twice. For the modes and statistics that existed, the tables equal those of the code before
+  this step in 80 cases: 2D and 3D, uint16 and float32 with NaN pixels, each with `append=True`.
+
+- 2026-12-29: the bounding-box pass finds the boxes of a mask chunk without sorting its pixels.
+  `_group_labels` gives the areas and the instance index of every pixel, and a new numba kernel in
+  `_layout.py`, `_boxes_kernel`, reads the boxes from that index, once per run of equal pixels in a
+  row. This replaces `_sort_labels_with_positions`, which the entry of 2026-12-23 on the radix sort
+  kept.
+  - The results equal those of the sort on 3,000 random masks (2D and 3D, every integer dtype) and on
+    the labels of 37,631 × 54,089 pixels, 407,124 instances. On those labels, the pass takes 1.6 s
+    instead of 3.8 s, of which about 1 s is reading, and the process peaks at 0.64 GiB instead of 0.96.
+  - Per chunk of 2048 × 2048 pixels, on one thread: 7 ms instead of 94 with 60% of the pixels in
+    cells, and 14 instead of 148 for scattered labels. A chunk with a single small cell takes 6.6 ms
+    instead of 4.5, as the background pixels are grouped too.
+  - New tests: `test_chunk_instance_boxes_matches_find_objects`, against `scipy.ndimage`, and
+    `test_chunk_instance_boxes_without_instances`.

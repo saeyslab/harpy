@@ -29,9 +29,9 @@ The page uses four terms:
 
 The code is in `src/harpy/aggregation/moments/_aggregator.py`. Its module docstring gives the
 formulas that merge the centered sums and the design choices behind the tasks. `_group_labels` and
-`_tree_reduce` are in `src/harpy/aggregation/_partials.py`; the histograms of
-`DistributionAggregator` use `_group_labels` too. The last section follows one small mask through
-these functions.
+`_tree_reduce` are in `src/harpy/aggregation/_partials.py`; `DistributionAggregator` uses
+`_group_labels` too, to find the bounding boxes of the instances and for its histograms. The last
+section follows one small mask through these functions.
 
 ## From chunks to partial results
 
