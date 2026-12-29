@@ -660,8 +660,10 @@ After the move, as the page names `hp.aggregation`; independent of sections 3 an
 decisions on the docs.
 
 Files: [`docs/development/aggregation.md`](../../docs/development/aggregation.md) (new),
-`docs/_static/img/distribution_aggregator_tiles.svg` and
+`docs/_static/img/distribution_aggregator_tiles.svg`,
+`docs/_static/img/distribution_aggregator_pieces.svg` and
 `docs/_static/img/distribution_aggregator_task.svg` (new),
+[`docs/development/aggregation_figures.py`](../../docs/development/aggregation_figures.py) (new),
 [`docs/contributing.md`](../../docs/contributing.md), [`docs/index.md`](../../docs/index.md),
 [`docs/conf.py`](../../docs/conf.py), and for the canonical-center page
 [`docs/development/canonical_centers.md`](../../docs/development/canonical_centers.md) (moved),
@@ -671,19 +673,23 @@ Files: [`docs/development/aggregation.md`](../../docs/development/aggregation.md
 
 The figure and the flowchart were drafted and reviewed on 2026-12-22, and the figure was redrawn the
 same day at the width of the page as two figures. The first was redrawn on 2026-12-23 with the
-terms owner chunk and tile:
+terms owner chunk and tile, and on 2026-12-29 by `docs/development/aggregation_figures.py`, on the
+same mask, together with a new figure for pieces and cuts:
 
 - The figures: a synthetic mask of 96 × 144 pixels in chunks of 48 × 48, with synthetic pixel
-  values; the owner chunks, tiles, grouping, sorts and quantiles come from
-  `compute_instance_boxes`, `assign_owner_chunks`, `plan_tiles`, `_group_tile`,
-  `sort_by_instance` and `instance_quantiles`. The first figure, under "From chunks to tasks",
-  has three panels in a row: (a) chunks and instances, those that cross a chunk border in dark
-  gray; (b) owner chunks, with the midpoint of each bounding box, colored for chunks (0, 1) and
-  (1, 1); (c) the tiles of those two chunks, with the bounding boxes of their instances and a long
-  instance that stretches one tile into both neighbouring chunks. The second, before the paragraph
-  on one task, is (d): one task of tile (0, 1), with the sorted values per instance with q0.25,
-  median and q0.75, and the second sort of the MAD. Each panel has a title and a short key of its
-  marks; the page text explains them.
+  values; the owner chunks, tiles, pieces, cuts, grouping, sorts and quantiles come from
+  `compute_instance_boxes`, `assign_owner_chunks`, `plan_tiles`, `tile_pieces`, `plan_cuts`,
+  `_group_tile`, `sort_by_instance` and `instance_quantiles`. The first figure, under "From chunks
+  to tasks", has three panels in a row: (a) chunks and instances, those that cross a chunk border
+  in dark gray; (b) owner chunks, with the midpoint of each bounding box, colored for chunks (0, 1)
+  and (1, 1); (c) the tiles of those two chunks, with the bounding boxes of their instances and a
+  long instance that stretches one tile into both neighbouring chunks. The second, before the
+  paragraph on pieces and cuts, has two: (d) the pieces of those two tiles, on the mask with a gap
+  at every chunk border; (e) the cuts, a graph from the six chunks, through their cuts, drawn as
+  diamonds, to the six tiles, with a key that also says what "no cut" means: no other tile needs a
+  piece of the chunk. The third, before the paragraph on one task, is (f): one task of tile (0, 1),
+  with the sorted values per instance with q0.25, median and q0.75, and the second sort of the
+  MAD. Each panel has a title and a short key of its marks; the page text explains them.
 - The flowchart: the eager steps (quantiles to read, bounding boxes, owner chunks, tiles),
   the Dask graph (grouping per tile, statistics per tile and channel chunk, blocks stacked along
   the instances, channel chunks joined), then `aggregate_stats` (compute, sort by instance id,
@@ -695,21 +701,35 @@ Tasks:
 - [x] `docs/development/aggregation.md`: a title and a short text per step, the figures, and the
       flowchart in a ` ```mermaid ` block, as in `docs/development/storage.md`. The text also says
       what `index` and `depth` change, which the flowchart leaves out, and links to the API entries
-      of both aggregators. A comment in the page source (`%` in MyST) names the commit the figures were
-      drawn from, and that they were drawn with Harpy's layout and statistics functions on a
-      synthetic mask.
-- [x] `docs/_static/img/distribution_aggregator_tiles.svg` (a to c, 26 KB) and
-      `docs/_static/img/distribution_aggregator_task.svg` (d, 46 KB), which replace the first draft,
+      of both aggregators. An HTML comment in the page source (`<!-- … -->`, hidden in Sphinx,
+      VS Code's preview and on GitHub, unlike a MyST `%` comment) names the script that draws (a)
+      to (e) on the synthetic mask with Harpy's layout functions, and says that no script for (f) is
+      in the repository.
+- [x] `docs/_static/img/distribution_aggregator_tiles.svg` (a to c, 33 KB),
+      `docs/_static/img/distribution_aggregator_pieces.svg` (d and e, 35 KB) and
+      `docs/_static/img/distribution_aggregator_task.svg` (f, 45 KB), which replace the first draft,
       `distribution_aggregator.svg`. Text is kept as text (`svg.fonttype = "none"`), which makes the
       files smaller than text drawn as paths. Each has a line saying that the mask or the values
       are synthetic. The `trailing-whitespace` hook strips spaces at line ends inside their path
       data, which leaves the paths as they are.
+- [x] `docs/development/aggregation_figures.py` draws the first two from the mask, recovered pixel for
+      pixel from the first drawing of (a), whose script was lost: discs and one bar, with the ids of
+      tile (0, 1) 4 to 8, as in (f). It also draws `docs/_static/img/moment_aggregator_chunks.svg`,
+      the figure of `docs/development/moments.md` on the same mask, whose script and pixel values
+      were lost too: the parts of the long instance get synthetic values around the means of the
+      first drawing (24.8, 37.0 and 50.9), and `_chunk_partial` and `_merge` compute the parts and
+      their merge (38.2). An HTML comment above each page's first figure names the script. Its output
+      is the same on every run (no date, fixed SVG ids), and it strips trailing spaces itself, so the
+      hook leaves its files as they are. The script of the task figure was lost too, so its title was
+      changed from (d) to (f) by hand.
 - [x] `docs/conf.py`: `mermaid_height = "auto"`.
 - [x] `docs/contributing.md`: the page in the Development toctree, after `development/deprecations`
       and before `development/canonical_centers`, each with a "See …" section; both pages out of the
-      top-level toctree of `docs/index.md`. The figure paths are absolute (`/_static/img/…`), and
-      the links of and to the canonical-center page follow its move: `docs/api.md`,
-      `docs/development/metadata.md` (twice) and its own two links to `api.md`.
+      top-level toctree of `docs/index.md`. The figures are Markdown images with paths relative to
+      the page (`../_static/img/…`), not `{figure}` directives with absolute paths, so that VS
+      Code's preview and GitHub show them too; and the links of and to the canonical-center page
+      follow its move: `docs/api.md`, `docs/development/metadata.md` (twice) and its own two links
+      to `api.md`.
 - [x] The Notes of `DistributionAggregator`: one line that links the page, with `:doc:`.
 - [x] Render the flowchart with `mmdc` to check its syntax.
 - [x] Build the docs once to check the page, the figure and the link from the docstring; ask before
