@@ -280,8 +280,10 @@ def add_feature_matrix(
         Add morphology features to table observations.
     harpy.table.io.add_table_components_by_region
         Update regional measurements and their metadata in an attached table.
-    harpy.aggregation.MomentAggregator, harpy.aggregation.DistributionAggregator
-        The per-instance statistics used here, from Dask arrays.
+    harpy.aggregation.MomentAggregator
+        Sum, mean, variance and other moments per instance, from Dask arrays.
+    harpy.aggregation.DistributionAggregator
+        Median, quantiles, IQR and MAD per instance, from Dask arrays.
 
     Examples
     --------
