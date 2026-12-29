@@ -5,6 +5,8 @@ import dask
 import numpy as np
 import pytest
 from dask.distributed import Client, LocalCluster
+from spatialdata import SpatialData
+from spatialdata.models import Image2DModel, Image3DModel
 
 from harpy.utils._keys import _SPATIAL
 
@@ -95,6 +97,51 @@ def test_flowsom_multi_c(sdata_multi_c_no_backed):
         fsom.get_cell_data()[-2].to_df()["0"].values[0]
         == sdata_multi_c_no_backed[image_name].sel(c=[0]).data[0, coord[0], coord[1]].compute()
     )
+
+
+@pytest.mark.skipif(not importlib.util.find_spec("flowsom"), reason="requires the flowSOM library")
+@pytest.mark.parametrize(
+    ("shape", "chunks", "expected_chunksize"),
+    [
+        ((3, 64, 64), (3, 32, 32), (32, 32)),
+        ((3, 64, 64), 16, (16, 16)),
+        ((3, 64, 64), None, (64, 64)),
+        ((3, 2, 64, 64), (3, 1, 32, 32), (1, 32, 32)),
+    ],
+)
+@pytest.mark.parametrize("n_images", [1, 3])
+def test_flowsom_chunks(shape, chunks, expected_chunksize, n_images):
+    import flowsom as fs
+
+    from harpy.image.pixel_clustering._clustering import flowsom
+
+    model, dims = (Image2DModel, "cyx") if len(shape) == 3 else (Image3DModel, "czyx")
+    rng = np.random.default_rng(0)
+    sdata = SpatialData(
+        images={
+            f"image_{i}": model.parse(rng.random(shape, dtype=np.float32), dims=tuple(dims)) for i in range(n_images)
+        }
+    )
+
+    sdata, _, _ = flowsom(
+        sdata,
+        image_name=[f"image_{i}" for i in range(n_images)],
+        output_cluster_labels_name=[f"clusters_{i}" for i in range(n_images)],
+        output_metacluster_labels_name=[f"metaclusters_{i}" for i in range(n_images)],
+        fraction=0.5,
+        n_clusters=3,
+        chunks=chunks,
+        # the default model calls a parallel numba function in predict, which aborts Python when Dask runs it
+        # from several threads and numba only has its workqueue threading layer (e.g. on macOS)
+        model=fs.models.BatchFlowSOMEstimator,
+        xdim=3,
+        ydim=3,
+    )
+
+    # the requested chunks should be used for every image, not only for the first one
+    for i in range(n_images):
+        assert sdata.labels[f"clusters_{i}"].data.chunksize == expected_chunksize
+        assert sdata.labels[f"metaclusters_{i}"].data.chunksize == expected_chunksize
 
 
 @pytest.mark.skipif(not importlib.util.find_spec("flowsom"), reason="requires the flowSOM library")
