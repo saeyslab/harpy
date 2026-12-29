@@ -3,7 +3,7 @@
 One pass over the labels finds the area and bounding box of every instance. Each instance is then
 owned by exactly one chunk of the labels array: the chunk that contains the midpoint of its bounding
 box. The tile of a chunk is the smallest box that holds the bounding boxes of the instances the chunk
-owns: the pixels its tasks cut out of the labels and out of the image. Every owned instance is
+owns: the pixels its tasks take from the labels and from the image. Every owned instance is
 complete in it, so a tile can be smaller than its chunk, reach into neighbouring chunks, and overlap
 other tiles.
 
@@ -20,7 +20,7 @@ each piece from its chunk to its place in the tile. For a mask of 8 × 8 pixels 
 the midpoint of the box, (3.5, 3.5), lies in chunk (0, 0). The tile of chunk (0, 0) is then
 rows 2:6 and columns 1:7, and reaches into the three other chunks; its four pieces are A to D:
 
-    columns    0 1 2 3   4 5 6 7
+    columns    0 1 2 3 4 5 6 7
               +-------+-------+
     row 0     |. . . .|. . . .|
         1     |. . . .|. . . .|
@@ -48,8 +48,8 @@ rows 2:6 and columns 1:7, and reaches into the three other chunks; its four piec
 
 `tile_pieces` finds the pieces per axis and combines them: the rows 2:6 cross row chunks 0 and 1,
 the columns 1:7 cross column chunks 0 and 1, so four pieces. A tile inside one chunk has one
-piece, and `assemble_tile` returns a view of that chunk. The image is cut to the same tile with its
-own pieces, as it may be chunked differently; its channel axis is copied whole.
+piece, and `assemble_tile` returns a view of that chunk. The image is stitched to the same tile from
+its own pieces, as it may be chunked differently; its channel axis is copied whole.
 
 Cuts.
 
@@ -98,7 +98,6 @@ from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-import dask
 import dask.array as da
 import numpy as np
 from numpy.typing import NDArray
@@ -124,7 +123,7 @@ class TilePlan:
     """
     The plan of one tile.
 
-    The chunk that owns its instances, those instances, and the tile: the pixels its tasks cut out.
+    The chunk that owns its instances, those instances, and the tile: the pixels its tasks take.
     """
 
     chunk: tuple[int, ...]  # the owner chunk, whose index also names the tile
@@ -199,7 +198,12 @@ def _sort_labels_with_positions(labels: NDArray, positions: NDArray[np.intp]) ->
 
 
 def _chunk_instance_boxes(chunk: NDArray, offset: tuple[int, ...]) -> NDArray[np.int64]:
-    """Per instance in `chunk`: ``[id, area, min_0..min_n, max_0..max_n]`` in global coordinates."""
+    """
+    Per instance in `chunk`: ``[id, area, min_0..min_n, max_0..max_n]`` in global coordinates.
+
+    The table is int64, so uint64 ids of 2**63 and more wrap to negative values in it;
+    `compute_instance_boxes` casts them back.
+    """
     ndim = chunk.ndim
     flat = chunk.reshape(-1)
     positions = np.flatnonzero(flat)
@@ -216,25 +220,62 @@ def _chunk_instance_boxes(chunk: NDArray, offset: tuple[int, ...]) -> NDArray[np
     return out
 
 
+def _chunk_instance_boxes_in_block(chunk: NDArray, block_info: dict | None = None) -> NDArray[np.object_]:
+    """`_chunk_instance_boxes` of one chunk, for `map_blocks`: the table as the one element of an object array."""
+    offset = tuple(start for start, _ in block_info[0]["array-location"])
+    table = np.empty((1,) * chunk.ndim, dtype=object)
+    table[(0,) * chunk.ndim] = _chunk_instance_boxes(chunk, offset)
+    return table
+
+
 def compute_instance_boxes(mask: da.Array) -> InstanceBoxes:
     """One pass over `mask`: the area and bounding box of every non-zero instance."""
     ndim = mask.ndim
-    starts = _chunk_starts(mask.chunks)
-    delayed_chunks = mask.to_delayed()
-    tasks = [
-        dask.delayed(_chunk_instance_boxes)(
-            delayed_chunks[index], tuple(int(starts[a][i]) for a, i in enumerate(index))
-        )
-        for index in np.ndindex(mask.numblocks)
-    ]
-    table = np.concatenate(dask.compute(*tasks), axis=0)
+    # One array with one element per chunk: the table of that chunk. We do not use a dask.delayed per chunk:
+    # dask then goes through the tasks of all chunks once per output, so its overhead grows with the square
+    # of the number of chunks. For 10,000 small chunks that took 8 s, against 2 s with map_blocks.
+    tables = mask.map_blocks(
+        _chunk_instance_boxes_in_block,
+        chunks=tuple((1,) * n for n in mask.numblocks),
+        dtype=object,
+        meta=np.empty((0,) * ndim, dtype=object),
+    ).compute()
+    # `tables` is a NumPy object array of shape `mask.numblocks`. Each element is the table of one chunk, with
+    # one row per instance in that chunk: [id, area, min_0..min_n, max_0..max_n]. The min and max are in
+    # coordinates of the whole mask, the max inclusive. An instance that crosses chunks has a row in the table
+    # of each of them, for the part inside that chunk: its area there is not its total area. For example, for
+    # instances 5 and 7 in a mask of 8 × 8 pixels in chunks of 4 × 4:
+    #
+    #     columns    0 1 2 3 4 5 6 7
+    #               +-------+-------+
+    #     row 0     |. . . .|. . . .|
+    #         1     |. . . .|. . . 7|        tables[0, 0]   [[5, 6, 2, 1, 3, 3]]
+    #         2     |. 5 5 5|5 5 5 7|        tables[0, 1]   [[5, 6, 2, 4, 3, 6],
+    #         3     |. 5 5 5|5 5 5 7|                        [7, 3, 1, 7, 3, 7]]
+    #               +-------+-------+
+    #         4     |. 5 5 5|5 5 5 7|        tables[1, 0]   [[5, 6, 4, 1, 5, 3]]
+    #         5     |. 5 5 5|5 5 5 .|        tables[1, 1]   [[5, 6, 4, 4, 5, 6],
+    #         6     |. . . .|. . . .|                        [7, 1, 4, 7, 4, 7]]
+    #         7     |. . . .|. . . .|
+    #               +-------+-------+
+    #
+    # `table` stacks these rows. The rows of one instance are then merged into one: the sum of the areas, the
+    # smallest min and the largest max.
+    #
+    #     instance 5     area 6 + 6 + 6 + 6 = 24     min (2, 1)     max (5, 6)
+    #     instance 7     area 3 + 1 = 4              min (1, 7)     max (4, 7)
+    table = np.concatenate(tables.ravel().tolist(), axis=0)
     if table.shape[0] == 0:
         empty = np.empty((0, ndim), dtype=np.int64)
         return InstanceBoxes(np.empty(0, dtype=mask.dtype), np.empty(0, dtype=np.int64), empty, empty)
-    table = table[np.argsort(table[:, 0], kind="stable")]
-    first = np.flatnonzero(np.r_[True, table[1:, 0] != table[:-1, 0]])
+    # the dtype of the mask undoes the wrap of uint64 ids of 2**63 and more in the int64 table, so that the
+    # ids sort by their value
+    labels = table[:, 0].astype(mask.dtype)
+    order = np.argsort(labels, kind="stable")
+    table, labels = table[order], labels[order]
+    first = np.flatnonzero(np.r_[True, labels[1:] != labels[:-1]])
     return InstanceBoxes(
-        ids=table[first, 0].astype(mask.dtype),
+        ids=labels[first],
         area=np.add.reduceat(table[:, 1], first),
         bbox_min=np.minimum.reduceat(table[:, 2 : 2 + ndim], first, axis=0),
         bbox_max=np.maximum.reduceat(table[:, 2 + ndim :], first, axis=0),

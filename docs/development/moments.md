@@ -33,6 +33,10 @@ formulas that merge the centered sums and the design choices behind the tasks. `
 
 ## From chunks to partial results
 
+<!-- docs/development/aggregation_figures.py draws this figure on the synthetic mask of
+aggregation.md, with the parts and their merge from Harpy's own functions: run it again after a
+change to them. -->
+
 ![Three panels on a small labels mask in six chunks. (a) The chunks and the instances, some of which cross a chunk border. (b) The same mask with a gap along every chunk border: each chunk sees only its own part of an instance, and the three parts of a long instance are colored by their chunk. (c) The pixel values of those three parts as dots, one row per part with its mean, and below them all pixels of the long instance with the merged mean.](../_static/img/moment_aggregator_chunks.svg)
 
 From chunks to parts and their merge, on the mask of the `DistributionAggregator` figure. An
@@ -135,12 +139,12 @@ This section follows the mask and the image of the walkthrough in
 [How `DistributionAggregator` works](aggregation.md), with one `z` plane, through the functions of
 `src/harpy/aggregation/moments/_aggregator.py`, for `aggregate_stats(("count", "mean", "var"))`.
 
-| Step                                                                | Function                                         | Runs                                | Reads     |
-| ------------------------------------------------------------------- | ------------------------------------------------ | ----------------------------------- | --------- |
-| 1. Group the pixels of a chunk by label                             | `_group_labels`                                  | a task per chunk and batch          | the mask  |
-| 2. The count, mean and centered sums of every label in the chunk    | `_chunk_image_stats`                             | in the same task, per channel chunk | the image |
-| 3. Merge the partial results of all chunks, `split_every` at a time | `_merge_numba`, or `_merge`, from `_tree_reduce` | a task per merge                    |           |
-| 4. The statistics of the labels in `index`                          | the end of `MomentAggregator.aggregate_stats`    | once, after the graph is computed   |           |
+| Step                                                                | Function                                                              | Runs                                | Reads     |
+| ------------------------------------------------------------------- | --------------------------------------------------------------------- | ----------------------------------- | --------- |
+| 1. Group the pixels of a chunk by label                             | `_group_labels`                                                       | a task per chunk and batch          | the mask  |
+| 2. The count, mean and centered sums of every label in the chunk    | `_chunk_image_stats`                                                  | in the same task, per channel chunk | the image |
+| 3. Merge the partial results of all chunks, `split_every` at a time | `_merge_numba`, or `_merge`, from `_tree_reduce`                      | a task per merge                    |           |
+| 4. The statistics of the labels in `index`                          | the end of `MomentAggregator.aggregate_stats`, which calls `find_ids` | once, after the graph is computed   |           |
 
 `_chunk_partial` runs steps 1 and 2 in one task. The whole mask and the image: 4 × 8 pixels, stored
 as two chunks of 4 × 4, one channel. Instance 7 crosses the border between the chunks.
@@ -324,7 +328,9 @@ in chunk (0, 0), 22.5 in chunk (0, 1), and 23 over its six values. The merged pa
 **Step 4: the end of `aggregate_stats`.** With `index=[4, 7, 9, 12]`, for each label of `index`, it
 finds the row of that label in the merged result: `np.searchsorted` gives the row where the label
 would be, and a check that the row holds that label finds the labels that are not in the mask.
-Label 12 is not:
+`find_ids` searches in the dtype of the mask: `np.searchsorted` compares uint64 with int64 as
+float64, which cannot tell labels above 2**53 apart, so `index` is cast first, and a value the cast
+changes is not in the mask either. Label 12 is not:
 
 ```text
   merged labels = [0, 4, 7, 9]
