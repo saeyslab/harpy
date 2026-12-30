@@ -49,8 +49,9 @@ METHODS = ("auto", "tiles", "histogram")
 
 MAX_TASK_BYTES = 256 << 20  # 256 MiB of counts per task, or of a tile before the histograms replace it
 _COPIES_PER_MERGE = 3  # a merge task holds two partial results and their sum
-_GROUP_BYTES_PER_PIXEL = 21  # of the task that groups the mask of a tile; the stitched image adds its own
-_TILE_BYTES_PER_OWNED_PIXEL = 30  # the most the statistics task needs
+# the most that `find_runs` needs per pixel of the tile: 8 for the copy of the mask, 4 for the lookup table, 12 per run
+_GROUP_BYTES_PER_PIXEL = 24
+_RUN_BYTES = 8  # the start and the length of a run of an owned instance
 
 Group = tuple[NDArray, NDArray[np.intp], NDArray[np.intp]]  # what `_group_labels` returns
 
@@ -74,10 +75,18 @@ def tile_task_bytes(tile_pixels: NDArray[np.int64], owned_pixels: NDArray[np.int
     """
     An estimate, per tile, of what its tasks need for one channel of an image of `dtype`.
 
-    It leaves out the chunks a task receives. The histograms receive the chunks as well, so counting them
-    would choose by the size of the chunks, not of the tile.
+    The larger of its two tasks, `_group_tile` and `_tile_statistics` of `_aggregator.py`. The number of runs is not
+    known before the mask is grouped, so this assumes the most there can be: a run per pixel, at 8 bytes per owned run.
+    The mask of a tissue has far fewer, and then needs about half of the estimate or less.
+
+    `_tile_statistics` stitches several channels of a small tile at a time, up to 8 MiB, which this ignores, as it is
+    far below the budget of a task. It also leaves out the chunks a task receives. The histograms receive the chunks
+    as well, so counting them would choose by the size of the chunks, not of the tile.
     """
-    return (_GROUP_BYTES_PER_PIXEL + dtype.itemsize) * tile_pixels + _TILE_BYTES_PER_OWNED_PIXEL * owned_pixels
+    group = _GROUP_BYTES_PER_PIXEL * tile_pixels + _RUN_BYTES * owned_pixels
+    # a copy of the channel, the sorted values, and two buffers for the largest instance, at most all owned pixels
+    statistics = dtype.itemsize * tile_pixels + (_RUN_BYTES + 3 * dtype.itemsize) * owned_pixels
+    return np.maximum(group, statistics)
 
 
 @dataclass(frozen=True)

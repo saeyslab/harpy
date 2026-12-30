@@ -24,7 +24,8 @@ from loguru import logger
 from scipy import ndimage
 
 from harpy.aggregation import DistributionAggregator
-from harpy.aggregation.distribution._aggregator import _cut, _group_tile, _index_dtype
+from harpy.aggregation.distribution import _aggregator
+from harpy.aggregation.distribution._aggregator import _cut, _group_tile
 from harpy.aggregation.distribution._layout import (
     ChunkPlan,
     _chunk_instance_boxes,
@@ -38,7 +39,6 @@ from harpy.aggregation.distribution._order_statistics import (
     build_stat_spec,
     instance_mad,
     instance_quantiles,
-    sort_by_instance,
 )
 
 Q = (0.1, 0.25, 0.9)
@@ -410,34 +410,21 @@ def test_chunk_instance_boxes_without_instances(shape):
     ids=["int32", "sparse ids", "uint64 above 2**63"],
 )
 def test_group_tile_finds_the_owned_pixels(dtype, largest_id):
-    """`_group_tile` returns the positions, instance index and count of the owned pixels."""
+    """`_group_tile` returns the runs of the owned pixels, by instance, in a tile stitched from two pieces."""
     rng = np.random.default_rng(0)
     mask = rng.choice(np.array([0, 3, 7, 9, largest_id], dtype=dtype), size=(20, 30))
     owned_ids = np.array([3, 9, largest_id], dtype=dtype)  # 0 is background, 7 is owned by another chunk
-    tile = (slice(0, 20), slice(0, 30))  # the whole mask, one chunk
-    pixel_positions, instance_index, counts = _group_tile(
-        0, [((0, 0), tile, tile)], mask.shape, mask.dtype, owned_ids, mask
-    )
+    rows = slice(0, 20)
+    # two chunks of 15 columns: the first whole, the second as the copy of its cut for tile 0
+    pieces = [
+        ((0, 0), (rows, slice(0, 15)), (rows, slice(0, 15))),
+        ((0, 1), (rows, slice(0, 15)), (rows, slice(15, 30))),
+    ]
+    runs = _group_tile(0, pieces, mask.shape, mask.dtype, owned_ids, mask[:, :15], {0: mask[:, 15:].copy()})
+    positions = np.concatenate([np.arange(a, a + n) for a, n in zip(runs.starts, runs.lengths, strict=True)])
     flat = mask.reshape(-1)
-    expected_positions = np.flatnonzero(np.isin(flat, owned_ids))
-    position_of = {int(label): k for k, label in enumerate(owned_ids)}
-    np.testing.assert_array_equal(pixel_positions, expected_positions)
-    np.testing.assert_array_equal(instance_index, [position_of[int(label)] for label in flat[expected_positions]])
-    np.testing.assert_array_equal(counts, [(flat == label).sum() for label in owned_ids])
-    assert pixel_positions.dtype == instance_index.dtype == np.int32  # a tile of fewer than 2**31 pixels
-
-
-@pytest.mark.parametrize(
-    ("n_pixels", "expected"),
-    [(1, np.int32), (2**31 - 1, np.int32), (2**31, np.int64), (2**40, np.int64)],
-)
-def test_index_dtype_switches_to_int64_at_2_31_pixels(n_pixels, expected):
-    """
-    The positions and instance index of a tile are int32 below 2**31 pixels and int64 from 2**31 on.
-
-    The largest position in a tile of 2**31 - 1 pixels is 2**31 - 2, which fits int32.
-    """
-    assert _index_dtype(n_pixels) == expected
+    np.testing.assert_array_equal(positions, np.concatenate([np.flatnonzero(flat == label) for label in owned_ids]))
+    np.testing.assert_array_equal(runs.counts, [(flat == label).sum() for label in owned_ids])
 
 
 @pytest.mark.parametrize(
@@ -663,6 +650,20 @@ def test_cuts_in_the_graph_of_aggregate_stats_lazy():
                 assert not np.shares_memory(copies[t], chunk_array)
 
 
+@pytest.mark.parametrize("stitch_bytes", [1, 3 * 24 * 20 * 2, 2**20])
+def test_channels_of_tile_stitches_a_few_channels_at_a_time(monkeypatch, stitch_bytes):
+    """One, three or all of 7 channels at a time give every channel, from one piece and from two."""
+    monkeypatch.setattr(_aggregator, "_STITCH_BYTES", stitch_bytes)
+    image = _image((24, 20), n_channels=7, dtype=np.uint16)
+    rows, columns = slice(0, 24), slice(0, 20)
+    one = [((0, 0), (rows, columns), (rows, columns))], [image]
+    top, bottom = (slice(0, 10), columns), (slice(0, 14), columns)
+    two = [((0, 0), top, top), ((1, 0), bottom, (slice(10, 24), columns))], [image[:, :10], image[:, 10:]]
+    for pieces, arrays in (one, two):
+        channels = list(_aggregator._channels_of_tile((24, 20), 7, image.dtype, pieces, arrays))
+        np.testing.assert_array_equal(channels, image.reshape(7, -1))
+
+
 def test_aggregate_stats_lazy_adds_one_graph_layer():
     """The graph of `aggregate_stats_lazy` has one layer besides those of the mask and the image, not one per tile."""
     mask = da.from_array(_synthetic_mask(), chunks=(1, 48, 48))
@@ -743,27 +744,43 @@ def test_aggregate_stats_without_final_task():
     assert not [key for key in graph if chunk_keys <= get_dependencies(graph, key)]
 
 
-@pytest.mark.parametrize("dtype", [np.bool_, np.uint8, np.int8, np.uint16, np.int16, np.uint32, np.int32, np.float16])
-def test_packed_sort_is_exact(dtype):
-    rng = np.random.default_rng(0)
-    instance_index = rng.integers(0, 50, 5000)
-    if dtype == np.bool_:
-        values = rng.random(5000) < 0.5
-    elif np.issubdtype(dtype, np.integer):
-        info = np.iinfo(dtype)
-        values = rng.integers(info.min, info.max, 5000, endpoint=True, dtype=dtype)
-    else:
-        values = rng.normal(size=5000).astype(dtype)
-    expected = values[np.lexsort((values, instance_index))]
-    np.testing.assert_array_equal(sort_by_instance(instance_index, values), expected)
+@pytest.mark.parametrize("dtype", [np.uint16, np.int16, np.float32, np.float64])
+def test_one_quantile_equals_that_of_a_request_for_more(dtype):
+    """A request for one quantile selects its two values; one for more statistics sorts all. Also with NaN pixels."""
+    mask = _synthetic_mask()
+    image = _image(mask.shape, n_channels=2, dtype=np.int16).astype(dtype)
+    if np.issubdtype(dtype, np.floating):
+        image[0].reshape(-1)[::7] = np.nan
+    aggregator = DistributionAggregator(
+        da.from_array(mask, chunks=(1, 48, 48)), da.from_array(image, chunks=(2, 1, 48, 48)), method="tiles"
+    )
+    q = (0.0, 0.1, 0.5, 1.0)
+    everything = aggregator.aggregate_stats(("median", "quantiles", "mad"), q=q, nan_policy="omit")
+    alone = aggregator.aggregate_stats("median", nan_policy="omit")
+    pd.testing.assert_frame_equal(alone["median"], everything["median"], check_exact=True)
+    for value in q:
+        name = f"q{value:g}"
+        alone = aggregator.aggregate_stats("quantiles", q=value, nan_policy="omit")
+        pd.testing.assert_frame_equal(alone[name], everything[name], check_exact=True)
+    # two statistics from one quantile
+    both = aggregator.aggregate_stats(("median", "quantiles"), q=0.5, nan_policy="omit")
+    for name in ("median", "q0.5"):
+        pd.testing.assert_frame_equal(both[name], everything["median"], check_exact=True)
 
 
-def test_packed_sort_float32_special_values():
-    values = np.array([np.nan, -np.inf, np.inf, -0.0, 0.0, -1.5, 1.5, np.nan, -np.nan], dtype=np.float32)
-    instance_index = np.zeros(values.size, dtype=np.intp)
-    out = sort_by_instance(instance_index, values)
-    np.testing.assert_array_equal(out[:6], [-np.inf, -1.5, -0.0, 0.0, 1.5, np.inf])
-    assert np.isnan(out[6:]).all()
+@pytest.mark.parametrize("stats_funcs", ["median", STATS], ids=["selection", "sort"])
+def test_longdouble_image(stats_funcs):
+    """An image of more than 64 bits, which the kernels do not take, gives the statistics of its float64 values."""
+    mask = _synthetic_mask()
+    image = np.random.default_rng(0).normal(size=(1, *mask.shape))
+    frames = [
+        DistributionAggregator(
+            da.from_array(mask, chunks=(1, 48, 48)), da.from_array(image.astype(dtype), chunks=(1, 1, 48, 48))
+        ).aggregate_stats(stats_funcs, q=Q if stats_funcs == STATS else None)
+        for dtype in (np.longdouble, np.float64)
+    ]
+    for name, frame in frames[0].items():
+        pd.testing.assert_frame_equal(frame, frames[1][name], check_exact=True)
 
 
 # the infinite values must not make NumPy warn; see `_lerp`

@@ -3,7 +3,7 @@ from __future__ import annotations
 import itertools
 import math
 import uuid
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from functools import partial
 
 import dask.array as da
@@ -44,6 +44,7 @@ from harpy.aggregation.distribution._histogram_plan import (
     search_batches,
     tile_task_bytes,
 )
+from harpy.aggregation.distribution._instance_sort import Runs, find_runs
 from harpy.aggregation.distribution._layout import (
     ChunkPlan,
     InstanceBoxes,
@@ -63,11 +64,11 @@ from harpy.aggregation.distribution._order_statistics import (
     build_stat_spec,
     compute_instance_stats,
     derive_stats,
-    sort_by_instance,
 )
 from harpy.utils._keys import _INSTANCE_KEY
 
 _AXIS_NAMES = ("z", "y", "x")
+_STITCH_BYTES = 8 * 2**20  # `_channels_of_tile` stitches as many channels at a time as fit in it
 
 
 class DistributionAggregator:
@@ -107,7 +108,7 @@ class DistributionAggregator:
     method
         How to compute the statistics. It changes the time and the memory, not the results:
 
-        - ``"tiles"``: from one sort of the pixel values per tile.
+        - ``"tiles"``: from a sort of the pixel values of each instance, tile by tile.
         - ``"histogram"``: from a histogram per instance, added up over the chunks of the image, so
           that no task needs all pixels of an instance. For images of 32 bits or less, without
           `depth`.
@@ -130,7 +131,8 @@ class DistributionAggregator:
     that holds the bounding boxes of the instances the chunk owns. A tile extends beyond its chunk
     exactly as far as those instances do, so instances that cross chunk borders are complete
     without choosing a `depth`. Per tile and chunk of channels, one task sorts the pixel values of
-    the owned instances and reads every statistic from that one sort. :doc:`/development/aggregation`
+    each owned instance and reads every statistic from that one sort. For the median or another quantile
+    alone, it finds the two values around it without a full sort. :doc:`/development/aggregation`
     describes the steps, how a tile receives its pieces of the chunks it overlaps, whole or as
     copies cut out of them, and follows a small mask through the code.
 
@@ -160,8 +162,8 @@ class DistributionAggregator:
 
     The numbers of instances are those whose histograms of one channel fit in a task; they halve with
     an instance of 2**32 pixels or more. The memory of a tile is estimated, without the chunks it is
-    stitched from: 21 bytes plus one value of the image per pixel of the tile, and 30 bytes per pixel
-    of the instances its chunk owns.
+    stitched from: at most 24 bytes per pixel of the tile and 8 bytes per pixel of the instances its
+    chunk owns, or, for images of 64 bits, 8 and 32 bytes if that is more.
 
     Peak memory per task with histograms, where the counts take 256 KiB per instance and channel for
     images of 16 and 32 bits, 1 KiB for 8 bits and 8 bytes for bool, and twice that with an instance
@@ -177,12 +179,14 @@ class DistributionAggregator:
 
     - Per tile and chunk of channels, the task that computes the statistics: the image chunks it
       receives whole, the cuts it receives, each with the copies for every tile it serves, of which
-      the task takes its own, a copy of the tile, stitched from them or flattened from a chunk, the
-      grouped mask of the tile at 8 bytes per owned pixel, and 21 to 30 bytes per owned pixel,
-      depending on the dtype of the image.
+      the task takes its own, and the grouped mask of the tile. It also holds a copy of the tile, stitched
+      from the chunks or flattened from one: of as many channels at a time as fit in 8 MiB, or of one if that is
+      more. And for one channel at a time, the sorted values of the owned pixels, and twice the values of the
+      largest instance.
     - Per tile, the task that groups the mask, once for all its chunks of channels: the mask chunks
-      and cuts it receives, as above, a copy of the tile, and 21 bytes per pixel of the tile. Its
-      result, 8 bytes per owned pixel, is held until the last chunk of channels of the tile has run.
+      and cuts it receives, as above, a copy of the tile, up to 4 bytes per pixel of the tile, and 12 bytes per
+      run of neighbouring pixels with the same label. Its result, 8 bytes per run of an owned
+      instance, is held until the last chunk of channels of the tile has run.
     - Per chunk that other tiles reach into, the task that copies their pieces out of it: the chunk
       and the copies, a small part of the chunk when the instances are small for the chunks.
 
@@ -496,7 +500,7 @@ class DistributionAggregator:
             mask (0, 2) =====> | cut-mask (0, 2)     | -- R -> |                          |
                                | copies R            |         |                          |
                                +---------------------+         +-------------+------------+
-                                                                             | positions, index, counts
+                                                                             | runs of pixels per instance
                                +---------------------+         +-------------v------------+
             image (c, 0, 0) => | cut-image (c, 0, 0) | -- P -> | stats (1, c, 0)          |
                                | copies P            |         | takes Q out of chunk     |
@@ -1069,17 +1073,6 @@ def _pieces_from_inputs(
     return taken_pieces, arrays
 
 
-def _index_dtype(n_pixels: int) -> np.dtype:
-    """
-    The dtype of the positions and instance index that `_group_tile` returns for a tile of `n_pixels` pixels.
-
-    int32 below 2**31 pixels, int64 from 2**31 on. Every statistics task of the tile receives them, one
-    per chunk of channels, and int32 halves them, to 8 bytes per owned pixel. A position is below
-    `n_pixels`, and so is an instance index, as each owned instance has a pixel in the tile.
-    """
-    return np.dtype(np.int32) if n_pixels < 2**31 else np.dtype(np.int64)
-
-
 def _group_tile(
     t: int,
     pieces: list[Piece],
@@ -1087,55 +1080,32 @@ def _group_tile(
     dtype: np.dtype,
     owned_ids: NDArray,
     *inputs: NDArray | dict[int, NDArray],
-) -> tuple[NDArray[np.signedinteger], NDArray[np.signedinteger], NDArray[np.intp]]:
+) -> Runs:
     """
-    Group the pixels of tile `t` by owned instance: their flat positions, instance index, and count.
+    Group the pixels of tile `t` by owned instance, as runs of neighbouring pixels.
 
     `inputs` holds one entry per piece of the mask: its chunk whole, or the copies of the chunk's cut,
     of which the tile takes its own (`_pieces_from_inputs`); `assemble_tile` stitches the tile from
     them.
 
     The only place where the statistics read the mask. The mask in the tile is flattened with
-    ``reshape(-1)``, row by row (C order: x changes first, then y, then z); `pixel_positions` are the
-    positions in `flat` of the pixels whose label is in `owned_ids`, and `instance_index` the
-    position of that label in `owned_ids`, as the module docstring of `_order_statistics.py` defines
-    it. Background and instances owned by other chunks drop out. For ``owned_ids = [4, 7]``::
+    ``reshape(-1)``, row by row (C order: x changes first, then y, then z), and `find_runs` finds the runs
+    of the labels in `owned_ids`. Background and instances owned by other chunks drop out. For
+    ``owned_ids = [4, 7]``::
 
-        mask in the tile    flat                  pixel_positions   instance_index   counts
-        4  4  0             [4, 4, 0, 7, 9, 7]    [0, 1, 3, 5]      [0, 0, 1, 1]     [2, 2]
+        mask in the tile    flat                  starts       lengths      runs_per_instance   counts
+        4  4  0             [4, 4, 0, 7, 9, 7]    [0, 3, 5]    [2, 1, 1]    [1, 2]              [2, 2]
         7  9  7
 
-    `_tile_statistics` flattens the image in the tile in the same order, so `pixel_positions` index
-    it too. `pixel_positions` and `instance_index` have the dtype of `_index_dtype`, int32 unless
-    the tile has 2**31 pixels or more.
+    `_tile_statistics` flattens the image in the tile in the same order, so the runs hold for it too.
     """
     flat = assemble_tile(shape, dtype, *_pieces_from_inputs(t, pieces, inputs)).reshape(-1)
-    n_owned = owned_ids.size
-    # A binary search of each label in the sorted `owned_ids`: `candidate_index` is the position the label
-    # would take there, clipped to the last position for labels past the last owned id. A pixel is owned
-    # when the id at that position is its label. For the example above:
-    #
-    #   flat                          [4, 4, 0, 7, 9, 7]
-    #   candidate_index               [0, 0, 0, 1, 1, 1]
-    #   owned_ids[candidate_index]    [4, 4, 4, 7, 7, 7]
-    #   equal to flat                 [T, T, F, T, F, T]    ->  pixel_positions [0, 1, 3, 5]
-    #
-    # This works for every integer dtype, uint64 included, and needs memory per pixel only. A lookup table
-    # over the owned id range was at most 1.6x faster, and its size grows with that range.
-    candidate_index = np.minimum(np.searchsorted(owned_ids, flat), n_owned - 1)
-    pixel_positions = np.flatnonzero(owned_ids[candidate_index] == flat)
-    instance_index = candidate_index[pixel_positions]
-    # freed before the casts: 8 bytes per tile pixel, which the copies of the casts would add to the peak
-    del candidate_index
-    index_dtype = _index_dtype(flat.size)
-    instance_index = instance_index.astype(index_dtype, copy=False)
-    pixel_positions = pixel_positions.astype(index_dtype, copy=False)
-    return pixel_positions, instance_index, np.bincount(instance_index, minlength=n_owned)
+    return find_runs(flat, owned_ids)
 
 
 def _tile_statistics(
     t: int,
-    group: tuple[NDArray[np.signedinteger], NDArray[np.signedinteger], NDArray[np.intp]],
+    runs: Runs,
     pieces: list[Piece],
     shape: tuple[int, ...],
     dtype: np.dtype,
@@ -1148,41 +1118,44 @@ def _tile_statistics(
     """
     Compute the statistics of the instances of tile `t` in one chunk of channels, after `nan_policy`.
 
-    `inputs` holds one entry per piece of the image in this chunk of channels: its chunk whole, or the
-    copies of the chunk's cut, of which the tile takes its own (`_pieces_from_inputs`);
-    `assemble_tile` stitches the tile from them. `owned_ids` are read only by ``"raise"``, to name
-    the instances in its error, and are `None` under the other policies.
+    `runs` are the pixels of the owned instances, from `_group_tile`. `inputs` holds one entry per piece of
+    the image in this chunk of channels: its chunk whole, or the copies of the chunk's cut, of which the
+    tile takes its own (`_pieces_from_inputs`). `owned_ids` are read only by ``"raise"``, to name the
+    instances in its error, and are `None` under the other policies.
 
-    The result has shape ``(owned instances, channels in this chunk, len(spec.names))``. Per channel,
-    it gathers the values of the owned pixels, counts their NaN, sorts them per instance with
-    `sort_by_instance` and reads the statistics with `compute_instance_stats`. The module docstring of
-    `_order_statistics.py` describes these steps and the layout of the sorted values.
+    The result has shape ``(owned instances, channels in this chunk, len(spec.names))``. `assemble_tile`
+    stitches the tile a few channels at a time, when `compute_instance_stats` asks for them
+    (`_channels_of_tile`), so that the task does not hold a copy of all channels. The module docstring
+    of `_order_statistics.py` describes the steps of `compute_instance_stats`.
 
     With `nan_policy` `None`: the ``"omit"`` values, and one more entry along the last axis with the
     number of NaN pixels. `channel_offset` is the position of the first channel of this chunk along
     ``c``, for the error of ``"raise"``.
     """
-    pixel_positions, instance_index, counts = group
-    n_channels = shape[0]
-    n_stats = len(spec.names)
-    out = np.full((counts.size, n_channels, n_stats + (nan_policy is None)), np.nan, dtype=np.float32)
-    nan_pixels = np.zeros((counts.size, n_channels), dtype=np.int64)
-    if pixel_positions.size > 0:
-        image = assemble_tile(shape, dtype, *_pieces_from_inputs(t, pieces, inputs)).reshape(n_channels, -1)
-        offsets = np.zeros(counts.size, dtype=np.intp)
-        np.cumsum(counts[:-1], out=offsets[1:])
-        for c in range(n_channels):
-            # `pixel_positions` are flat positions within the tile (see `_group_tile`). The image, stitched to
-            # the same tile, is flattened in the same C order as the mask, so this gathers the values of the
-            # owned pixels: value i belongs to instance `instance_index[i]`.
-            values = image[c][pixel_positions]
-            n_valid = counts
-            if values.dtype.kind == "f":
-                is_nan = np.isnan(values)
-                if is_nan.any():
-                    nan_pixels[:, c] = np.bincount(instance_index[is_nan], minlength=counts.size)
-                    n_valid = counts - nan_pixels[:, c]
-            sorted_values = sort_by_instance(instance_index, values)
-            out[:, c, :n_stats] = compute_instance_stats(sorted_values, offsets, counts, n_valid, spec)
-    _apply_nan_policy(out, nan_pixels, owned_ids, nan_policy, channel_offset)
+    n_channels, *tile_shape = shape
+    n_instances, n_stats = runs.counts.size, len(spec.names)
+    out = np.zeros((n_instances, n_channels, n_stats + (nan_policy is None)), dtype=np.float32)
+    channels = _channels_of_tile(tuple(tile_shape), n_channels, dtype, *_pieces_from_inputs(t, pieces, inputs))
+    out[..., :n_stats], n_valid = compute_instance_stats(channels, n_channels, runs, spec)
+    if dtype.kind not in "biu":  # an integer image has no NaN: its numbers of NaN pixels stay 0
+        _apply_nan_policy(out, runs.counts[:, None] - n_valid, owned_ids, nan_policy, channel_offset)
     return out
+
+
+def _channels_of_tile(
+    shape: tuple[int, ...], n_channels: int, dtype: np.dtype, pieces: list[Piece], arrays: list[NDArray]
+) -> Iterator[NDArray]:
+    """
+    The channels of a tile of `shape` pixels one by one, flattened in the C order of the mask in `_group_tile`.
+
+    Stitches as many channels at a time as `_STITCH_BYTES` holds, at least one, so that a task does not hold a
+    copy of all its channels. Several at a time help small tiles with few pixels to compute: every piece that
+    NumPy copies costs a release of the GIL, whether it has one channel or several, and many threads then wait
+    for each other. For other tiles, one at a time is as fast, so a larger `_STITCH_BYTES` mostly costs memory.
+    """
+    step = max(1, _STITCH_BYTES // max(1, math.prod(shape) * dtype.itemsize))
+    for start in range(0, n_channels, step):
+        stop = min(start + step, n_channels)
+        block = assemble_tile((stop - start, *shape), dtype, pieces, [array[start:stop] for array in arrays])
+        for channel in block:
+            yield channel.reshape(-1)

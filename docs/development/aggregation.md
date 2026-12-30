@@ -36,8 +36,8 @@ The page uses five terms:
 
 The code is in `src/harpy/aggregation/distribution/`: `_layout.py` computes the bounding boxes,
 owner chunks and tiles of (b) and (c), and the pieces and cuts of (d) and (e); `_aggregator.py`
-builds the Dask graph and its tasks, and `_order_statistics.py` computes the statistics of one task
-(f); its module docstring describes the sort and how each statistic is read from it. The last
+builds the Dask graph and its tasks; `_instance_sort.py` finds the pixels of every instance and sorts
+their values, and `_order_statistics.py` reads the statistics from them (f). The last
 section follows one small mask through these functions.
 
 ## Tiles or histograms
@@ -66,9 +66,10 @@ the results:
   one channel fit in one task. The numbers halve when an instance has 2³² pixels or more, as its
   counts then need 8 bytes instead of 4.
 - **Largest tile**: an estimate of the memory that its tasks need for one channel, without the chunks
-  they receive: 21 bytes plus one value of the image per pixel of the tile, and 30 bytes per pixel of
-  the instances its chunk owns. A tile of about 2,200 × 2,200 pixels reaches 256 MiB when instances
-  cover all of it, and one of about 3,300 × 3,300 when they cover little of it.
+  they receive: at most 24 bytes per pixel of the tile, and 8 bytes per pixel of the instances its
+  chunk owns. A tile of about 2,900 × 2,900 pixels reaches 256 MiB when instances cover all of it, and
+  one of about 3,300 × 3,300 when they cover little of it. For images of 64 bits, it is 8 bytes per pixel
+  of the tile and 32 per pixel of the instances if that is more.
 
 An info message gives the path and the reason. When the tiles are taken although the largest is over
 256 MiB, a warning says what to do about it. `method="tiles"` and `method="histogram"` choose the path
@@ -154,15 +155,59 @@ all, and a tile that lies inside one chunk receives that chunk whole, without a 
 One task of tile (0, 1), in one channel, on synthetic pixel values.
 
 **One task (f).** One task per tile groups the mask in the tile: it finds the pixels of each owned
-instance, once for all channels. Then one task per tile and chunk of channels gathers
-the pixel values of the owned instances and sorts them per instance, in one sort for all of them:
-a radix sort in numba, or {func}`numpy.lexsort` for images of 64 bits, whose values do not fit in
-its key. The median and the quantiles are read at their positions in the sorted values, with
+instance, once for all channels. Then one task per tile and chunk of channels goes through the
+channels one by one, and in each channel through the instances one by one: it copies the pixel values of
+the instance into a small buffer and sorts them there, with a radix sort in numba. The buffer of one instance
+usually fits in the cache of one core, so that many threads can sort at the same time without
+slowing each other down. The median and the quantiles are read at their positions in the sorted values, with
 linear interpolation as {func}`numpy.quantile`; the IQR is `q0.75 - q0.25` from the same sort. The
 MAD, the median of the absolute deviations from the median, needs no second sort: in the sorted
 values of an instance, the deviations ascend from the median outwards, to the left and to the
 right, and a walk from the median along both sides reaches the middle one. NaN pixels sort after
 the valid values of their instance, and are counted, so that `nan_policy` can be applied.
+
+When the statistics need a single quantile, as the median alone does, the task does not sort all values.
+`select_ranks` divides the range of the values of an instance into at most 256 buckets of equal width,
+counts the values in each, and sorts only the bucket that holds the middle values.
+
+> [!NOTE]
+> <details>
+> <summary><b>Why short steps are slow with many threads: the GIL</b></summary>
+>
+> Python has one lock per process, the GIL. A thread needs it to run Python code, and only one thread can
+> hold it at a time. Numba functions with `nogil=True`, and NumPy on larger arrays, do not need it while they
+> calculate:
+>
+> ```text
+> 1. ask for the GIL            (wait if another thread has it)
+> 2. run Python code            holds the GIL     prepare, call the numba or NumPy function
+> 3. give the GIL back
+> 4. calculate                  WITHOUT the GIL   sort the values, copy an array, ...
+> 5. ask for the GIL again      (wait if another thread has it)
+> 6. run Python code            holds the GIL     receive the result, call the next function
+>    ... and so on
+> ```
+>
+> So the threads can calculate at the same time, but their Python parts always go one after another:
+>
+> ```text
+> time ->
+> thread A   | Python| calculate ............| wait  | Python| calculate ....
+> thread B   | wait  | Python| calculate ................................
+> thread C   | calculate ..................| Python  | calculate ........
+>                    ^                       ^
+>                    1                       2
+>
+> 1. A gives the GIL back before it calculates, so B can take it.
+> 2. A is done calculating, but C has the GIL, so A waits until C gives it back.
+> ```
+>
+> A thread may have to wait after every calculation, however short it was. For a long calculation, that hardly
+> matters. With many short ones, the threads mostly wait for each other, and more threads make it
+> worse. That is why `compute_instance_stats` does the short NumPy steps once for all channels, and
+> `_channels_of_tile` stitches several channels of a small tile at a time.
+>
+> </details>
 
 The peak memory of each task is in the Notes of
 {class}`~harpy.aggregation.DistributionAggregator`. The chunking of the image along `c` sets how
@@ -327,12 +372,12 @@ the piece itself. `_layout.assemble_tile` then stitches the tile from the pieces
 **Step 6: `_group_tile` for tile (0, 0).** Step 6 is the only step after step 1 that looks at the
 labels: the cuts of step 5 copy pixels without looking at them. It stitches the mask of the tile
 from a, taken from chunk (0, 0), which it receives whole, and the copy c, which becomes column 4
-of the tile (the module docstring of `_layout.py` draws how pieces are stitched). It then finds
-the positions of the owned pixels and the instance each belongs to; step 7 uses those positions on
-the image stitched to the same tile. The mask in the tile is flattened row by row. A binary search
-(`np.searchsorted`) gives each label a `candidate_index`, the index where the label would fit in
-`owned_ids`: 0 for labels up to 4, 1 for 5 to 7, and 2 above 7, clipped to 1, the last index. A
-pixel is owned when the id at that index is its label:
+of the tile (the module docstring of `_layout.py` draws how pieces are stitched). The mask in the tile
+is flattened row by row, and `find_runs` of `_instance_sort.py` finds the runs of the owned instances:
+series of neighbouring pixels with the same label. Step 7 uses their positions on the image stitched to
+the same tile. The label of each run is looked up once, in a table with an entry for every id from the
+smallest to the largest of `owned_ids`, here 4 to 7: the position of the id in `owned_ids`, or -1. The runs are
+then ordered by instance:
 
 ```text
 the mask in tile (0, 0):
@@ -343,27 +388,37 @@ the mask in tile (0, 0):
 
   position          0  1  2  3  4    5  6  7  8  9    10 11 12 13 14
   label             4  4  0  0  9    4  4  7  7  7     0  0  7  7  7
-  candidate_index   0  0  0  0  1    0  0  1  1  1     0  0  1  1  1
-  owned_ids[...]    4  4  4  4  7    4  4  7  7  7     4  4  7  7  7
-  same as label?    ✓  ✓  ✗  ✗  ✗    ✓  ✓  ✓  ✓  ✓     ✗  ✗  ✓  ✓  ✓
 
-  pixel_positions = [0, 1, 5, 6, 7, 8, 9, 12, 13, 14]
-  instance_index  = [0, 0, 0, 0, 1, 1, 1,  1,  1,  1]     0 is instance 4,
-  counts          = [4, 6]                                1 is instance 7
+  run               4 4   0 0    9   4 4    7 7 7      0 0    7 7 7
+  start             0     2      4   5      7          10     12
+  length            2     2      1   2      3          2      3
+  owned?            ✓     ✗      ✗   ✓      ✓          ✗      ✓
+
+  id                4  5  6  7       the lookup table
+  position          0 -1 -1  1
+
+  starts            = [0, 5, 7, 12]     the runs of instance 4, then those of instance 7
+  lengths           = [2, 2, 3,  3]
+  runs_per_instance = [2, 2]
+  counts            = [4, 6]            pixels per instance
 ```
 
-- The check drops the two kinds of pixels a tile holds that are not its own: the background (0 is
-  not 4), and instances owned by another chunk (9 is not 7). So every instance is counted once, by
-  one tile.
+- This drops the two kinds of pixels a tile holds that are not its own: the background, and instances
+  owned by another chunk. Labels 0 and 9 are outside the table; a label inside it that is not owned has
+  position -1. So every instance is counted once, by one tile.
+- The table needs 4 bytes per id. When the owned ids span more ids than the tile has pixels, a binary
+  search in `owned_ids` replaces it.
 - `_group_tile` runs once per tile. `_build_graph` gives its result to the `_tile_statistics` task of
   every chunk of channels, so a tile with 40 channels in 4 chunks has one `_group_tile` task and four
   `_tile_statistics` tasks.
 
 **Step 7: `_tile_statistics` for tile (0, 0), in one channel.** The image is stitched to the same
 tile, from a, taken from image chunk (0, 0), which it receives whole, and the copy c from the cut
-of image chunk (0, 1), and flattened in the same order, so `pixel_positions` index it too. The
-values are sorted per instance with `sort_by_instance`, and `compute_instance_stats` reads the
-statistics from the sorted values, as the module docstring of `_order_statistics.py` describes:
+of image chunk (0, 1), and flattened in the same order, so the runs hold for it too. With more channels in the
+chunk, `_channels_of_tile` stitches as many at a time as fit in 8 MiB.
+`compute_instance_stats` computes the statistics, in the steps of the module docstring of
+`_order_statistics.py`. `sort_instances` gathers the values of the runs of one instance and sorts them, then
+those of the next, and the statistics are read from the sorted values:
 
 ```text
 the image in tile (0, 0):       flattened in the same order:
@@ -372,17 +427,21 @@ the image in tile (0, 0):       flattened in the same order:
   11 13 20 25 21
    3  4 22 30 24
 
-  values = image[pixel_positions] → [10, 12, 11, 13,  20, 25, 21, 22, 30, 24]
-  sort_by_instance                → [10, 11, 12, 13 | 20, 21, 22, 24, 25, 30]
-  compute_instance_stats          → median 11.5 (instance 4), 23 (instance 7)
+                      runs                       gathered                   sorted
+  instance 4          0 to 1, 5 to 6             10, 12, 11, 13             10, 11, 12, 13
+  instance 7          7 to 9, 12 to 14           20, 25, 21, 22, 30, 24     20, 21, 22, 24, 25, 30
+
+  median 11.5 (instance 4), 23 (instance 7)
 ```
 
-The value 99, at position 4, belongs to instance 9 and is not gathered.
+The value 99, at position 4, belongs to instance 9 and is not gathered. For the median alone,
+`select_ranks` gathers the same values, and finds the two middle ones, 11 and 12, and 22 and 24, without
+sorting the others.
 
 **Steps 6 and 7 for tile (0, 1).** The same two tasks for the other tile. It receives chunk (0, 1)
 whole and lies inside it, so its one piece, b, needs no cut: the tasks take b straight from the
 chunk, and copy it only when they flatten the tile. Its mask holds a pixel of instance 7, at row 1,
-column 4, which chunk (0, 0) owns. The search drops that pixel, so its value 21 is used only by
+column 4, which chunk (0, 0) owns. The lookup drops that pixel, so its value 21 is used only by
 tile (0, 0), for the median of instance 7.
 
 ```text
@@ -393,18 +452,18 @@ the mask in tile (0, 1):
 
   position          0  1  2    3  4  5
   label             9  9  9    7  9  9
-  candidate_index   0  0  0    0  0  0
-  owned_ids[...]    9  9  9    9  9  9
-  same as label?    ✓  ✓  ✓    ✗  ✓  ✓
 
-  pixel_positions = [0, 1, 2, 4, 5]
-  instance_index  = [0, 0, 0, 0, 0]     0 is instance 9
-  counts          = [5]
+  run               9 9 9      7  9 9
+  owned?            ✓          ✗  ✓
+
+  starts            = [0, 4]
+  lengths           = [3, 2]
+  runs_per_instance = [2]     instance 9
+  counts            = [5]
 ```
 
-`owned_ids` is `[9]` here, so `candidate_index` is 0 for every label up to 9. The pixel at position
-3 has label 7, so it also gets `candidate_index` 0, but `owned_ids[0]` is 9, not 7. The pixel is
-dropped, and 3 is missing from `pixel_positions`.
+`owned_ids` is `[9]` here, so the table holds id 9 only. Label 7 is outside it, and position 3 is in no
+run.
 
 ```text
 the image in tile (0, 1):       flattened in the same order:
@@ -412,9 +471,10 @@ the image in tile (0, 1):       flattened in the same order:
   99 98 97                      99 98 97 | 21 96 95
   21 96 95
 
-  values = image[pixel_positions] → [99, 98, 97, 96, 95]
-  sort_by_instance                → [95, 96, 97, 98, 99]
-  compute_instance_stats          → median 97 (instance 9)
+                      runs                       gathered                   sorted
+  instance 9          0 to 2, 4 to 5             99, 98, 97, 96, 95         95, 96, 97, 98, 99
+
+  median 97 (instance 9)
 ```
 
 **Step 8: collecting the results.** The two statistics tasks are the two chunks of the array along

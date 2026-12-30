@@ -46,11 +46,11 @@ from harpy.aggregation.distribution._histogram_plan import (
     rows_that_fit,
     tile_task_bytes,
 )
+from harpy.aggregation.distribution._instance_sort import find_runs
 from harpy.aggregation.distribution._order_statistics import (
     build_stat_spec,
     compute_instance_stats,
     derive_stats,
-    sort_by_instance,
 )
 from harpy.utils._encode import encode
 
@@ -77,18 +77,9 @@ def _assert_same_bits(actual: np.ndarray, expected: np.ndarray) -> None:
 
 def _stats_by_sort(mask: np.ndarray, image: np.ndarray, ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """The statistics and NaN counts of `ids` from one sort per channel, as `_tile_statistics` computes them."""
-    owned = np.isin(mask, ids)
-    instance_index = np.searchsorted(ids, mask[owned])
-    counts = np.bincount(instance_index, minlength=ids.size)
-    offsets = np.r_[0, np.cumsum(counts)[:-1]]
-    stats, n_nan = [], []
-    for channel in image:
-        values = channel[owned]
-        is_nan = np.isnan(values) if values.dtype.kind == "f" else np.zeros(values.size, dtype=bool)
-        n_nan.append(np.bincount(instance_index[is_nan], minlength=ids.size))
-        sorted_values = sort_by_instance(instance_index, values)
-        stats.append(compute_instance_stats(sorted_values, offsets, counts, counts - n_nan[-1], SPEC))
-    return np.stack(stats, axis=1), np.stack(n_nan, axis=1)
+    runs = find_runs(mask.reshape(-1), ids)
+    stats, n_valid = compute_instance_stats((channel.reshape(-1) for channel in image), len(image), runs, SPEC)
+    return stats, runs.counts[:, None] - n_valid
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -615,10 +606,12 @@ UINT32 = np.dtype(np.uint32)
 
 
 def test_tile_task_bytes():
-    """21 bytes per pixel for the mask, one image value per pixel, and 30 bytes per owned pixel."""
-    for dtype, per_pixel in ((np.uint8, 22), (np.float32, 25), (np.float64, 29)):
+    """The task that groups the mask needs the most, but for images of 64 bits whose instances cover most of the tile."""
+    for dtype in (np.uint8, np.float32):
         estimate = tile_task_bytes(np.array([1000, 10]), np.array([100, 10]), np.dtype(dtype))
-        np.testing.assert_array_equal(estimate, [1000 * per_pixel + 3000, 10 * per_pixel + 300])
+        np.testing.assert_array_equal(estimate, [24 * 1000 + 8 * 100, 24 * 10 + 8 * 10])
+    estimate = tile_task_bytes(np.array([1000, 10]), np.array([100, 10]), np.dtype(np.float64))
+    np.testing.assert_array_equal(estimate, [24 * 1000 + 8 * 100, 8 * 10 + 32 * 10])
 
 
 @pytest.mark.parametrize(
