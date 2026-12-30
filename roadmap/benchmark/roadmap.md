@@ -1,6 +1,6 @@
 # Faster per-cell statistics: roadmap
 
-Date: 2026-12-30. Status: goals agreed. Implemented: the background part of change 5.
+Date: 2026-12-30. Status: goals agreed. Implemented: change 2, and the background part of change 5.
 
 This document covers the speed and memory of `harpy.aggregation.MomentAggregator` and
 `DistributionAggregator`: what limits them, what we change in Harpy, and what we leave to other libraries.
@@ -164,26 +164,71 @@ the median, and 9.8 s instead of 10.9–11.0 s for median, IQR and MAD. With the
 
 Tasks:
 
-- [ ] Implement the sort per cell for every dtype, with NaN and infinite values as now. The prototypes only handle
+- [x] Implement the sort per cell for every dtype, with NaN and infinite values as now. The prototypes only handle
       unsigned integers of up to 16 bits.
-- [ ] Add the version for the median alone.
-- [ ] [Assemble the tile][_tile_statistics] one channel at a time, as the prototypes do. With 19 channels per chunk, this
-      lowers the extra memory for the median from 2.4 GB to about 1.2 GB in memory, and from 5.2 GB to 4.0 GB from disk.
-- [ ] Measure masks with a few very large cells. Above a certain size, keep the current sort if it is faster there.
-- [ ] Update [the memory estimate of a task][tile_bytes], which decides when `method="auto"` takes the histograms, and
+- [x] Add the version for the median alone.
+- [x] [Assemble the tile][_tile_statistics] a few channels at a time, up to 8 MiB. More at a time took more memory, and
+      was faster only for a sparse mask in chunks of 1024 × 1024 on 32 threads.
+- [x] Measure masks with a few very large cells. The new sort is faster there too, so the old one is gone.
+- [x] Update [the memory estimate of a task][tile_bytes], which decides when `method="auto"` takes the histograms, and
       the memory given in the docstrings.
-- [ ] Update `docs/development/aggregation.md`, whose worked example and figure show the current sort.
+- [x] Update `docs/development/aggregation.md`. Its figure still holds.
 
 Done when: the values equal the current ones exactly; with 19 channels per chunk in memory, the median takes at most
 1.2 s on 8 threads, and median, IQR and MAD at most 1.3 s on 32; and nothing gets slower on 1, 8 or 32 threads.
+
+Result: met, except for one channel per chunk on 32 threads in memory (below). "Old" is the version before this change.
+
+In memory, 8192 × 8192 pixels, 3 runs each (Polars on 1 thread: 2):
+
+| Statistics       | Channels per chunk | Threads | Old         | New         | Polars      |
+| ---------------- | ------------------ | ------- | ----------- | ----------- | ----------- |
+| Median           | 19                 | 1       | 16.5–16.7 s | 5.3–5.7 s   | 7.6–7.7 s   |
+|                  |                    | 8       | 3.7–3.8 s   | 0.98–1.03 s | 1.25–1.27 s |
+|                  |                    | 32      | 2.1–2.2 s   | 0.63–0.74 s | 0.58–0.62 s |
+|                  | 1                  | 8       | 4.0–4.2 s   | 1.6–1.7 s   | –           |
+|                  |                    | 32      | 2.8–3.0 s   | 2.9–3.0 s   | –           |
+| Median, IQR, MAD | 19                 | 1       | 19.2–19.4 s | 10.9–11.2 s | 37.1–37.3 s |
+|                  |                    | 8       | 4.1–4.2 s   | 1.8–1.9 s   | 5.7–6.0 s   |
+|                  |                    | 32      | 2.2–2.3 s   | 0.86–0.99 s | 2.6–2.9 s   |
+|                  | 1                  | 8       | 4.4–4.6 s   | 2.3–2.4 s   | –           |
+|                  |                    | 32      | 2.9–3.1 s   | 2.9–3.1 s   | –           |
+
+- **One channel per chunk on 32 threads has no gain.** In a second test of the median, with four processes per
+  version, a nearly final version was about 20% slower than the old one (2.7–3.0 s against 2.4 s). The tasks have
+  become so short that the threads wait for the GIL most of the time. That is for change 1.
+- **Extra memory**, median, 19 channels per chunk, 32 threads: from 2.4 GB to 1.0 GB.
+- **Other data** (float32, large cells, a sparse mask, a noisy mask), 19 channels per chunk: 1.4× to 4.1× faster on
+  1, 8 and 32 threads.
+
+From disk, with the standard Zarr reader:
+
+| Image         | Statistics       | Channels per chunk | Threads | Old         | New         |
+| ------------- | ---------------- | ------------------ | ------- | ----------- | ----------- |
+| 16384 × 16384 | Median           | 19                 | 8       | 13.5–13.6 s | 7.4–7.5 s   |
+|               |                  | 19                 | 32      | 10.3–10.7 s | 9.3–9.8 s   |
+|               |                  | 4                  | 32      | 13.3–13.9 s | 12.6–12.8 s |
+|               |                  | 1                  | 32      | 33.9–34.2 s | 27.6–27.8 s |
+|               | Median, IQR, MAD | 19                 | 8       | 14.7–14.8 s | 8.5–8.7 s   |
+|               |                  | 19                 | 32      | 10.8–11.0 s | 9.4–9.8 s   |
+|               |                  | 4                  | 32      | 16.9–17.0 s | 13.5 s      |
+|               |                  | 1                  | 32      | 39.6–39.7 s | 28.4–28.8 s |
+| Full image    | Median           | 19                 | 32      | 67.4 s      | 62.8 s      |
+|               | Median, IQR, MAD | 19                 | 32      | 71.2 s      | 65.9 s      |
+
+The full image has one run each. Its extra memory went from 8.8–8.9 GB to 6.7–6.8 GB. On the crop, 8 threads are now
+faster than 32; the full image was not measured on 8.
 
 ## Change 3: find the pixels of each cell faster
 
 After change 2, this is the largest part of the median that is left besides the calculation itself: up to a third of the
 time on 1 thread. [`_group_tile`][_group_tile] does a binary search for every pixel of the tile, background included.
 
+Change 2 did most of this, as it needs the runs: the step went from 19.9 ms to 2.9 ms per tile on 1 thread. The
+median on 32 threads is now close to Polars: 0.63–0.74 s against 0.58–0.62 s. Decide whether the rest is worth it.
+
 - [ ] Measure the parts of this step on 1, 8 and 32 threads.
-- [ ] Prototype one compiled pass that looks up the cell once per run of equal labels, not once per pixel, and returns
+- [x] One compiled pass that looks up the cell once per run of equal labels, not once per pixel, and returns
       the runs that change 2 needs. A run is about 15 pixels long in this image.
 - [ ] Compare it with the lookup table that [`_group_labels`][_group_labels] uses for the moments.
 
