@@ -11,9 +11,9 @@ def encode(values: NDArray) -> NDArray[np.unsignedinteger]:
     Encode `values` as unsigned integers of the same width, in the order of the values; NaN gets the largest.
 
     A signed integer gets its sign bit flipped. A float has its sign bit set when it is positive, and
-    all its bits flipped when it is negative, whose bits alone ascend away from 0. The same encoding as
-    `_to_sortable_uint32` of `harpy.aggregation.distribution._order_statistics`, at the width of the
-    dtype instead of at 32 bits. The codes have the byte order of the machine, whatever that of `values`::
+    all its bits flipped when it is negative, whose bits alone ascend away from 0. `_gather` of
+    `harpy.aggregation.distribution._instance_sort` uses the same encoding, in compiled code. The codes
+    have the byte order of the machine, whatever that of `values`::
 
         int8      -128 -> 0        -1 -> 127       0 -> 128      127 -> 255
         float16   -inf -> 0x03FF   -0.0 -> 0x7FFF  0.0 -> 0x8000  inf -> 0xFC00   NaN -> 0xFFFF
