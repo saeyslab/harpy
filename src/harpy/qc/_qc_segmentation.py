@@ -12,7 +12,7 @@ from spatialdata import SpatialData
 
 from harpy.image._image import get_dataarray
 from harpy.utils._aggregate import get_instance_size
-from harpy.utils._keys import _CELLSIZE_KEY, _INSTANCE_KEY
+from harpy.utils._keys import _CELLSIZE_KEY
 from harpy.utils.utils import _da_unique
 
 
@@ -161,7 +161,7 @@ def segmentation_histogram(
 
     log.info(f"Calculating cell size for labels element '{labels_name}'.")
     instance_sizes = get_instance_size(mask=array)
-    instance_sizes = instance_sizes.loc[instance_sizes[_INSTANCE_KEY] != 0, _CELLSIZE_KEY].dropna()
+    instance_sizes = instance_sizes[_CELLSIZE_KEY].dropna()
     if microns_per_pixel != 1:
         log.info(f"Converting cell area from pixels to square microns using microns_per_pixel={microns_per_pixel}.")
     instance_sizes = instance_sizes * (microns_per_pixel**2)

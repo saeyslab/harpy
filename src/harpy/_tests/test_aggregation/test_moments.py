@@ -135,9 +135,11 @@ def test_nan_policy_raise(engine):
     image = np.random.default_rng(12).normal(size=(2, *mask.shape)).astype(np.float32)
     image[1][tuple(np.argwhere(mask == 0)[:5].T)] = np.nan
     aggregator = MomentAggregator(mask_da, da.from_array(image, chunks=(1, 1, 40, 50)), engine=engine)
+    index = np.unique(mask)  # 0 included
     with _aggregation_logs() as records:
-        raised = aggregator.aggregate_stats(IMAGE_STATS, nan_policy="raise")
-        propagated = aggregator.aggregate_stats(IMAGE_STATS)
+        raised = aggregator.aggregate_stats(IMAGE_STATS, index=index, nan_policy="raise")
+        propagated = aggregator.aggregate_stats(IMAGE_STATS, index=index)
+        aggregator.aggregate_stats(IMAGE_STATS, nan_policy="raise")
     assert _messages(records) == []
     for r, p, name in zip(raised, propagated, IMAGE_STATS, strict=True):
         pd.testing.assert_frame_equal(r, p, obj=name)
@@ -199,7 +201,7 @@ def test_index_subset_order_and_missing_labels():
     present = np.unique(mask)[1:4]
     missing = mask.max() + 1
     index = np.array([present[2], 0, missing, present[0]])
-    everything = aggregator.aggregate_stats(ALL_STATS)
+    everything = aggregator.aggregate_stats(ALL_STATS, index=np.unique(mask))
     subset = aggregator.aggregate_stats(ALL_STATS, index=index)
 
     found = [0, 1, 3]
@@ -216,6 +218,46 @@ def test_index_subset_order_and_missing_labels():
             values.iloc[found].reset_index(drop=True), values_all.iloc[rows].reset_index(drop=True), obj=name
         )
         np.testing.assert_array_equal(values.iloc[2].to_numpy(np.float64), fills[name], name)
+
+
+@pytest.mark.parametrize("engine", ["numba", "numpy"])
+def test_background_only_on_request(engine):
+    """Without an index, the result has a row for every label except 0, with the values an index with 0 gives."""
+    mask = _mask()
+    image = np.random.default_rng(3).integers(0, 100, size=(2, *mask.shape)).astype(np.uint16)
+    aggregator = MomentAggregator(
+        da.from_array(mask, chunks=(1, 40, 50)), da.from_array(image, chunks=(1, 1, 40, 50)), engine=engine
+    )
+    labels = np.unique(mask)
+    assert labels[0] == 0
+    default = aggregator.aggregate_stats(ALL_STATS)
+    with_background = aggregator.aggregate_stats(ALL_STATS, index=labels)
+    for name, df, df_all in zip(ALL_STATS, default, with_background, strict=True):
+        np.testing.assert_array_equal(df["cell_ID"].to_numpy(), labels[1:], err_msg=name)
+        np.testing.assert_array_equal(df_all["cell_ID"].to_numpy(), labels, err_msg=name)
+        pd.testing.assert_frame_equal(df, df_all.iloc[1:].reset_index(drop=True), obj=name)
+
+
+@pytest.mark.parametrize("nan_policy", ["propagate", "omit", "raise"])
+@pytest.mark.parametrize("engine", ["numba", "numpy"])
+def test_mask_without_instances(engine, nan_policy):
+    """A mask that holds only background gives frames without rows, with the columns and dtypes of other masks."""
+    mask = _mask()
+    image = np.random.default_rng(3).normal(size=(2, *mask.shape)).astype(np.float32)
+    image[0, 0, 0, 0] = np.nan  # a NaN pixel in the background is not reported
+    mask[0, 0, 0] = 0
+    image_da = da.from_array(image, chunks=(1, 1, 40, 50))
+
+    def frames(mask: np.ndarray) -> list[pd.DataFrame]:
+        aggregator = MomentAggregator(da.from_array(mask, chunks=(1, 40, 50)), image_da, engine=engine)
+        return aggregator.aggregate_stats(ALL_STATS, nan_policy=nan_policy)
+
+    with _aggregation_logs() as records:
+        empty = frames(np.zeros_like(mask))
+    assert _messages(records) == []
+    for name, df, other in zip(ALL_STATS, empty, frames(mask), strict=True):
+        assert len(df) == 0, name
+        pd.testing.assert_frame_equal(df, other.iloc[:0], obj=name)
 
 
 def test_int64_index_finds_uint64_labels_above_2_53():

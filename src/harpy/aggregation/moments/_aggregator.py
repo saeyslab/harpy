@@ -109,10 +109,13 @@ class MomentAggregator:
     ``"center_of_mass"`` are available.
 
     NaN pixels are handled as the `nan_policy` of :meth:`aggregate_stats` says, per label and
-    channel. The count and the center of mass come from the mask alone and include them. Label 0
-    is background: its statistics follow the policy, but it is never reported, and
-    ``nan_policy="raise"`` does not raise for it. Infinite values are not NaN: a label with one
-    gets an infinite mean and a NaN variance, skewness and kurtosis.
+    channel. The count and the center of mass come from the mask alone and include them.
+    Infinite values are not NaN: a label with one gets an infinite mean and a NaN variance,
+    skewness and kurtosis.
+
+    Label 0 is background. It is returned only if the `index` of :meth:`aggregate_stats` contains
+    it: its statistics then follow the policy, but its NaN pixels are never reported, and
+    ``nan_policy="raise"`` does not raise for them.
 
     Each task reads the mask of one spatial chunk and at most `max_task_bytes` of image data:
     the channel chunks of a spatial chunk are split into batches of consecutive chunks, and
@@ -219,7 +222,7 @@ class MomentAggregator:
         nan_policy: NanPolicy = "propagate",
     ) -> list[pd.DataFrame]:
         """
-        Compute the requested statistics for every label in one pass over the image.
+        Compute the requested statistics of the labels in `index` in one pass over the image.
 
         Parameters
         ----------
@@ -227,7 +230,8 @@ class MomentAggregator:
             Any of ``"sum"``, ``"mean"``, ``"count"``, ``"var"``, ``"kurtosis"``, ``"skew"``,
             ``"min"``, ``"max"`` and ``"center_of_mass"``.
         index
-            Labels to return. If `None`, every label in the mask, including background.
+            Labels to return, in this order. If `None`, every label in the mask except 0, the
+            background, in ascending order. Include 0 to get the background too.
         nan_policy
             What NaN pixels do to the statistics of a label, per channel:
 
@@ -240,15 +244,16 @@ class MomentAggregator:
             - ``"raise"``: a ``ValueError``. It is raised after the pass over the image, which is
               what finds the NaN pixels.
 
-            Label 0, the background, follows ``"propagate"`` and ``"omit"`` but is never
-            reported; under ``"raise"`` it gets the statistics of ``"propagate"``. ``"count"`` and
+            If `index` contains label 0, the background follows ``"propagate"`` and ``"omit"`` but
+            is never reported; under ``"raise"`` it gets the statistics of ``"propagate"``. ``"count"`` and
             ``"center_of_mass"`` include NaN pixels under every policy. Images whose dtype cannot
             hold NaN give the same statistics under every policy.
 
         Returns
         -------
-        One DataFrame per statistic, in the order of `stats_funcs`, with a row per label of
-        `index` and a column `instance_key` with the label id:
+        One DataFrame per statistic, in the order of `stats_funcs`. Without `index`, a mask that
+        holds only background gives DataFrames without rows. Each has a row per label of `index`
+        and a column `instance_key` with the label id:
 
         - ``"sum"``, ``"mean"``, ``"var"``, ``"skew"`` and ``"kurtosis"``: one float32 column per
           channel, ``0, 1, ...``. With ``m_p`` the ``p``-th central moment of a label, the
@@ -313,7 +318,7 @@ class MomentAggregator:
         (result,) = dask.compute(_tree_reduce(partials, self._split_every, merge), optimize_graph=False)
 
         if index is None:
-            index = result.labels
+            index = result.labels[result.labels != 0]
         index = np.asarray(index)
         # A value of `index` that is not found gets the statistics of a label absent from the mask, and row 0,
         # which exists: every pixel carries a label (background included), so `labels` is never empty.

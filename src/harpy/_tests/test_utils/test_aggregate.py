@@ -457,6 +457,7 @@ def test_get_instance_size(sdata):
 
     mask_compute = mask.compute()
     index = np.unique(mask_compute)
+    index = index[index != 0]  # the background is returned only if `index` contains 0
     area = ndimage.sum_labels(input=np.ones(mask_compute.shape), labels=mask_compute, index=index)
 
     assert list(df.columns) == [_INSTANCE_KEY, _CELLSIZE_KEY]
@@ -489,9 +490,17 @@ def test_get_instance_size_matches_raster_aggregator_area(sdata):
     mask = se_labels.data[None, ...].rechunk(256)
 
     expected = RasterAggregator(mask, run_on_gpu=False, instance_size_key=_CELLSIZE_KEY).aggregate_area()
-    actual = get_instance_size(mask, instance_size_key=_CELLSIZE_KEY)
+    # the ids of `expected` include 0: RasterAggregator returns the background by default
+    actual = get_instance_size(mask, index=expected[_INSTANCE_KEY].to_numpy(), instance_size_key=_CELLSIZE_KEY)
 
     pd.testing.assert_frame_equal(actual, expected)
+
+
+def test_get_instance_size_mask_without_instances():
+    df = get_instance_size(da.zeros((1, 20, 20), chunks=10, dtype=np.uint32), instance_size_key=_CELLSIZE_KEY)
+
+    assert list(df.columns) == [_INSTANCE_KEY, _CELLSIZE_KEY]
+    assert len(df) == 0
 
 
 def test_get_instance_size_empty_index_returns_empty_dataframe(sdata):

@@ -272,4 +272,5 @@ testpaths = ['src/harpy/_tests']
 xfail_strict = true
 addopts = [
   "--import-mode=importlib", # allow using test files with same name
+  "-p", "no:napari", # Harpy's tests don't use napari's plugin, which needs OpenGL at startup
 ]

@@ -1010,16 +1010,13 @@ def _compute_aggregated_feature_frame(
         instance_key=instance_key,
     )
     stats_funcs = tuple(_AGGREGATED_FEATURES[feature] for feature in features)
-    # without an index: a row for every label of the mask, in ascending order
-    stats_frames = [
-        _without_background(frame, instance_key)
-        for frame in aggregator.aggregate_stats(stats_funcs=stats_funcs, nan_policy=nan_policy)
-    ]
+    # without an index: a row for every instance, background excluded, in ascending order
+    stats_frames = aggregator.aggregate_stats(stats_funcs=stats_funcs, nan_policy=nan_policy)
 
-    result = stats_frames[0].loc[:, [instance_key]]
+    result = stats_frames[0].loc[:, [instance_key]].astype(int)
     for feature, frame in zip(features, stats_frames, strict=True):
         if feature == "area":
-            renamed = frame.rename(columns={0: "area"})
+            renamed = frame.rename(columns={0: "area"}).astype({instance_key: int})
         else:
             renamed = _rename_intensity_columns(frame, feature, channel_names, instance_key)
         result = result.merge(renamed, how="outer", on=instance_key)
@@ -1062,13 +1059,6 @@ def _compute_distribution_feature_frame(
         area = aggregator.instance_table.loc[:, [instance_key, "area"]].astype({instance_key: int})
         result = result.merge(area, how="outer", on=instance_key)
     return result
-
-
-def _without_background(frame: pd.DataFrame, instance_key: str) -> pd.DataFrame:
-    """Drop the background row (label 0) and store the instance ids as ``int``."""
-    frame = frame.loc[frame[instance_key] != 0].reset_index(drop=True)
-    frame[instance_key] = frame[instance_key].astype(int, copy=False)
-    return frame
 
 
 def _rename_intensity_columns(

@@ -16,8 +16,8 @@ The page uses four terms:
 
 - **Chunk**: a block of the mask, as Dask stores and loads it. The image must have the same chunks
   along `z`, `y` and `x`; along `c` it keeps its own.
-- **Label**: a value in the mask. Label 0, the background, is computed like any other label, and is
-  in the result unless `index` leaves it out.
+- **Label**: a value in the mask. Label 0, the background, is computed like any other label, but is
+  in the result only if `index` contains it.
 - **Batch**: consecutive channel chunks of one chunk, together at most `max_task_bytes` of image
   data. One task handles one chunk and one batch, and groups the labels of its chunk itself.
 - **Partial result** (`_Partial` in the code): for each label present in one chunk, or in a group
@@ -104,8 +104,8 @@ The merge is exact: the merged count, mean and centered sums are those of all pi
 as if one chunk had held them.
 
 {meth}`~harpy.aggregation.MomentAggregator.aggregate_stats` computes the graph, and then turns the
-merged result into statistics. It looks up the labels of `index`, every label in the mask if
-`index` is `None`, and divides, with `n` the number of values that are not NaN: the variance is
+merged result into statistics. It looks up the labels of `index`, every label in the mask except 0
+if `index` is `None`, and divides, with `n` the number of values that are not NaN: the variance is
 `M2 / n`, the skewness `M3 / n / var**1.5`, the kurtosis `M4 / n / var**2 - 3`, and the sum
 `mean * n`. The center of mass is the sum of the coordinates divided by the pixel count. Then it
 applies `nan_policy` and returns one DataFrame per statistic.
@@ -122,7 +122,7 @@ flowchart TD
         join --> merge["3. Merge split_every<br/>partial results at a<br/>time, until one is left"]
     end
     tasks --> compute["Compute the graph into<br/>one partial result, a row<br/>per label in the mask"]
-    compute --> select["4. Take the rows of the<br/>labels in index; if None,<br/>of every label, with 0"]
+    compute --> select["4. Take the rows of the<br/>labels in index; if None,<br/>of every label except 0"]
     select --> finish["4. Derive the variance,<br/>skewness, kurtosis,<br/>sum and center of<br/>mass from the counts,<br/>means and sums"]
     finish --> policy{"nan_policy, for<br/>labels with NaN<br/>pixels in a channel"}
     policy -- "propagate (default)" --> propagate["Set NaN in that channel,<br/>and warn"]
@@ -353,4 +353,4 @@ The variance is `M2` divided by the count: 65.333 / 6 = 10.889 for instance 7, t
 six values as {func}`numpy.var` gives it. A label that is not in the mask gets count 0, and NaN for
 the mean and the variance. `aggregate_stats` returns these as three DataFrames, count, mean and
 variance, with a row per label of `index`. Without `index`, they have a row for every label in the
-mask, label 0 included.
+mask except 0, here 4, 7 and 9. An `index` that contains 0 also gives the background.

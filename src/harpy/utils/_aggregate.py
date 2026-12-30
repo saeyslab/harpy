@@ -1135,9 +1135,10 @@ def get_instance_size(
         dtype.
     index
         Optional subset of instance ids for which to calculate the size. If
-        `None`, all instance ids in `mask` are used, background included. An id
-        that is absent from `mask` gets size 0. If an empty index is provided,
-        an empty DataFrame is returned.
+        `None`, all instance ids in `mask` are used, without 0, the background;
+        include 0 to get the size of the background too. An id that is absent
+        from `mask` gets size 0. If an empty index is provided, or `index` is
+        `None` and `mask` holds only background, an empty DataFrame is returned.
     instance_key
         Name of the output column containing the instance ids.
     instance_size_key

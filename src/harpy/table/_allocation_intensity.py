@@ -355,9 +355,9 @@ def aggregate_image(
             count = distribution_aggregator.instance_table[[instance_key, "area"]].astype({"area": np.float32})
             frames["count"] = count.rename(columns={"area": 0})
 
-    # Join on the instance ids, not on the row positions: only MomentAggregator has a row for the background.
-    # The ids of the mode, ascending, give the rows of the table.
-    frames = {stat: frame.set_index(instance_key).drop(index=0, errors="ignore") for stat, frame in frames.items()}
+    # Join on the instance ids, not on the row positions. The ids of the mode, ascending and without the
+    # background, give the rows of the table.
+    frames = {stat: frame.set_index(instance_key) for stat, frame in frames.items()}
     instance_ids = frames[mode].index
     frames = {stat: frame.loc[instance_ids] for stat, frame in frames.items()}
 

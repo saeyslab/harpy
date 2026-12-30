@@ -201,9 +201,9 @@ def test_moment_aggregator_matches_scipy(ndim, image_name, nan_policy, engine):
         da.from_array(image, chunks=(2, *MASK_CHUNKS[ndim])),
         engine=engine,
     )
-    dfs = aggregator.aggregate_stats(MOMENT_STATS, nan_policy=nan_policy)
-    expected = _expected(ndim, image_name, nan_policy)
     ids = np.unique(mask)  # background included, whose values follow the policy
+    dfs = aggregator.aggregate_stats(MOMENT_STATS, index=ids, nan_policy=nan_policy)
+    expected = _expected(ndim, image_name, nan_policy)
     for name, df in zip(MOMENT_STATS, dfs, strict=True):
         np.testing.assert_array_equal(df["cell_ID"].to_numpy(), ids, err_msg=name)
         _assert_matches(df.drop(columns="cell_ID").to_numpy(), expected[name], name)
