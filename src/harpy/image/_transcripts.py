@@ -117,10 +117,9 @@ def transcript_density(
 
     _identity_check_transformations_points(ddf, to_coordinate_system=to_coordinate_system)
 
-    ddf[name_x] = np.floor(ddf[name_x]).astype(int)
-    ddf[name_y] = np.floor(ddf[name_y]).astype(int)
-    if name_z is not None:
-        ddf[name_z] = np.floor(ddf[name_z]).astype(int)
+    # assign returns a new dataframe; setting the columns would round the coordinates of the points element in sdata.
+    pixel_columns = [name_x, name_y] if name_z is None else [name_x, name_y, name_z]
+    ddf = ddf.assign(**{name: np.floor(ddf[name]).astype(int) for name in pixel_columns})
 
     # get image boundary from last image element if image_name is None
     if image_name is None:
