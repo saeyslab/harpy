@@ -1,5 +1,7 @@
 import numpy as np
+import pandas as pd
 import pytest
+from spatialdata.models import PointsModel
 from spatialdata.transformations import get_transformation
 
 from harpy import SpatialBounds
@@ -47,3 +49,19 @@ def test_transcripts(sdata_blobs):
         overwrite=True,
     )
     assert "blobs_points_density" in [*sdata_blobs.images]
+
+
+def test_transcript_density_does_not_change_the_points(sdata_blobs):
+    points = pd.DataFrame({"x": [10.25, 20.5, 30.75], "y": [40.75, 50.5, 60.25], "z": [0.5, 1.5, 1.25]})
+    sdata_blobs["transcripts"] = PointsModel.parse(points)
+
+    sdata_blobs = transcript_density(
+        sdata_blobs,
+        image_name="blobs_image",
+        points_name="transcripts",
+        name_z="z",
+        z_index=1,
+        output_image_name="transcripts_density",
+    )
+
+    pd.testing.assert_frame_equal(sdata_blobs["transcripts"].compute()[["x", "y", "z"]], points)
