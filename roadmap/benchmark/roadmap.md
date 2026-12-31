@@ -1,6 +1,7 @@
 # Faster per-cell statistics: roadmap
 
-Date: 2026-12-30. Status: goals agreed. Implemented: change 2, and the background part of change 5.
+Date: 2026-12-31. Status: goals agreed. Implemented: change 2, and the background part of change 5. Next: change 1,
+whose [design](#design) is agreed.
 
 This document covers the speed and memory of `harpy.aggregation.MomentAggregator` and
 `DistributionAggregator`: what limits them, what we change in Harpy, and what we leave to other libraries.
@@ -16,16 +17,16 @@ Harpy asks for the data: in how many tasks, and how many channels per task.
 
 ## Summary
 
-| Change                                                     | Gain in memory                          | Gain from disk                    |
-| ---------------------------------------------------------- | --------------------------------------- | --------------------------------- |
-| 1. Fewer, larger tasks when chunks hold one channel        | median 1.2×, mean and variance 2× to 3× | **1.9× to 2.6×**                  |
-| 2. Order the values per cell, not per tile                 | **median 2× to 3×**                     | 7–13%, or 2× with a faster reader |
-| 3. Find the pixels of each cell faster                     | needed to match Polars for the median   | expected to be small              |
-| 4. 8-bit images: tiles instead of histograms by default    | not measured                            | 1.2× to 10× on this image         |
-| 5. Mean and variance in one pass, no background by default | up to 2×                                | 5–8%                              |
+| Change                                                     | Gain in memory                        | Gain from disk                    |
+| ---------------------------------------------------------- | ------------------------------------- | --------------------------------- |
+| 1. Fewer, larger tasks when chunks hold one channel        | 1.1× to 2×, most on 16 and 32 threads | **1.5× to 2.6×**                  |
+| 2. Order the values per cell, not per tile                 | **median 2× to 3×**                   | 7–13%, or 2× with a faster reader |
+| 3. Find the pixels of each cell faster                     | needed to match Polars for the median | expected to be small              |
+| 4. 8-bit images: tiles instead of histograms by default    | not measured                          | 1.2× to 10× on this image         |
+| 5. Mean and variance in one pass, no background by default | up to 2×                              | 5–8%                              |
 
-The gains of changes 2 and 5 come from prototypes. Those of change 1 come from reading the image with 4 channels
-per chunk instead of 1. Change 3 has no prototype yet.
+The gains of changes 1, 2 and 5 come from prototypes. Those of change 1 are for groups of 8 channels, compared with
+the code after change 2. Change 3 has no prototype yet.
 
 Order: 1 and 2 first, as separate pull requests that can go in parallel. Then 3, 4 and 5. Change 1 serves mainly
 real data from disk; changes 2 and 3 serve the comparison in memory.
@@ -34,7 +35,11 @@ real data from disk; changes 2 and 3 serve the comparison in memory.
 
 - [x] `MomentAggregator` no longer returns the background by default. No backward compatibility.
 - [x] Change 1 may use at most the memory that 4 channels per chunk need now: about 1.5 GB extra for the median on
-      the 8192 × 8192 crop in memory.
+      the 8192 × 8192 crop in memory. (Agreed before change 2, which lowered what 4 channels need to 1.1 GB.)
+- [x] Change 1 gets a parameter, `max_read_bytes`, with a default of 16 MiB.
+- [x] In change 1, `MomentAggregator` reads the image inside the statistics task, where groups are used.
+- [x] The two speed targets of change 1 may be met only partly. See [Against the targets](#against-the-targets).
+- [x] The histograms get no groups.
 - [x] The speed of the Zarr reader is out of scope.
 - [ ] When to run the final benchmark: decided together, once we see how the refactor goes.
 
@@ -130,18 +135,219 @@ Measured from disk, on 16384 × 16384 pixels:
 - **Four channels per chunk** give most of the gain: 13.0–13.2 s and 2.1 GB for the median, against 10.2–10.4 s and
   5.2 GB with 19.
 
-Tasks:
+These numbers are from before change 2. Everything below was measured after it.
 
-- [ ] `DistributionAggregator`: prototype one task that reads a group of about 4 channels of an image chunk, once,
-      and gives it to all tiles that need it. Give the statistics tasks the same groups.
-- [ ] `MomentAggregator`: compare that with reading inside the statistics task.
-- [ ] Handle images that are themselves computed: shared steps before the reading must not run twice.
-- [ ] Choose the size of the group from a memory budget, as `max_task_bytes` does.
-- [ ] Apply it to the histogram path too.
-- [ ] Check it with the distributed scheduler as well as with threads.
+### Design
 
-Done when, with one channel per chunk: 32 threads are not slower than 16; the time is within 25% of 4 channels per
-chunk; and the extra memory stays within the limit under [Decisions](#decisions).
+Status: agreed. A prototype outside this repository has been measured, nothing is implemented in Harpy yet.
+
+**One task reads a group of channels of an image chunk, and the statistics tasks work on the same groups.** For one
+image chunk with one channel per chunk, and groups of 8:
+
+```text
+now        read c0 ──> statistics c0          19 tasks that read, and 19 per tile that compute
+           read c1 ──> statistics c1
+           ...
+
+proposed   read c0–c7   ──> statistics c0–c7     3 tasks that read, and 3 per tile that compute
+           read c8–c15  ──> statistics c8–c15
+           read c16–c18 ──> statistics c16–c18
+```
+
+1. **One call to Zarr per group.** Fewer tasks alone are not enough: with groups of 4 that still call Zarr once per
+   channel, the median takes 18.9–19.2 s on 32 threads, and with one call per group 15.9 s. Channels that nobody asked
+   for must not be read, for example when the image is a selection of channels; the prototype does not take care of that
+   yet. If the channels are not read from a Zarr array, the task makes them one after another.
+2. **No copies.** The task returns its channels as separate arrays, not as one new array. For an image in memory these
+   are the arrays that are already there. The prototype that did copy needed 1.9 GB instead of 1.1 GB for the median.
+3. **A parameter `max_read_bytes`, by default `"16MiB"`, in both classes.** A group takes as many channel chunks as fit in
+   it: 8 channels of 1024 × 1024 pixels in 16 bits, 4 in 32 bits, or 2 of 2048 × 2048 in 16 bits. If fewer than two fit,
+   there are no groups, and Harpy works as it does now. So a small value turns the groups off. The parameter limits what
+   is read in one go, not the memory of the whole calculation. [Why 16 MiB](#why-16-mib) has the measurements.
+4. **Shared steps stay tasks of their own.** If several channels, or the mask, need the same earlier step, that step is
+   not moved into the group tasks, so it runs once.
+5. **Only the tiles and `MomentAggregator`.** The histograms stay as they are: groups make them slower (below).
+
+**`MomentAggregator` reads inside the statistics task.** Its spatial chunks do not overlap, so no other task needs the
+same image chunk. The statistics task therefore reads the image itself: it reads a group, computes, releases it, and reads
+the next. `DistributionAggregator` cannot do this, because neighbouring tiles need parts of the same chunks.
+
+```text
+one task   read c0–c7 ──> compute ──> read c8–c15 ──> compute ──> read c16–c18 ──> compute
+```
+
+`max_task_bytes` stays, and still limits how much image data one task handles in total; `max_read_bytes` is how much of
+that it reads at a time. As above, this applies only where at least two channel chunks fit in a group. Otherwise the
+image is read in tasks of its own, as now. With large chunks, reading inside costs too much memory
+([numbers](#reading-inside-the-statistics-task)).
+
+**What users will notice.** The array of `DistributionAggregator.aggregate_stats_lazy` gets larger chunks along the
+channels: 8, 8 and 3 instead of 19 times 1 in the example. Its values and its shape stay the same, and so do the tables of
+`aggregate_stats`.
+
+### What the prototype gives
+
+One channel per chunk, three runs each in memory and two from disk, except one from disk for "now" with 32 Zarr threads.
+The summed values were the same in every run. The column "4 channels" is the target: an image with 4 channels per chunk,
+without groups.
+
+In memory, 8192 × 8192 pixels, without copies:
+
+| Statistics     | Threads | Now       | Groups of 4 | Groups of 8 | All 19 in one group | 4 channels  |
+| -------------- | ------- | --------- | ----------- | ----------- | ------------------- | ----------- |
+| Median         | 8       | 1.6–1.7 s | 1.2–1.3 s   | 1.3 s       | 1.2–1.3 s           | 1.0–1.1 s   |
+|                | 16      | 2.0 s     | 1.0–1.1 s   | 1.0–1.1 s   | 1.0 s               | 0.74–0.77 s |
+|                | 32      | 2.7–3.0 s | 1.6–1.7 s   | 1.6–1.7 s   | 1.3 s               | 1.2–1.3 s   |
+| Mean, variance | 8       | 1.4–1.5 s | 1.3–1.4 s   | 1.3 s       | 1.3 s               | 1.2–1.3 s   |
+|                | 16      | 2.0–2.2 s | 1.0 s       | 1.0 s       | 0.9–1.0 s           | 0.82–0.83 s |
+|                | 32      | 2.3 s     | 1.3–1.4 s   | 1.2–1.3 s   | 1.1–1.2 s           | 0.78–0.91 s |
+
+"Now" on 16 threads varies: in another job it took 1.3–1.8 s for the median, and 1.2–2.1 s for mean and variance.
+
+From disk, 16384 × 16384 pixels, with the standard Zarr reader. Zarr has threads of its own, besides those of Dask:
+
+| Statistics     | Dask threads | Zarr threads | Now         | Groups of 8 | 4 channels  |
+| -------------- | ------------ | ------------ | ----------- | ----------- | ----------- |
+| Median         | 16           | 32           | 20.9 s      | 7.9–8.1 s   | 6.9 s       |
+|                | 32           | 32           | 27.6 s      | 14.0–14.5 s | 12.9–13.0 s |
+|                | 32           | 4            | 25.7–26.3 s | 10.4–11.1 s | 8.8–9.3 s   |
+| Mean, variance | 16           | 32           | 12.8 s      | 7.4 s       | 6.3–6.6 s   |
+|                | 32           | 32           | 19.1 s      | 12.9 s      | 10.4 s      |
+|                | 32           | 4            | 16.1–16.2 s | 9.5 s       | 6.0–6.5 s   |
+
+In both tables, mean and variance use groups in a task of their own, not read inside the statistics task. In the rows with
+32 Zarr threads the groups still made the copies. Without them, a later job gave 13.7 s for the median on 32 threads and
+8.3–8.4 s on 16, and 11.3–11.6 s and 7.9–8.0 s for mean and variance.
+
+- **Extra memory** on 32 threads. In memory, the median needs 1.1 GB, as now and as with 4 channels per chunk. From disk with
+  4 Zarr threads, groups of 8 need 3.0 GB for the median (2.7 GB now, 2.8 GB with 4 channels per chunk), and 2.2 GB for mean
+  and variance (1.7 GB and 2.0 GB).
+- **Fewer Zarr threads help on 32 Dask threads**, also with 4 channels per chunk. How much differs per job: the
+  median with 4 channels per chunk took 6.6–7.1 s in one job and 8.8–9.3 s in another, against 12.9–13.0 s with 32 Zarr
+  threads. This is a Zarr setting (`threading.max_workers`; the tests set `async.concurrency` to the same number), so it
+  goes in the documentation, not in Harpy. Zarr makes its threads once, so it must be set before the first read.
+- **Limiting how many tasks read at the same time** made little or no difference. Not needed.
+- **With the `zarrs` reader**, groups of 4 take 10.4–10.5 s for the median on 32 threads, against 22.7 s now and
+  6.5–6.9 s with 4 channels per chunk.
+- **The histograms get slower.** Median from disk, on an 8-bit version of the 8192 × 8192 crop, three runs each. The
+  first run on 32 threads was sometimes slower and is left out here:
+
+  | Path       | Threads | Now         | Groups of 4 | Groups of 8 | 4 channels  |
+  | ---------- | ------- | ----------- | ----------- | ----------- | ----------- |
+  | Histograms | 8       | 8.5–8.6 s   | 10.7–11.0 s | 14.9–15.3 s | 10.3–10.5 s |
+  |            | 32      | 21.0–21.1 s | 27.4–27.6 s | 34.6–35.2 s | 24.4 s      |
+  | Tiles      | 8       | 2.9–3.0 s   | 2.2 s       | 2.1 s       | 1.9–2.0 s   |
+  |            | 32      | 6.0 s       | 4.0 s       | 3.6 s       | 3.2 s       |
+
+  Real chunks of 4 channels are slower there too. Finding out why is a task of [change 4](#change-4-the-default-for-8-bit-images).
+
+### Why 16 MiB
+
+The median from disk, one channel per chunk, two runs each. In brackets: the channels per group. "Same" means that only
+one channel fits in a group, so nothing changes:
+
+| Image   | Chunk | Threads | No groups   | 16 MiB          | 32 MiB           | 64 MiB               |
+| ------- | ----- | ------- | ----------- | --------------- | ---------------- | -------------------- |
+| 16-bit  | 1024  | 16      | 21.8–22.1 s | 8.3–8.4 s (8)   | 9.2–9.7 s (16)   | 9.4–9.8 s (all 19)   |
+|         |       | 32      | 28.1–28.2 s | 13.7 s (8)      | 13.2–13.5 s (16) | 12.6–12.7 s (all 19) |
+|         | 2048  | 16      | 7.3–7.4 s   | 7.3–7.6 s (2)   | 7.9–8.1 s (4)    | 7.9 s (8)            |
+|         |       | 32      | 10.1–11.0 s | 9.2–9.3 s (2)   | 8.9–9.3 s (4)    | 9.1 s (8)            |
+|         | 4096  | 16      | 16.0–16.1 s | same            | same             | 15.3–15.6 s (2)      |
+|         |       | 32      | 16.8–17.0 s | same            | same             | 17.3–17.8 s (2)      |
+| float32 | 1024  | 16      | 14.8 s      | 9.8–9.9 s (4)   | 11.4 s (8)       | 11.8–11.9 s (16)     |
+|         |       | 32      | 20.4–26.2 s | 14.2–14.4 s (4) | 14.5–14.6 s (8)  | 14.0–14.3 s (16)     |
+|         | 2048  | 16      | 8.7–8.8 s   | same            | 10.5–10.7 s (2)  | 10.7–10.8 s (4)      |
+|         |       | 32      | 10.4–10.8 s | same            | 11.3–11.6 s (2)  | 11.3–11.4 s (4)      |
+
+The area is 16384 × 16384 pixels, and twice that for chunks of 4096, which would otherwise be fewer than the threads. On
+disk, the image is always stored in chunks of 1024 × 1024. An image stored in larger chunks may behave differently.
+
+- **Groups matter for small chunks**, and hardly for large ones, where the tasks are long already.
+- **More than 16 MiB gains little**, at most about 7% for the median on 32 threads. For float32 in chunks of 2048 it is
+  slower. We do not know why.
+- **More takes more memory.** For the median on 32 threads with 16-bit chunks of 2048: 3.4 GB without groups, 4.1 GB with
+  16 MiB, 5.1 GB with 64 MiB and 6.0 GB with 128 MiB.
+- **Mean and variance** show the same pattern.
+
+### Reading inside the statistics task
+
+Mean and variance from disk, with groups of 16 MiB, two runs each. The memory is for 32 threads:
+
+| Image   | Chunk | Threads | As now              | Groups in their own task | Read inside          |
+| ------- | ----- | ------- | ------------------- | ------------------------ | -------------------- |
+| 16-bit  | 1024  | 16      | 13.2–13.4 s         | 7.9–8.0 s                | 7.2–7.3 s            |
+|         |       | 32      | 19.0–19.5 s, 1.4 GB | 11.3–11.6 s, 2.5 GB      | 9.7–10.0 s, 2.9 GB   |
+|         | 2048  | 16      | 7.8–7.9 s           | 7.8 s                    | 6.6 s                |
+|         |       | 32      | 9.4–10.0 s, 2.4 GB  | 8.6–8.8 s, 3.0 GB        | 6.8–6.9 s, 4.0 GB    |
+|         | 4096  | 16      | 15.2–15.5 s         | same as now              | 15.2–15.3 s          |
+|         |       | 32      | 16.6–16.7 s, 4.5 GB | same as now              | 14.6–14.7 s, 10.1 GB |
+| float32 | 1024  | 16      | 9.8–9.9 s           | 9.6–9.8 s                | 8.3–8.6 s            |
+|         |       | 32      | 17.1–17.8 s, 1.8 GB | 12.5–13.0 s, 3.1 GB      | 9.6–9.8 s, 2.7 GB    |
+
+In memory, with 16-bit chunks of 1024 and groups of 8, reading inside takes 1.1 s on 32 threads, 0.8 s on 16 and 1.2–1.3 s
+on 8. In a task of their own the groups take 1.2–1.3 s, 1.0 s and 1.3 s. Both need 1.2 GB on 32 threads.
+
+**So read inside where groups are used, and nowhere else.** With 16-bit chunks of 4096 it needs more than twice the memory,
+for 12% less time on 32 threads and none on 16. Float32 in chunks of 2048 and 4096 was not measured, but stays as it is
+now too.
+
+### Against the targets
+
+The targets agreed for change 1, with one channel per chunk, and what groups of 8 reach in the prototype. Mean and
+variance are read inside the statistics task:
+
+- **Within 25% of 4 channels per chunk: partly.**
+  - From disk, with 32 Zarr threads: yes. With 4 Zarr threads, yes for the median. For mean and variance that was only
+    measured with groups in their own task, which were about 50% slower.
+  - In memory: yes on 8 threads, and for mean and variance on 16. The median on 16 threads, and both on 32, are about
+    30–40% slower.
+- **32 threads not slower than 16: no.** With 4 channels per chunk they are slower too, except for mean and variance in
+  memory, where they are about equal.
+- **Extra memory at most 1.5 GB for the median in memory: yes**, 1.1 GB.
+
+We accept that the first two are met only partly. Larger groups would come closer in memory, but from disk they take more
+memory. A user can choose them with `max_read_bytes`.
+
+### Tasks
+
+Before building:
+
+- [x] Prototype one task that reads a group of channels, and choose the size of the group.
+- [x] `MomentAggregator`: compare groups in a task of their own with reading inside the statistics task, from disk and
+      in memory, and choose one.
+- [x] Compare budgets of 16 to 128 MiB for chunks of 1024, 2048 and 4096, in 16 and 32 bits, and choose the default.
+
+Build:
+
+- [ ] The parameter `max_read_bytes` in both classes, checked as `max_task_bytes` is, with an error for a size that is not
+      positive.
+- [ ] A function that turns the image into groups of at most `max_read_bytes`: one call to Zarr per group, no copies, and
+      shared steps once.
+- [ ] `DistributionAggregator`: the tiles, that is the cut tasks and the statistics tasks, take groups. The histograms
+      keep the image as it is.
+- [ ] `MomentAggregator`: the statistics task reads its groups one after another, and releases each before the next.
+- [ ] Tests:
+  - the values equal those without groups exactly;
+  - images that are lazy, in memory, sliced, cast to another dtype, rechunked, or a selection of channels;
+  - a step that several channels share, or the image and the mask, runs once;
+  - Zarr is called once per group, and only for channels that are needed;
+  - a small `max_read_bytes`, or large chunks, give the same tasks as now;
+  - the chunks of the result of `aggregate_stats_lazy`, and an error about NaN pixels names the right channels.
+- [ ] The docstrings, `docs/development/aggregation.md` and `docs/development/moments.md`, and the advice on Zarr's
+      threads.
+
+Check:
+
+- [ ] The distributed scheduler as well as threads. The channels of an image in memory may be on different workers there,
+      and groups bring them together on one.
+- [ ] The time to build the graph for the full image: it has about 45,000 image chunks with one channel per chunk.
+- [ ] Everything under [Checking each change](#checking-each-change), with one channel per chunk as well as with larger
+      chunks, which must not get slower.
+
+Done when: the values equal the current ones exactly; with one channel per chunk, the times are at least as good as those
+of the prototype; the extra memory stays within the limit under [Decisions](#decisions); and nothing gets slower with
+larger chunks. The first targets were that 32 threads are not slower than 16, and that the time is within 25% of 4
+channels per chunk. We report how close we get to those.
 
 ## Change 2: order the values per cell
 
@@ -259,7 +465,8 @@ chunk, against 1.4–1.5 s for the tiles.
 - [ ] Repeat this on another 8-bit image and mask, with few large cells, where the histograms may win.
 - [ ] If the result holds, let `method="auto"` treat 8-bit images as it treats 16-bit ones: tiles, unless the largest
       tile needs too much memory. Update the message, the table in the docstring and `docs/development/histograms.md`.
-- [ ] Find out why more channels per chunk make the histograms slower.
+- [ ] Find out why more channels per chunk make the histograms slower. The groups of change 1 do the same
+      ([numbers](#what-the-prototype-gives)).
 
 The histograms stay: they need no tiles, so they are the way out when a tile is too large for memory.
 
@@ -323,8 +530,15 @@ The scripts and raw results are in the benchmark folder `benchmark_harpy_aggrega
 | `results/why_1574048.jsonl`                         | the full image                                       |
 | `results/why_1574066.jsonl`                         | in memory, against Polars                            |
 | `results/why_1574097.jsonl`                         | histograms against tiles, 8-bit                      |
+| `results/change1_1574752.jsonl`, `_1574754`         | change 1, from disk: groups, one call to Zarr        |
+| `results/change1_1574771.jsonl`                     | change 1, from disk: Zarr's own threads              |
+| `results/change1_1574755.jsonl`                     | change 1, in memory, with copies                     |
+| `results/change1_1574775.jsonl`                     | change 1, histograms and tiles, 8-bit                |
+| `results/change1_1574796.jsonl`                     | change 1, without copies, in memory and from disk    |
+| `results/change1_1575785.jsonl`, `_1575786`         | change 1, budgets, chunk sizes, reading inside       |
 
-The scripts are `why.py`, `why_sort.py`, `why_disk.py` and `why_select.py` in `scripts/`. Ranges cover all runs of a setting.
+The scripts are `why.py`, `why_sort.py`, `why_disk.py` and `why_select.py` in `scripts/`, and for change 1 `change1.py` and
+`group_channels.py`. Ranges cover all runs of a setting.
 
 "From disk" is Zarr on the local disk of the node, with the files already in the system's file cache. The network drive
 gave about the same time: 3.5–3.6 s for the median on the 8192 × 8192 crop with 19 channels per chunk. The node's file
